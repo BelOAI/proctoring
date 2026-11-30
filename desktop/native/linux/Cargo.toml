@@ -8,7 +8,9 @@ description = "Native Linux capture primitives for the Proctoring Toolkit"
 [workspace]
 
 [patch.crates-io]
+cpal = { path = "vendor/cpal" }
 libspa = { path = "vendor/libspa" }
+pipewire = { path = "vendor/pipewire" }
 
 [lib]
 path = "src/lib.rs"

@@ -171,41 +171,41 @@ fn build_input_stream(
 ) -> Result<cpal::Stream, CaptureError> {
     macro_rules! stream_for {
         ($sample:ty, $convert:expr) => {{
-            let sender = sender.clone();
-            let dropped = Arc::clone(&dropped);
-            let clock = clock.clone();
+            let data_sender = sender.clone();
+            let data_dropped = Arc::clone(&dropped);
+            let data_clock = clock.clone();
             device
                 .build_input_stream::<$sample, _, _>(
                     config,
                     move |samples, _info| {
                         if samples.len() > MAX_CALLBACK_FRAMES * 2 {
-                            dropped.fetch_add(1, Ordering::Relaxed);
+                            data_dropped.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                         let samples_f32 = samples.iter().copied().map($convert).collect();
                         let packet = AudioMessage::Samples {
                             role,
-                            timestamp_ns: clock.now_ns(),
+                            timestamp_ns: data_clock.now_ns(),
                             sample_rate,
                             channels,
                             samples_f32,
                         };
-                        if sender.try_send(packet).is_err() {
-                            dropped.fetch_add(1, Ordering::Relaxed);
+                        if data_sender.try_send(packet).is_err() {
+                            data_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     },
                     {
-                        let sender = sender.clone();
-                        let dropped = Arc::clone(&dropped);
-                        let clock = clock.clone();
+                        let error_sender = sender.clone();
+                        let error_dropped = Arc::clone(&dropped);
+                        let error_clock = clock.clone();
                         move |error| {
                             let message = AudioMessage::Discontinuity {
                                 role,
-                                timestamp_ns: clock.now_ns(),
+                                timestamp_ns: error_clock.now_ns(),
                                 reason: error.to_string(),
                             };
-                            if sender.try_send(message).is_err() {
-                                dropped.fetch_add(1, Ordering::Relaxed);
+                            if error_sender.try_send(message).is_err() {
+                                error_dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     },

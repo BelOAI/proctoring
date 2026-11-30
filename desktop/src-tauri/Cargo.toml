@@ -62,5 +62,7 @@ proctoring-linux-capture = { path = "../native/linux" }
 livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
 
 [patch.crates-io]
+cpal = { path = "../native/linux/vendor/cpal" }
 libspa = { path = "../native/linux/vendor/libspa" }
+pipewire = { path = "../native/linux/vendor/pipewire" }
 windows-capture = { path = "../native/windows/vendor/windows-capture" }

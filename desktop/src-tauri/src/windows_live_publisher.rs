@@ -9,8 +9,8 @@ use crate::{
     windows_capture::{self, WindowsCaptureState},
 };
 use livekit::{
-    options::{TrackPublishOptions, TrackSource},
-    prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions},
+    options::TrackPublishOptions,
+    prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions, TrackSource},
     webrtc::{
         video_frame::{I420Buffer, VideoFrame, VideoRotation},
         video_source::{native::NativeVideoSource, RtcVideoSource, VideoResolution},
@@ -43,7 +43,7 @@ pub struct WindowsLivePublisherState(
     AtomicU64,
     tokio::sync::Mutex<()>,
     Arc<Mutex<Option<WindowsLivePublisherStatus>>>,
-    AtomicU64,
+    Arc<AtomicU64>,
 );
 
 struct PublisherTask {
@@ -60,7 +60,7 @@ struct StartReservation<'a> {
     grant_obtained: bool,
     stop: Option<mpsc::Sender<()>>,
     terminal: Arc<Mutex<Option<WindowsLivePublisherStatus>>>,
-    terminal_generation: &'a AtomicU64,
+    terminal_generation: Arc<AtomicU64>,
     generation: u64,
     status: Arc<Mutex<WindowsLivePublisherStatus>>,
     committed: bool,
@@ -80,7 +80,8 @@ impl Drop for StartReservation<'_> {
             let lease_id = self.lease_id;
             let terminal = Arc::clone(&self.terminal);
             let status = Arc::clone(&self.status);
-            let terminal_generation = self.terminal_generation;
+            let terminal_generation = Arc::clone(&self.terminal_generation);
+            let worker_generation = Arc::clone(&terminal_generation);
             let generation = self.generation;
             let cleanup = thread::Builder::new()
                 .name("proctoring-windows-live-cleanup".into())
@@ -94,7 +95,7 @@ impl Drop for StartReservation<'_> {
                         } else {
                             "Canceled publisher start; server release was not confirmed and lease expiry is the fallback.".into()
                         };
-                        if terminal_generation.load(Ordering::Acquire) == generation {
+                        if worker_generation.load(Ordering::Acquire) == generation {
                             if let Ok(mut cached) = terminal.lock() {
                                 *cached = Some(current.clone());
                             }
@@ -174,7 +175,7 @@ pub fn windows_live_publisher_status(
         None => state
             .4
             .lock()
-            .map_err(|_| "Windows live publisher status is unavailable.")
+            .map_err(|_| "Windows live publisher status is unavailable.".into())
             .map(|status| {
                 status
                     .clone()
@@ -195,56 +196,58 @@ pub async fn windows_live_publisher_start(
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     let terminal_generation = state.5.fetch_add(1, Ordering::AcqRel) + 1;
     let generation = state.2.load(Ordering::Acquire);
-    let mut task_state = state
-        .0
-        .lock()
-        .map_err(|_| "Windows live publisher state is unavailable.")?;
-    let _ = reap_finished_task(&mut task_state, &state.1, &state.4)?;
-    if task_state.is_some() {
-        return Err("A Windows live publisher is already active.".into());
-    }
-    state
-        .1
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| "A Windows live publisher is already starting or active.")?;
-    let lease_id = Uuid::new_v4();
-    let reservation_status = Arc::new(Mutex::new(WindowsLivePublisherStatus {
-        state: "starting",
-        session_id: Some(session_id.to_string()),
-        lease_id: Some(lease_id.to_string()),
-        room: None,
-        expires_at: None,
-        transport: "livekit-rust",
-        source: "windows-graphics-capture-display-only",
-        message: "Acquiring a Windows display publisher lease.".into(),
-        published_frames: 0,
-        dropped_frames: 0,
-        lease_release: "pending",
-    }));
-    let mut reservation = StartReservation {
-        active: &state.1,
-        session_id,
-        lease_id,
-        // The lease ID is client-generated, so cancellation can attempt
-        // release even while the grant request is still being awaited.
-        grant_obtained: true,
-        stop: None,
-        terminal: Arc::clone(&state.4),
-        terminal_generation: &state.5,
-        generation: terminal_generation,
-        status: Arc::clone(&reservation_status),
-        committed: false,
-    };
-    *state
-        .4
-        .lock()
-        .map_err(|_| "Windows live publisher status is unavailable.")? = Some(
-        reservation_status
+    let (lease_id, reservation_status, mut reservation) = {
+        let mut task_state = state
+            .0
             .lock()
-            .map_err(|_| "Windows live publisher status is unavailable.")?
-            .clone(),
-    );
-    drop(task_state);
+            .map_err(|_| "Windows live publisher state is unavailable.")?;
+        let _ = reap_finished_task(&mut task_state, &state.1, &state.4)?;
+        if task_state.is_some() {
+            return Err("A Windows live publisher is already active.".into());
+        }
+        state
+            .1
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "A Windows live publisher is already starting or active.")?;
+        let lease_id = Uuid::new_v4();
+        let reservation_status = Arc::new(Mutex::new(WindowsLivePublisherStatus {
+            state: "starting",
+            session_id: Some(session_id.to_string()),
+            lease_id: Some(lease_id.to_string()),
+            room: None,
+            expires_at: None,
+            transport: "livekit-rust",
+            source: "windows-graphics-capture-display-only",
+            message: "Acquiring a Windows display publisher lease.".into(),
+            published_frames: 0,
+            dropped_frames: 0,
+            lease_release: "pending",
+        }));
+        let reservation = StartReservation {
+            active: &state.1,
+            session_id,
+            lease_id,
+            // The lease ID is client-generated, so cancellation can attempt
+            // release even while the grant request is still being awaited.
+            grant_obtained: true,
+            stop: None,
+            terminal: Arc::clone(&state.4),
+            terminal_generation: Arc::clone(&state.5),
+            generation: terminal_generation,
+            status: Arc::clone(&reservation_status),
+            committed: false,
+        };
+        *state
+            .4
+            .lock()
+            .map_err(|_| "Windows live publisher status is unavailable.")? = Some(
+            reservation_status
+                .lock()
+                .map_err(|_| "Windows live publisher status is unavailable.")?
+                .clone(),
+        );
+        (lease_id, reservation_status, reservation)
+    };
 
     let grant = match live_publisher::request_publisher_grant(session_id, lease_id, false).await {
         Ok(grant) => grant,
@@ -352,7 +355,7 @@ async fn stop_publisher(
         return state
             .4
             .lock()
-            .map_err(|_| "Windows live publisher status is unavailable.")
+            .map_err(|_| "Windows live publisher status is unavailable.".into())
             .map(|status| {
                 status
                     .clone()

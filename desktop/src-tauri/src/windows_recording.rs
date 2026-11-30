@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -1132,7 +1132,7 @@ pub(crate) fn run_recording(
                 )
                 .map_err(|error| error.to_string())
         }) {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(error) => {
             let _ = runtime.stop();
             set_terminal_status(&status, "failed", Some(error), started.elapsed());
@@ -2087,7 +2087,7 @@ fn validate_and_hash_mp4(path: &Path) -> Result<(u64, String), String> {
     file.rewind().map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 128 * 1024];
-    let mut limited = file.by_ref().take(size);
+    let mut limited = Read::by_ref(&mut file).take(size);
     let mut total = 0_u64;
     loop {
         let count = limited

@@ -24,8 +24,8 @@ use tauri::{AppHandle, Manager, State, Window};
 #[path = "windows_segment_sink.rs"]
 mod segment_sink;
 pub(crate) use segment_sink::{
-    finalize_media_segment, finalize_mp4_segment, record_source_state, AdmittedRecordingWindow,
-    SinkError, WindowsSegmentReceipt,
+    finalize_media_segment, finalize_media_segment_with_object, finalize_mp4_segment,
+    record_source_state, AdmittedRecordingWindow, SinkError, WindowsSegmentReceipt,
 };
 #[path = "windows_recording.rs"]
 mod recording;
@@ -512,7 +512,11 @@ pub fn windows_gaze_calibration_start(
         .available_monitors()
         .map_err(|_| "Could not inspect connected displays for calibration.".to_owned())?
         .into_iter()
-        .find(|monitor| monitor.name().is_some_and(|name| name == display_id))
+        .find(|monitor| {
+            monitor
+                .name()
+                .is_some_and(|name| name.as_str() == display_id.as_str())
+        })
         .ok_or_else(|| {
             "The selected capture display is not available as a desktop monitor.".to_owned()
         })?;

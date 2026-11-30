@@ -395,6 +395,7 @@ fn find_camera_node_id(
     camera_name: &str,
 ) -> Result<u32, WorkerError> {
     let registry = core.get_registry().map_err(|_| WorkerError::Registry)?;
+    let camera_name = camera_name.to_owned();
     let selected = Arc::new(Mutex::new(None));
     let selected_callback = Arc::clone(&selected);
     let _registry_listener = registry
@@ -405,7 +406,7 @@ fn find_camera_node_id(
             }
             let Some(props) = global.props else { return };
             if props.get("media.class") == Some("Video/Source")
-                && props.get("node.name") == Some(camera_name)
+                && props.get("node.name") == Some(camera_name.as_str())
             {
                 if let Ok(mut id) = selected_callback.lock() {
                     *id = Some(global.id);

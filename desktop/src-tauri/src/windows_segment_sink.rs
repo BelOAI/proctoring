@@ -245,6 +245,11 @@ pub(crate) fn record_source_state(
     {
         return Err(SinkError::InvalidTimeline);
     }
+    let coverage_state = match &state {
+        CoverageState::Gap => "gap",
+        CoverageState::Unavailable => "unavailable",
+        CoverageState::Captured => unreachable!(),
+    };
     let mut journal = journal.lock().map_err(|_| SinkError::JournalLock)?;
     journal.record_coverage(
         session_id,
@@ -259,11 +264,7 @@ pub(crate) fn record_source_state(
         "sourceId": source_id,
         "startedAtMs": started_at_ms,
         "endedAtMs": ended_at_ms,
-        "coverageState": match state {
-            CoverageState::Gap => "gap",
-            CoverageState::Unavailable => "unavailable",
-            CoverageState::Captured => unreachable!(),
-        },
+        "coverageState": coverage_state,
         "reason": reason
     }))
     .map_err(JournalError::from)?;
