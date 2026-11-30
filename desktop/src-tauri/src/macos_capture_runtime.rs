@@ -1412,11 +1412,7 @@ fn start_capture(
         Arc::clone(journal),
         Arc::clone(gaze_calibration),
     );
-    let ocr_analysis = MacOcrSampler::start(
-        session_id,
-        origin_nanoseconds,
-        Arc::clone(journal),
-    );
+    let ocr_analysis = MacOcrSampler::start(session_id, origin_nanoseconds, Arc::clone(journal));
     *active = Some(ActiveCapture {
         session_id,
         origin_nanoseconds,

@@ -83,7 +83,9 @@ impl MacOcrSampler {
             Ok(worker) => Some(worker),
             Err(_) => {
                 record_error(&errors, "native OCR worker could not be started");
-                tracing::warn!("macOS OCR worker could not be started; samples will be unavailable");
+                tracing::warn!(
+                    "macOS OCR worker could not be started; samples will be unavailable"
+                );
                 None
             }
         };
@@ -113,7 +115,10 @@ impl MacOcrSampler {
         }
         self.last_sample_ns
             .insert(frame.source_id.clone(), frame.timestamp_nanoseconds);
-        let offset = frame.timestamp_nanoseconds.saturating_sub(self.origin_nanoseconds).max(1);
+        let offset = frame
+            .timestamp_nanoseconds
+            .saturating_sub(self.origin_nanoseconds)
+            .max(1);
         let captured_at_ms = wall_clock_ms();
         if self.worker.is_none() {
             let backend = UnavailableOcrBackend::new("native OCR worker could not be started");
@@ -122,16 +127,14 @@ impl MacOcrSampler {
                 captured_at_ms,
                 image: &[],
             });
-            append_result(
-                &self.journal,
-                self.session_id,
-                offset,
-                output,
-                &self.errors,
-            );
+            append_result(&self.journal, self.session_id, offset, output, &self.errors);
             return;
         }
-        let mut pending = self.pending.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pending = self
+            .pending
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if frame.dropped_before > 0 {
             add_drop(
                 &mut pending.dropped,
@@ -155,16 +158,27 @@ impl MacOcrSampler {
         } else {
             None
         };
-        if !pending.jobs.contains_key(&frame.source_id)
-            && pending.jobs.len() >= MAX_PENDING_SOURCES
+        if !pending.jobs.contains_key(&frame.source_id) && pending.jobs.len() >= MAX_PENDING_SOURCES
         {
-            add_drop(&mut pending.dropped, &frame.source_id, 1, offset, captured_at_ms);
+            add_drop(
+                &mut pending.dropped,
+                &frame.source_id,
+                1,
+                offset,
+                captured_at_ms,
+            );
             drop(pending);
             self.pending.1.notify_one();
             return;
         }
         if pending.jobs.contains_key(&frame.source_id) {
-            add_drop(&mut pending.dropped, &frame.source_id, 1, offset, captured_at_ms);
+            add_drop(
+                &mut pending.dropped,
+                &frame.source_id,
+                1,
+                offset,
+                captured_at_ms,
+            );
         }
         let row_stride = frame.bytes_per_row as usize;
         let source_id = frame.source_id;
@@ -230,7 +244,10 @@ fn run_worker(
         let (job, dropped, closed) = {
             let mut state = pending.0.lock().unwrap_or_else(|error| error.into_inner());
             while state.jobs.is_empty() && state.dropped.is_empty() && !state.closed {
-                state = pending.1.wait(state).unwrap_or_else(|error| error.into_inner());
+                state = pending
+                    .1
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
             }
             let job = take_next_job(&mut state);
             let dropped = std::mem::take(&mut state.dropped);
@@ -244,38 +261,30 @@ fn run_worker(
             continue;
         };
         let output = if let Some(reason) = frame.invalid_reason {
-            failed_output(
-                &*backend,
-                &frame.source_id,
-                frame.captured_at_ms,
-                reason,
-            )
+            failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
         } else {
             match backend.availability() {
-            OcrAvailability::Unavailable(_) => backend.recognize(OcrRequest {
-                source_id: &frame.source_id,
-                captured_at_ms: frame.captured_at_ms,
-                image: &[],
-            }),
-            OcrAvailability::Available => match rgb_frame_to_ppm(
-                frame.width,
-                frame.height,
-                frame.row_stride,
-                "BGRA",
-                &frame.pixels,
-            ) {
-                Ok(image) => backend.recognize(OcrRequest {
+                OcrAvailability::Unavailable(_) => backend.recognize(OcrRequest {
                     source_id: &frame.source_id,
                     captured_at_ms: frame.captured_at_ms,
-                    image: &image,
+                    image: &[],
                 }),
-                Err(reason) => failed_output(
-                    &*backend,
-                    &frame.source_id,
-                    frame.captured_at_ms,
-                    reason,
-                ),
-            },
+                OcrAvailability::Available => match rgb_frame_to_ppm(
+                    frame.width,
+                    frame.height,
+                    frame.row_stride,
+                    "BGRA",
+                    &frame.pixels,
+                ) {
+                    Ok(image) => backend.recognize(OcrRequest {
+                        source_id: &frame.source_id,
+                        captured_at_ms: frame.captured_at_ms,
+                        image: &image,
+                    }),
+                    Err(reason) => {
+                        failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
+                    }
+                },
             }
         };
         append_result(
@@ -330,9 +339,7 @@ fn append_result(
         record_error(errors, "OCR result could not be serialized");
         return;
     };
-    let occurred_at_ms = (timeline_offset_ns / 1_000_000)
-        .min(i64::MAX as u64)
-        .max(1) as i64;
+    let occurred_at_ms = (timeline_offset_ns / 1_000_000).min(i64::MAX as u64).max(1) as i64;
     let Ok(mut journal) = journal.lock() else {
         record_error(errors, "OCR result could not lock the local journal");
         return;
@@ -341,7 +348,10 @@ fn append_result(
         .append_event_next(session_id, "analysis.ocr", occurred_at_ms, &payload)
         .is_err()
     {
-        record_error(errors, "OCR result could not be appended to the local journal");
+        record_error(
+            errors,
+            "OCR result could not be appended to the local journal",
+        );
     }
 }
 
@@ -369,7 +379,10 @@ fn append_dropped_events(
             .min(i64::MAX as u64)
             .max(1) as i64;
         let Ok(mut journal) = journal.lock() else {
-            record_error(errors, "OCR overload event could not lock the local journal");
+            record_error(
+                errors,
+                "OCR overload event could not lock the local journal",
+            );
             continue;
         };
         if journal
@@ -381,7 +394,10 @@ fn append_dropped_events(
             )
             .is_err()
         {
-            record_error(errors, "OCR overload event could not be appended to the local journal");
+            record_error(
+                errors,
+                "OCR overload event could not be appended to the local journal",
+            );
         }
     }
 }
@@ -401,11 +417,13 @@ fn add_drop(
     timeline_offset_ns: u64,
     captured_at_ms: i64,
 ) {
-    let entry = dropped.entry(source_id.to_owned()).or_insert(DroppedSample {
-        count: 0,
-        timeline_offset_ns,
-        captured_at_ms,
-    });
+    let entry = dropped
+        .entry(source_id.to_owned())
+        .or_insert(DroppedSample {
+            count: 0,
+            timeline_offset_ns,
+            captured_at_ms,
+        });
     entry.count = entry.count.saturating_add(count);
     entry.timeline_offset_ns = timeline_offset_ns;
     entry.captured_at_ms = captured_at_ms;
@@ -437,7 +455,10 @@ mod tests {
     fn worker_errors_are_bounded_and_do_not_include_sensitive_context() {
         let errors = Arc::new(Mutex::new(Vec::new()));
         for _ in 0..(MAX_WORKER_ERRORS + 3) {
-            record_error(&errors, "OCR result could not be appended to the local journal");
+            record_error(
+                &errors,
+                "OCR result could not be appended to the local journal",
+            );
         }
         let errors = errors.lock().unwrap();
         assert_eq!(errors.len(), MAX_WORKER_ERRORS);
