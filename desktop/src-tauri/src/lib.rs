@@ -3,6 +3,8 @@ mod capture;
 #[cfg(target_os = "linux")]
 mod linux_capture;
 #[cfg(target_os = "linux")]
+mod linux_capture_runtime;
+#[cfg(target_os = "linux")]
 mod linux_live_publisher;
 #[cfg(target_os = "linux")]
 mod linux_ocr;

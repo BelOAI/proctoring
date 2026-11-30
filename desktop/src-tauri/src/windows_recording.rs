@@ -956,7 +956,7 @@ struct Recorder {
     camera_analysis: CameraAnalysisWorker,
     display_ocr: WindowsOcrSampler,
     input_activity: Option<InputActivityWorker>,
-    process_risk: ProcessRiskWorker,
+    process_risk: Option<ProcessRiskWorker>,
     gaze_calibration: Arc<Mutex<super::WindowsGazeCalibration>>,
     next_camera_sample_ns: u64,
 }
@@ -1191,7 +1191,7 @@ pub(crate) fn run_recording(
         camera_analysis,
         display_ocr,
         input_activity,
-        process_risk,
+        process_risk: Some(process_risk),
         gaze_calibration,
         next_camera_sample_ns: CAMERA_SAMPLE_INTERVAL_NS,
     };
@@ -1272,7 +1272,7 @@ pub(crate) fn run_recording(
         tracing::warn!(%error, "Windows display OCR event could not be persisted");
     }
     let finalized_segments = recorder.finalized_count();
-    drop(recorder.process_risk);
+    drop(recorder.process_risk.take());
     if let Some(mut input_activity) = recorder.input_activity.take() {
         input_activity.finish(&recorder.journal, session_id, recorder.timeline_offset_ms);
     }

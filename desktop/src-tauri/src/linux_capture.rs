@@ -8,12 +8,13 @@
 
 use crate::{
     linux_capture_runtime::{LinuxEvidenceRecorder, LinuxRecorderStatus},
+    linux_live_publisher,
     linux_ocr::LinuxOcrSampler,
     DesktopState,
 };
 use proctoring_analysis_runtime::activity::{
     InputActivityAccumulator, InputActivityObservation, ProcessRiskEvaluator,
-    ProcessRiskObservation, ProcessRiskPolicy, ProcessRiskRule, ProcessRiskState,
+    ProcessRiskObservation, ProcessRiskPolicy, ProcessRiskState, ProcessRule,
 };
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeAnalyzer, GazeBackend, GazeCalibration, GazeCalibrationCollector,
@@ -36,7 +37,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{command, AppHandle, Manager, State, Window};
 use uuid::Uuid;
@@ -99,10 +100,10 @@ impl LinuxProcessRiskWorker {
                     );
                     return;
                 }
-                let rules: Vec<ProcessRiskRule> = spec
+                let rules: Vec<ProcessRule> = spec
                     .rules
                     .iter()
-                    .map(|rule| ProcessRiskRule {
+                    .map(|rule| ProcessRule {
                         id: rule.id.clone(),
                         executable_names: rule.executable_names.clone(),
                     })

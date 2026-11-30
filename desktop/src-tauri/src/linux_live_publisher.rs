@@ -11,8 +11,8 @@ use crate::{
     live_publisher::{self, PublisherGrant},
 };
 use livekit::{
-    options::{TrackPublishOptions, TrackSource},
-    prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions},
+    options::TrackPublishOptions,
+    prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions, TrackSource},
     webrtc::{
         video_frame::{I420Buffer, VideoFrame, VideoRotation},
         video_source::{native::NativeVideoSource, RtcVideoSource, VideoResolution},
@@ -148,27 +148,29 @@ pub async fn linux_live_publisher_start(
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     let generation = state.2.load(Ordering::Acquire);
-    let mut task_state = state
-        .0
-        .lock()
-        .map_err(|_| "Linux live publisher state is unavailable.")?;
-    let reaped = match reap_finished_task(&mut task_state) {
-        Ok(reaped) => reaped,
-        Err(error) => {
+    {
+        let mut task_state = state
+            .0
+            .lock()
+            .map_err(|_| "Linux live publisher state is unavailable.")?;
+        let reaped = match reap_finished_task(&mut task_state) {
+            Ok(reaped) => reaped,
+            Err(error) => {
+                state.1.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        if reaped {
             state.1.store(false, Ordering::Release);
-            return Err(error);
         }
-    };
-    if reaped {
-        state.1.store(false, Ordering::Release);
+        if task_state.is_some() {
+            return Err("A Linux live publisher is already active.".into());
+        }
+        state
+            .1
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "A Linux live publisher is already starting or active.")?;
     }
-    if task_state.is_some() {
-        return Err("A Linux live publisher is already active.".into());
-    }
-    state
-        .1
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| "A Linux live publisher is already starting or active.")?;
 
     let lease_id = Uuid::new_v4();
     let mut reservation = StartReservation {
@@ -179,7 +181,6 @@ pub async fn linux_live_publisher_start(
         stop: None,
         committed: false,
     };
-    drop(task_state);
     let grant = match live_publisher::request_publisher_grant(session_id, lease_id, false).await {
         Ok(grant) => grant,
         Err(error) => {
