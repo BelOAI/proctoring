@@ -1271,13 +1271,14 @@ pub(crate) fn run_recording(
     for error in recorder.display_ocr.finish() {
         tracing::warn!(%error, "Windows display OCR event could not be persisted");
     }
+    let finalized_segments = recorder.finalized_count();
     drop(recorder.process_risk);
     if let Some(mut input_activity) = recorder.input_activity.take() {
         input_activity.finish(&recorder.journal, session_id, recorder.timeline_offset_ms);
     }
     let payload = serde_json::json!({
         "state": terminal_state,
-        "finalizedSegments": recorder.finalized_count(),
+        "finalizedSegments": finalized_segments,
         "error": first_error,
     });
     if let Ok(encoded) = serde_json::to_vec(&payload) {
@@ -1564,7 +1565,8 @@ fn recover_staged_segments(
             }
             match validate_and_hash_mp4(media_path) {
                 Ok((size, sha))
-                    if Some(size) == metadata.size_bytes && Some(sha) == metadata.sha256 => {}
+                    if Some(size) == metadata.size_bytes
+                        && Some(sha.as_str()) == metadata.sha256.as_deref() => {}
                 Ok(_) => {
                     persist_metadata_disposition(
                         session_id,

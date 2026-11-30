@@ -786,7 +786,8 @@ mod tests {
             .try_send(VideoEvent::Topology { streams: vec![] })
             .unwrap();
         let dropped = AtomicU64::new(3);
-        try_send_frame(&sender, &dropped, test_frame(3));
+        let frame = test_frame(dropped.swap(0, Ordering::Relaxed));
+        try_send_frame(&sender, &dropped, frame);
         assert_eq!(dropped.load(Ordering::Relaxed), 4);
 
         let _ = receiver.try_recv().unwrap();
