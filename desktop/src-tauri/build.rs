@@ -8,6 +8,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    #[cfg(target_os = "macos")]
     if target_os == "macos" {
         swift_rs::SwiftLinker::new("13.0")
             .with_package("ProctoringMacCapture", "../native/macos")
@@ -27,5 +28,7 @@ fn main() {
         }
         println!("cargo:rerun-if-changed=../native/macos");
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = target_os;
     tauri_build::build()
 }

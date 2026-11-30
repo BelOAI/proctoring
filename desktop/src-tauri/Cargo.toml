@@ -15,6 +15,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
 swift-rs = { version = "1.0.9", features = ["build"] }
 
 [features]
@@ -60,4 +62,5 @@ proctoring-linux-capture = { path = "../native/linux" }
 livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
 
 [patch.crates-io]
+libspa = { path = "../native/linux/vendor/libspa" }
 windows-capture = { path = "../native/windows/vendor/windows-capture" }

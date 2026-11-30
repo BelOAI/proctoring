@@ -123,6 +123,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install Clang 22 for LiveKit WebRTC bindings
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          clang++-22 --version
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |

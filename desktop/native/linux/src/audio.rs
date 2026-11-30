@@ -1,5 +1,6 @@
 use crate::{CaptureError, SessionClock};
-use cpal::{Device, DeviceTrait, HostTrait, SampleFormat, StreamConfig, StreamTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, SampleFormat, StreamConfig};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     sync::{

@@ -5,9 +5,9 @@
 //! downstream encoding and disk I/O belong to another worker.
 
 use crate::{CaptureError, PortalStream, SessionClock};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use pipewire as pw;
-use pw::registry::ObjectType;
+use pw::types::ObjectType;
 use pw::{properties::properties, spa};
 use spa::pod::Pod;
 use std::{
@@ -217,14 +217,14 @@ impl VideoCapture {
                 let _ = worker.join();
                 Err(CaptureError::Backend(error))
             }
-            Err(RecvTimeoutError::Timeout) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = stop.send(());
                 let _ = worker.join();
                 Err(CaptureError::Backend(
                     "PipeWire stream setup did not finish within five seconds".into(),
                 ))
             }
-            Err(RecvTimeoutError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = worker.join();
                 Err(CaptureError::Backend(
                     "PipeWire worker exited before stream setup completed".into(),
@@ -233,7 +233,10 @@ impl VideoCapture {
         }
     }
 
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<VideoEvent, RecvTimeoutError> {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<VideoEvent, crossbeam_channel::RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
     }
 
@@ -309,7 +312,7 @@ enum PipeWireTarget {
 }
 
 fn record_camera_global(
-    global: pw::registry::GlobalObject<&spa::utils::dict::DictRef>,
+    global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>,
     cameras: &Mutex<Vec<CameraDevice>>,
 ) {
     let Some(props) = global.props else { return };

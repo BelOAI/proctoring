@@ -16,7 +16,7 @@ mod video;
 mod x11;
 
 pub use activity::{
-    LinuxInputActivityError, LinuxProcessRiskError, LinuxProcessSnapshot, X11InputSampler,
+    LinuxInputActivityError, LinuxProcessSnapshot, LinuxProcessSnapshotError, X11InputSampler,
     snapshot_linux_processes,
 };
 pub use audio::{AudioCapture, AudioDevice, AudioMessage, AudioRole, enumerate_audio_devices};

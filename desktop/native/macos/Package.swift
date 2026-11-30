@@ -5,7 +5,7 @@ let package = Package(
     name: "ProctoringMacCapture",
     platforms: [.macOS(.v13)],
     products: [
-        .library(name: "ProctoringMacCapture", targets: ["ProctoringMacCapture"]),
+        .library(name: "ProctoringMacCapture", type: .static, targets: ["ProctoringMacCapture"]),
     ],
     targets: [
         .target(name: "ProctoringMacCapture"),
