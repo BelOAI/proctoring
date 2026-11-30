@@ -1,0 +1,207 @@
+openapi: 3.1.0
+info:
+  title: BeloAI Platform Proctoring Entitlements
+  version: 1.0.0
+  description: >-
+    Host-side internal contract used by the Hydra consent service to prepare
+    current participant entitlements. Implemented by BeloAI Platform, not by
+    the proctoring toolkit server.
+servers:
+  - url: https://platform.internal
+    description: Replace with the private Platform service origin.
+paths:
+  /internal/proctoring/v1/entitlements/prepare:
+    post:
+      operationId: prepareProctoringEntitlements
+      summary: Resolve current eligibility and recording retention
+      description: >-
+        Resolve the authenticated subject's current registration, consent,
+        eligibility, active recording window, and season retention boundary.
+        The tour ID is only a lookup hint. The caller must be the trusted Hydra
+        consent service; browser and desktop input is not authoritative.
+      security:
+        - HydraConsentService: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareEntitlementsRequest'
+      responses:
+        '200':
+          description: Current eligible participant entitlement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProctoringClaim'
+        '403':
+          description: Subject is ineligible or the recording window is closed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EligibilityDenial'
+        '503':
+          description: Authoritative season retention could not be resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetentionUnavailable'
+components:
+  securitySchemes:
+    HydraConsentService:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque service credential
+  schemas:
+    PrepareEntitlementsRequest:
+      type: object
+      additionalProperties: false
+      required: [subject, tour_id]
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Subject resolved by Hydra Admin API for the consented identity.
+        tour_id:
+          type: string
+          format: uuid
+          description: Eligibility lookup hint supplied by the host launch route.
+    ProctoringClaim:
+      type: object
+      additionalProperties: false
+      required: [schema_version, entitlements]
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+        entitlements:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/ParticipantEntitlement'
+    ParticipantEntitlement:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - host_reference
+        - session_id
+        - collection_id
+        - scopes
+        - capture_policy_version
+        - recording_deadline
+        - upload_deadline
+        - retention_deadline
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Opaque stable entitlement reference; contains no participant data.
+        kind:
+          type: string
+          const: participant
+        host_reference:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: >-
+            Required opaque host mapping reference for the admitted toolkit
+            session; do not include participant data.
+        session_id:
+          type: 'null'
+          description: Must be null before the toolkit creates its session UUID.
+        collection_id:
+          type: string
+          format: uuid
+          description: Contest/stage collection used for the host projection cursor.
+        scopes:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: ["session:create", "session:write", "evidence:write", "live:publish", "analysis:process-risk"]
+          description: Only the scopes approved by current host policy.
+        capture_policy_version:
+          type: integer
+          minimum: 1
+        process_risk_policy:
+          $ref: '#/components/schemas/ProcessRiskPolicy'
+          description: >-
+            Optional host-owned exact-basename policy. Include only when current
+            host policy explicitly authorizes analysis:process-risk; the toolkit
+            does not define prohibited applications.
+        recording_deadline:
+          type: integer
+          format: int64
+          description: Unix seconds; authoritative exclusive recording deadline.
+        upload_deadline:
+          type: integer
+          format: int64
+          description: Must equal recording_deadline plus 604800 seconds.
+        retention_deadline:
+          type: integer
+          format: int64
+          description: Resolved season retention boundary; must not precede upload_deadline.
+    ProcessRiskPolicy:
+      type: object
+      description: Compact serialized JSON policy is limited to 2,048 bytes for OS credential-store caching.
+      x-max-serialized-bytes: 2048
+      additionalProperties: false
+      required: [version, snapshot_interval_secs, rules]
+      properties:
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9._-]+$'
+        snapshot_interval_secs:
+          type: integer
+          minimum: 30
+          maximum: 3600
+          description: Host-selected process snapshot cadence.
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ProcessRiskRule'
+    ProcessRiskRule:
+      type: object
+      additionalProperties: false
+      required: [id, executable_names]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9._-]+$'
+        executable_names:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._ -]+$'
+            description: Exact executable basename only; no paths, globs, or arguments.
+    EligibilityDenial:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [ineligible, recording_closed]
+    RetentionUnavailable:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: retention_unavailable

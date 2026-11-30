@@ -1,0 +1,20 @@
+{
+  "name": "@beloai/proctoring-review",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "peerDependencies": { "react": ">=18" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/clean-dist.mjs && tsc --project tsconfig.json --noEmit false --declaration --outDir dist && node scripts/copy-assets.mjs",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "@types/react": "^19.0.0", "typescript": "~5.8.0" },
+  "files": ["dist"],
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./style.css": "./dist/style.css"
+  }
+}

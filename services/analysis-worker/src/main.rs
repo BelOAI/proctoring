@@ -1,0 +1,2227 @@
+use proctoring_analysis_runtime::speech_overlap::{
+    NativeSpeechOverlapBackend, SpeechOverlapAvailability, SpeechOverlapCliBackend,
+    SpeechOverlapObservation, SpeechOverlapRequest, SpeechOverlapStatus,
+    UnavailableSpeechOverlapBackend,
+};
+use proctoring_analysis_runtime::transcription::{
+    NativeTranscriptionBackend, TranscriptStatus as RuntimeTranscriptStatus, TranscriptionRequest,
+    WhisperCppBackend,
+};
+use proctoring_contracts::{
+    AnalysisProvenance, AutomatedFinding, AutomatedFindingCreate, AutomatedFindingPage,
+    CoveragePage, CoverageRange, CoverageState, FindingSeverity, FindingStatus, PlaybackItem,
+    PlaybackPage, RetentionStatus, TranscriptPage, TranscriptSegment, TranscriptSegmentCreate,
+    TranscriptStatus,
+};
+use reqwest::blocking::{Client, Response};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WAV_BYTES: u64 = 1_000_128;
+const MAX_API_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SESSION_OBJECTS: usize = 100_000;
+const MAX_SESSION_TRANSCRIPTS: usize = 100_000;
+const MAX_SESSION_FINDINGS: usize = 100_000;
+const MAX_WINDOW_MS: i64 = 30_000;
+const SIGNED_URL_MIN_REMAINING_SECS: i64 = 30;
+const PAGE_SIZE: u16 = 1;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const API_ATTEMPTS: usize = 4;
+const API_RETRY_BASE: Duration = Duration::from_millis(250);
+const API_RETRY_MAX: Duration = Duration::from_secs(5);
+const ANALYZER_COMPONENT: &str = "proctoring.analysis-worker.audio-extraction";
+const ANALYZER_CONFIG: &str = "ffmpeg-mono-s16le-16000;window=30s;pipeline=1";
+
+struct Config {
+    api_base: String,
+    token: Option<Zeroizing<String>>,
+    session_id: Uuid,
+    state_dir: PathBuf,
+    temp_dir: PathBuf,
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+impl Config {
+    fn from_env() -> Result<Self, String> {
+        let api_base = env::var("PROCTORING_API_BASE")
+            .map_err(|_| "PROCTORING_API_BASE is required".to_owned())?;
+        let token = env::var("PROCTORING_ANALYSIS_TOKEN")
+            .ok()
+            .map(Zeroizing::new);
+        let session_id = env::var("PROCTORING_SESSION_ID")
+            .map_err(|_| "PROCTORING_SESSION_ID is required".to_owned())?
+            .parse::<Uuid>()
+            .map_err(|_| "PROCTORING_SESSION_ID must be a UUID".to_owned())?;
+        let state_dir = env::var_os("PROCTORING_ANALYZER_STATE_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "PROCTORING_ANALYZER_STATE_DIR is required".to_owned())?;
+        let temp_dir = env::var_os("PROCTORING_TRANSCRIPTION_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join("tmp"));
+        let ffmpeg = env::var_os("PROCTORING_FFMPEG_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let ffprobe = env::var_os("PROCTORING_FFPROBE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("ffprobe"));
+        if token.as_ref().is_some_and(|value| {
+            value.trim().is_empty()
+                || value
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        }) || api_base.trim().is_empty()
+        {
+            return Err(
+                "API base must be non-empty and a supplied analysis token must be valid".into(),
+            );
+        }
+        validate_base(&api_base)?;
+        fs::create_dir_all(&state_dir)
+            .map_err(|_| "Analyzer state directory is unavailable".to_owned())?;
+        fs::create_dir_all(&temp_dir)
+            .map_err(|_| "Analyzer temporary directory is unavailable".to_owned())?;
+        set_private_dir(&state_dir)?;
+        set_private_dir(&temp_dir)?;
+        Ok(Self {
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            token,
+            session_id,
+            state_dir,
+            temp_dir,
+            ffmpeg,
+            ffprobe,
+        })
+    }
+}
+
+fn validate_base(value: &str) -> Result<(), String> {
+    if has_userinfo_delimiter(value) {
+        return Err("API base URL must not contain user information".into());
+    }
+    let url = reqwest::Url::parse(value).map_err(|_| "API base URL is invalid".to_owned())?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if url.host().is_none()
+        || (url.scheme() != "https" && !(loopback && url.scheme() == "http"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("API base must use HTTPS except for loopback development".into());
+    }
+    Ok(())
+}
+
+fn set_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "Could not restrict analyzer directory permissions".to_owned())?;
+    }
+    Ok(())
+}
+
+fn has_userinfo_delimiter(value: &str) -> bool {
+    value
+        .split_once("://")
+        .and_then(|(_, remainder)| remainder.split(['/', '?', '#']).next())
+        .is_none_or(|authority| authority.contains('@'))
+}
+
+struct Api {
+    root: String,
+    token: Zeroizing<String>,
+    client: Client,
+}
+
+impl Api {
+    fn new(config: &Config) -> Result<Self, String> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "Could not initialize bounded API client".to_owned())?;
+        Ok(Self {
+            root: format!("{}/v1", config.api_base),
+            token: config
+                .token
+                .as_ref()
+                .map(|token| Zeroizing::new(token.to_string()))
+                .ok_or_else(|| "PROCTORING_ANALYSIS_TOKEN is required".to_owned())?,
+            client,
+        })
+    }
+
+    fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.root, path);
+        let response = send_with_retry(|| self.client.get(&url).bearer_auth(self.token.as_str()))?;
+        decode_response(response)
+    }
+
+    fn post_json<T: for<'de> Deserialize<'de>, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.root, path);
+        let response = send_with_retry(|| {
+            self.client
+                .post(&url)
+                .bearer_auth(self.token.as_str())
+                .json(body)
+        })?;
+        decode_response(response)
+    }
+
+    fn post_finding(
+        &self,
+        session: Uuid,
+        body: &AutomatedFindingCreate,
+    ) -> Result<AutomatedFinding, String> {
+        self.post_json(&format!("/sessions/{session}/analysis/findings"), body)
+    }
+}
+
+/// Retry only safe reads and idempotent analysis writes. Server write
+/// idempotency is keyed by the deterministic transcript/finding ID and exact
+/// payload, so a response lost after commit can be replayed unchanged.
+fn send_with_retry(
+    mut request: impl FnMut() -> reqwest::blocking::RequestBuilder,
+) -> Result<Response, String> {
+    for attempt in 0..API_ATTEMPTS {
+        match request().send() {
+            Ok(response) if retryable_status(response.status()) && attempt + 1 < API_ATTEMPTS => {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                drop(response);
+                thread::sleep(api_retry_delay(attempt, retry_after));
+            }
+            Ok(response) => return Ok(response),
+            Err(_) if attempt + 1 < API_ATTEMPTS => {
+                thread::sleep(api_retry_delay(attempt, None));
+            }
+            Err(_) => {
+                return Err(
+                    "API request failed after bounded retries; no token or signed URL was logged"
+                        .into(),
+                );
+            }
+        }
+    }
+    Err("API request failed after bounded retries; no token or signed URL was logged".into())
+}
+
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429) || status.is_server_error()
+}
+
+fn api_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    let factor = 1_u32 << attempt.min(4);
+    let exponential = API_RETRY_BASE.saturating_mul(factor);
+    let jitter = Duration::from_millis(u64::from(Uuid::new_v4().as_bytes()[0] % 151));
+    let requested = retry_after.unwrap_or_default().min(API_RETRY_MAX);
+    exponential
+        .saturating_add(jitter)
+        .max(requested)
+        .min(API_RETRY_MAX)
+}
+
+fn decode_response<T: for<'de> Deserialize<'de>>(response: Response) -> Result<T, String> {
+    if !response.status().is_success() {
+        return Err(format!("API returned HTTP {}", response.status().as_u16()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_API_RESPONSE_BYTES)
+    {
+        return Err("API response exceeds the configured size limit".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_API_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "API response could not be read".to_owned())?;
+    if bytes.len() as u64 > MAX_API_RESPONSE_BYTES {
+        return Err("API response exceeds the configured size limit".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "API returned an invalid response body".to_owned())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("analysis worker failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let config = Config::from_env()?;
+    let session = config.session_id;
+    let store = Store::open(config.state_dir.join(format!("session-{session}.sqlite3")))?;
+    if store
+        .retention_deadline()?
+        .is_some_and(|deadline| now_seconds() >= deadline)
+    {
+        store.purge(session)?;
+        println!("Session retention has ended; pending local transcript data was purged.");
+        return Ok(());
+    }
+    let api = Api::new(&config)?;
+    let retention: RetentionStatus = api.get_json(&format!("/sessions/{session}/retention"))?;
+    if retention.session_id != session {
+        return Err("Retention API returned a different session".into());
+    }
+    if retention.retained_deleted_at.is_some() || now_seconds() >= retention.retention_deadline {
+        store.set_retention_deadline(retention.retention_deadline)?;
+        store.purge(session)?;
+        println!("Session retention has ended; pending local transcript data was purged.");
+        return Ok(());
+    }
+    store.set_retention_deadline(retention.retention_deadline)?;
+    let backend = match WhisperCppBackend::discover() {
+        Ok(backend)
+            if matches!(
+                backend.availability(),
+                proctoring_analysis_runtime::transcription::TranscriptionAvailability::Available
+            ) =>
+        {
+            Some(backend)
+        }
+        _ => None,
+    };
+    let speech_backend: Box<dyn NativeSpeechOverlapBackend> =
+        match SpeechOverlapCliBackend::discover() {
+            Ok(backend) => match backend.availability() {
+                SpeechOverlapAvailability::Available => Box::new(backend),
+                SpeechOverlapAvailability::Unavailable(reason) => {
+                    Box::new(UnavailableSpeechOverlapBackend::new(reason))
+                }
+            },
+            Err(reason) => Box::new(UnavailableSpeechOverlapBackend::new(reason)),
+        };
+
+    // Retried writes are sent before any new inference. Each payload was
+    // committed locally before its first request and remains byte-for-byte
+    // stable until the server confirms it.
+    flush_pending(&api, &store, session, retention.retention_deadline)?;
+    let existing = server_transcript_ids(&api, session)?;
+    let existing_findings = server_finding_ids(&api, session)?;
+    let coverage = server_coverage(&api, session)?;
+    let ffmpeg_version = binary_version(&config.ffmpeg)?;
+    let ffprobe_version = binary_version(&config.ffprobe)?;
+    let mut finding_count = existing_findings.len();
+    let prepared = for_each_playback(&api, session, |item| {
+        process_playback_item(
+            &config,
+            &api,
+            &store,
+            session,
+            retention.retention_deadline,
+            backend.as_ref(),
+            speech_backend.as_ref(),
+            &existing,
+            &existing_findings,
+            &mut finding_count,
+            &coverage,
+            &ffmpeg_version,
+            &ffprobe_version,
+            item,
+        )
+    })?;
+    println!(
+        "Analysis complete: {prepared} transcript windows prepared or confirmed; {finding_count} findings exist or were confirmed."
+    );
+    Ok(())
+}
+
+fn for_each_playback(
+    api: &Api,
+    session: Uuid,
+    process: impl FnMut(PlaybackItem) -> Result<usize, String>,
+) -> Result<usize, String> {
+    walk_playback_pages(
+        |after| {
+            let cursor = after
+                .map(|value| format!("&after_object_id={value}"))
+                .unwrap_or_default();
+            api.get_json(&format!(
+                "/sessions/{session}/playback?limit={PAGE_SIZE}{cursor}"
+            ))
+        },
+        process,
+    )
+}
+
+fn walk_playback_pages(
+    mut fetch: impl FnMut(Option<Uuid>) -> Result<PlaybackPage, String>,
+    mut process: impl FnMut(PlaybackItem) -> Result<usize, String>,
+) -> Result<usize, String> {
+    let mut object_count = 0usize;
+    let mut transcript_count = 0usize;
+    let mut after: Option<Uuid> = None;
+    loop {
+        let page = fetch(after)?;
+        if page.items.len() > PAGE_SIZE as usize {
+            return Err("Playback API exceeded the requested page size".into());
+        }
+        let page_last = page.items.last().map(|item| item.object_id);
+        if page.next_object_id.is_some() && page.next_object_id != page_last {
+            return Err("Playback API returned a non-advancing cursor".into());
+        }
+        if page.next_object_id == after {
+            return Err("Playback API returned a non-advancing cursor".into());
+        }
+        for item in page.items {
+            object_count += 1;
+            if object_count > MAX_SESSION_OBJECTS {
+                return Err("Session playback exceeds the configured object limit".into());
+            }
+            // Process and download this item's fresh URL before requesting the
+            // next one-object page; signed URLs are short lived.
+            transcript_count = transcript_count.saturating_add(process(item)?);
+            if transcript_count > MAX_SESSION_TRANSCRIPTS {
+                return Err("Session transcription exceeds the configured window limit".into());
+            }
+        }
+        match page.next_object_id {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(transcript_count)
+}
+
+fn process_playback_item(
+    config: &Config,
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+    backend: Option<&WhisperCppBackend>,
+    speech_backend: &dyn NativeSpeechOverlapBackend,
+    existing: &std::collections::HashSet<Uuid>,
+    existing_findings: &std::collections::HashSet<Uuid>,
+    finding_count: &mut usize,
+    coverage: &[CoverageRange],
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+    item: PlaybackItem,
+) -> Result<usize, String> {
+    if !is_audio_source(&item.source_id) {
+        return Ok(0);
+    }
+    if item.ended_at_ms <= item.started_at_ms {
+        return Ok(0);
+    }
+    let ranges = captured_intersections(coverage, &item);
+    if ranges.is_empty() {
+        return Ok(0);
+    }
+    if item.media_validation_status == "pending" {
+        // Validation is asynchronous. Leave the object for the next run so a
+        // later valid result can be transcribed without an immutable
+        // unavailable transcript blocking it.
+        return Ok(0);
+    }
+    if item.media_validation_status != "valid" {
+        let count = emit_unavailable(
+            api,
+            store,
+            session,
+            retention_deadline,
+            backend,
+            existing,
+            &item,
+            &ranges,
+            TranscriptStatus::Unavailable,
+            &format!("media_validation_{}", item.media_validation_status),
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        emit_overlap_without_audio(
+            api,
+            store,
+            session,
+            retention_deadline,
+            existing_findings,
+            finding_count,
+            &item,
+            &ranges,
+            FindingStatus::Unavailable,
+            &format!("media_validation_{}", item.media_validation_status),
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        return Ok(count);
+    }
+    if item.size_bytes <= 0 || item.size_bytes as u64 > MAX_MEDIA_BYTES {
+        let count = emit_unavailable(
+            api,
+            store,
+            session,
+            retention_deadline,
+            backend,
+            existing,
+            &item,
+            &ranges,
+            TranscriptStatus::Unavailable,
+            "media_size_limit",
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        emit_overlap_without_audio(
+            api,
+            store,
+            session,
+            retention_deadline,
+            existing_findings,
+            finding_count,
+            &item,
+            &ranges,
+            FindingStatus::Unavailable,
+            "media_size_limit",
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        return Ok(count);
+    }
+    let media = download_media(&api.client, &item)?;
+    let input = write_temp_file(&config.temp_dir, "media", &media)?;
+    let audio_result = match has_audio(&config.ffprobe, &input.0) {
+        Ok(value) => value,
+        Err(_) => {
+            let count = emit_unavailable(
+                api,
+                store,
+                session,
+                retention_deadline,
+                backend,
+                existing,
+                &item,
+                &ranges,
+                TranscriptStatus::Failed,
+                "ffprobe_failed",
+                ffmpeg_version,
+                ffprobe_version,
+            )?;
+            emit_overlap_without_audio(
+                api,
+                store,
+                session,
+                retention_deadline,
+                existing_findings,
+                finding_count,
+                &item,
+                &ranges,
+                FindingStatus::Failed,
+                "ffprobe_failed",
+                ffmpeg_version,
+                ffprobe_version,
+            )?;
+            return Ok(count);
+        }
+    };
+    if !audio_result {
+        let count = emit_unavailable(
+            api,
+            store,
+            session,
+            retention_deadline,
+            backend,
+            existing,
+            &item,
+            &ranges,
+            TranscriptStatus::Unavailable,
+            "no_audio_track",
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        emit_overlap_without_audio(
+            api,
+            store,
+            session,
+            retention_deadline,
+            existing_findings,
+            finding_count,
+            &item,
+            &ranges,
+            FindingStatus::Unavailable,
+            "no_audio_track",
+            ffmpeg_version,
+            ffprobe_version,
+        )?;
+        return Ok(count);
+    }
+    let audio_windows = match audio_source_extract(config, &input.0, &item, &ranges) {
+        Ok(windows) => windows,
+        Err(_) => {
+            let count = emit_unavailable(
+                api,
+                store,
+                session,
+                retention_deadline,
+                backend,
+                existing,
+                &item,
+                &ranges,
+                TranscriptStatus::Failed,
+                "ffmpeg_extract_failed",
+                ffmpeg_version,
+                ffprobe_version,
+            )?;
+            emit_overlap_without_audio(
+                api,
+                store,
+                session,
+                retention_deadline,
+                existing_findings,
+                finding_count,
+                &item,
+                &ranges,
+                FindingStatus::Failed,
+                "ffmpeg_extract_failed",
+                ffmpeg_version,
+                ffprobe_version,
+            )?;
+            return Ok(count);
+        }
+    };
+    let mut count = 0usize;
+    for window in audio_windows {
+        let id_key = transcription_key(backend, ffmpeg_version, ffprobe_version);
+        let wav = read_bounded(&window.wav_path.0, MAX_WAV_BYTES as usize)?;
+        let start_ns = (window.started_ms as u64).saturating_mul(1_000_000).max(1);
+        let end_ns = (window.ended_ms as u64)
+            .saturating_mul(1_000_000)
+            .max(start_ns + 1);
+        let finding_key = speech_overlap_key(speech_backend, ffmpeg_version, ffprobe_version);
+        let finding_id = finding_id(
+            item.object_id,
+            window.started_ms,
+            window.ended_ms,
+            &finding_key,
+        );
+        if !existing_findings.contains(&finding_id)
+            && !store.contains_finding(session, finding_id)?
+        {
+            if *finding_count >= MAX_SESSION_FINDINGS {
+                return Err("Session analysis exceeds the configured finding limit".into());
+            }
+            match wav_to_mono_s16le_16khz(&wav) {
+                Ok(samples) => {
+                    let observation = speech_backend.analyze(SpeechOverlapRequest {
+                        source_id: &item.source_id,
+                        started_at_ns: start_ns,
+                        ended_at_ns: end_ns,
+                        sample_rate: 16_000,
+                        samples: &samples,
+                    });
+                    let payload = overlap_finding_payload(
+                        &item,
+                        window.started_ms,
+                        window.ended_ms,
+                        finding_id,
+                        observation,
+                        ffmpeg_version,
+                        ffprobe_version,
+                    )?;
+                    queue_and_send_finding(api, store, session, retention_deadline, payload)?;
+                    *finding_count += 1;
+                }
+                Err(reason) => {
+                    let payload = unavailable_overlap_payload(
+                        &item,
+                        window.started_ms,
+                        window.ended_ms,
+                        finding_id,
+                        FindingStatus::Failed,
+                        &reason,
+                        ffmpeg_version,
+                        ffprobe_version,
+                    )?;
+                    queue_and_send_finding(api, store, session, retention_deadline, payload)?;
+                    *finding_count += 1;
+                }
+            }
+        }
+        let id = transcript_id(item.object_id, window.started_ms, window.ended_ms, &id_key);
+        if existing.contains(&id) || store.contains(session, id)? {
+            continue;
+        }
+        let payload = if let Some(backend) = backend {
+            let result = backend.transcribe(TranscriptionRequest {
+                source_id: &item.source_id,
+                started_at_ns: start_ns,
+                ended_at_ns: end_ns,
+                audio_wav: &wav,
+            });
+            transcript_payload(
+                &item,
+                window.started_ms,
+                window.ended_ms,
+                result,
+                ffmpeg_version,
+                ffprobe_version,
+            )?
+        } else {
+            unavailable_payload_without_backend(
+                &item,
+                window.started_ms,
+                window.ended_ms,
+                TranscriptStatus::Unavailable,
+                "whisper_runtime_or_model_unavailable",
+                ffmpeg_version,
+                ffprobe_version,
+            )?
+        };
+        queue_and_send(api, store, session, retention_deadline, payload)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn emit_unavailable(
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+    backend: Option<&WhisperCppBackend>,
+    existing: &std::collections::HashSet<Uuid>,
+    item: &PlaybackItem,
+    ranges: &[(i64, i64)],
+    status: TranscriptStatus,
+    reason: &str,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for range in ranges {
+        for (started_ms, ended_ms) in windows(range.0, range.1) {
+            let id_key = transcription_key(backend, ffmpeg_version, ffprobe_version);
+            let id = transcript_id(item.object_id, started_ms, ended_ms, &id_key);
+            if existing.contains(&id) || store.contains(session, id)? {
+                continue;
+            }
+            let payload = if let Some(backend) = backend {
+                unavailable_payload(
+                    item,
+                    started_ms,
+                    ended_ms,
+                    backend.model_id().to_owned(),
+                    backend.model_sha256().to_owned(),
+                    status.clone(),
+                    reason,
+                    ffmpeg_version,
+                    ffprobe_version,
+                    backend.runtime_version().to_owned(),
+                )?
+            } else {
+                unavailable_payload_without_backend(
+                    item,
+                    started_ms,
+                    ended_ms,
+                    status.clone(),
+                    reason,
+                    ffmpeg_version,
+                    ffprobe_version,
+                )?
+            };
+            queue_and_send(api, store, session, retention_deadline, payload)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn server_coverage(api: &Api, session: Uuid) -> Result<Vec<CoverageRange>, String> {
+    let mut ranges = Vec::new();
+    let mut after = 0i64;
+    loop {
+        let page: CoveragePage = api.get_json(&format!(
+            "/sessions/{session}/coverage?after_index={after}&limit=500"
+        ))?;
+        ranges.extend(page.items);
+        match page.next_index {
+            Some(next) if next > after => after = next,
+            Some(_) => return Err("Coverage API returned a non-advancing cursor".into()),
+            None => break,
+        }
+    }
+    Ok(ranges)
+}
+
+fn server_transcript_ids(
+    api: &Api,
+    session: Uuid,
+) -> Result<std::collections::HashSet<Uuid>, String> {
+    let mut found = std::collections::HashSet::new();
+    let mut after = 0i64;
+    loop {
+        let page: TranscriptPage = api.get_json(&format!(
+            "/sessions/{session}/analysis/transcripts?after_sequence={after}&limit=500"
+        ))?;
+        if found.len().saturating_add(page.items.len()) > MAX_SESSION_TRANSCRIPTS {
+            return Err("Session transcript history exceeds the configured limit".into());
+        }
+        let last = page.items.last().map(|item| item.sequence);
+        let more = page.next_sequence.is_some();
+        if more && last != page.next_sequence {
+            return Err("Transcript API returned a non-advancing cursor".into());
+        }
+        if let Some(last) = last {
+            after = last;
+        }
+        found.extend(page.items.into_iter().map(|item| item.transcript_id));
+        if !more {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+fn server_finding_ids(api: &Api, session: Uuid) -> Result<std::collections::HashSet<Uuid>, String> {
+    let mut found = std::collections::HashSet::new();
+    let mut after = 0i64;
+    loop {
+        let page: AutomatedFindingPage = api.get_json(&format!(
+            "/sessions/{session}/analysis/findings?after_sequence={after}&limit=500"
+        ))?;
+        if found.len().saturating_add(page.items.len()) > MAX_SESSION_FINDINGS {
+            return Err("Session finding history exceeds the configured limit".into());
+        }
+        let last = page.items.last().map(|item| item.sequence);
+        let more = page.next_sequence.is_some();
+        if more && last != page.next_sequence {
+            return Err("Finding API returned a non-advancing cursor".into());
+        }
+        if let Some(last) = last {
+            after = last;
+        }
+        found.extend(page.items.into_iter().map(|item| item.finding_id));
+        if !more {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+fn captured_intersections(coverage: &[CoverageRange], item: &PlaybackItem) -> Vec<(i64, i64)> {
+    let mut ranges: Vec<_> = coverage
+        .iter()
+        .filter(|range| range.source_id == item.source_id && range.state == CoverageState::Captured)
+        .filter_map(|range| {
+            let start = range.started_at_ms.max(item.started_at_ms);
+            let end = range.ended_at_ms.min(item.ended_at_ms);
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn windows(start: i64, end: i64) -> Vec<(i64, i64)> {
+    let mut output = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let next = cursor.saturating_add(MAX_WINDOW_MS).min(end);
+        output.push((cursor, next));
+        cursor = next;
+    }
+    output
+}
+
+fn is_audio_source(source: &str) -> bool {
+    source.starts_with("audio:")
+        || source.starts_with("microphone:")
+        || source.starts_with("systemAudio:")
+}
+
+fn download_media(client: &Client, item: &PlaybackItem) -> Result<Vec<u8>, String> {
+    if !signed_url_is_fresh(item.expires_at, now_seconds()) {
+        return Err("Playback URL is too close to expiry; rerun to obtain a fresh URL".into());
+    }
+    let url = reqwest::Url::parse(&item.url).map_err(|_| "Playback URL is invalid".to_owned())?;
+    if has_userinfo_delimiter(&item.url) {
+        return Err("Playback media URL must not contain user information".into());
+    }
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if url.host().is_none()
+        || (url.scheme() != "https" && !(loopback && url.scheme() == "http"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Playback media URL must use HTTPS".into());
+    }
+    let response = send_with_retry(|| client.get(url.clone()))
+        .map_err(|_| "Could not download a playback segment after bounded retries".to_owned())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Playback storage returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != item.size_bytes as u64)
+    {
+        return Err("Playback content length does not match its stored manifest".into());
+    }
+    let mut bytes = Vec::with_capacity(item.size_bytes as usize);
+    response
+        .take(MAX_MEDIA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read bounded playback bytes".to_owned())?;
+    if bytes.len() as u64 != item.size_bytes as u64 || bytes.len() as u64 > MAX_MEDIA_BYTES {
+        return Err("Playback bytes do not match the stored size or exceed worker bounds".into());
+    }
+    let digest = hex_digest(&bytes);
+    if !constant_time_eq(
+        digest.as_bytes(),
+        item.sha256.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err("Playback checksum does not match the stored manifest".into());
+    }
+    Ok(bytes)
+}
+
+fn signed_url_is_fresh(expires_at: i64, now: i64) -> bool {
+    expires_at.saturating_sub(now) >= SIGNED_URL_MIN_REMAINING_SECS
+}
+
+fn has_audio(ffprobe: &Path, input: &Path) -> Result<bool, String> {
+    let output = run_captured(
+        ffprobe,
+        &[
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ],
+        input,
+        Duration::from_secs(20),
+        4096,
+    )?;
+    Ok(!output.trim().is_empty())
+}
+
+#[derive(Debug)]
+struct AudioWindow {
+    started_ms: i64,
+    ended_ms: i64,
+    wav_path: TempFile,
+}
+
+fn audio_source_extract(
+    config: &Config,
+    input: &Path,
+    item: &PlaybackItem,
+    ranges: &[(i64, i64)],
+) -> Result<Vec<AudioWindow>, String> {
+    let mut output = Vec::new();
+    for (start, end) in ranges {
+        for (started_ms, ended_ms) in windows(*start, *end) {
+            let offset_ms = started_ms.saturating_sub(item.started_at_ms);
+            let duration_ms = ended_ms.saturating_sub(started_ms);
+            let wav_path = TempFile(unique_temp_path(&config.temp_dir, "audio", "wav"));
+            let args = [
+                "-nostdin".to_owned(),
+                "-hide_banner".into(),
+                "-v".into(),
+                "error".into(),
+                "-ss".into(),
+                format_seconds(offset_ms),
+                "-i".into(),
+                input.to_string_lossy().into_owned(),
+                "-t".into(),
+                format_seconds(duration_ms),
+                "-map".into(),
+                "0:a:0".into(),
+                "-ac".into(),
+                "1".into(),
+                "-ar".into(),
+                "16000".into(),
+                "-c:a".into(),
+                "pcm_s16le".into(),
+                "-f".into(),
+                "wav".into(),
+                "-y".into(),
+                wav_path.0.to_string_lossy().into_owned(),
+            ];
+            if run_discarded(&config.ffmpeg, &args, COMMAND_TIMEOUT).is_err() {
+                return Err("FFmpeg could not extract a bounded audio window".into());
+            }
+            let metadata = fs::metadata(&wav_path.0)
+                .map_err(|_| "FFmpeg did not produce an audio window".to_owned())?;
+            if metadata.len() < 44 || metadata.len() > MAX_WAV_BYTES {
+                return Err("Extracted WAV exceeded the configured size bound".into());
+            }
+            output.push(AudioWindow {
+                started_ms,
+                ended_ms,
+                wav_path,
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn transcript_payload(
+    item: &PlaybackItem,
+    started_ms: i64,
+    ended_ms: i64,
+    result: proctoring_analysis_runtime::transcription::TranscriptionOutput,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<TranscriptSegmentCreate, String> {
+    let model_id = result.provenance.model_id;
+    let model_sha256 = result.provenance.model_sha256;
+    let runtime_version = result.provenance.component_version;
+    let id_key = analysis_key(
+        &model_sha256,
+        runtime_version.as_deref().unwrap_or("unknown"),
+        ffmpeg_version,
+        ffprobe_version,
+    );
+    let config = format!(
+        "{};object={};{};ffmpeg={ffmpeg_version};ffprobe={ffprobe_version}",
+        result.provenance.configuration, item.object_id, ANALYZER_CONFIG
+    );
+    let mut config_digest = Sha256::new();
+    config_digest.update(config.as_bytes());
+    let config_sha256 = hex::encode(config_digest.finalize());
+    let status = match result.status {
+        RuntimeTranscriptStatus::Complete if result.text.trim().is_empty() => {
+            TranscriptStatus::Partial
+        }
+        RuntimeTranscriptStatus::Complete => TranscriptStatus::Complete,
+        RuntimeTranscriptStatus::Partial => TranscriptStatus::Partial,
+        RuntimeTranscriptStatus::Unavailable => TranscriptStatus::Unavailable,
+        RuntimeTranscriptStatus::Failed => TranscriptStatus::Failed,
+    };
+    let text = if matches!(
+        status,
+        TranscriptStatus::Unavailable | TranscriptStatus::Failed
+    ) {
+        String::new()
+    } else {
+        result.text
+    };
+    Ok(TranscriptSegmentCreate {
+        transcript_id: transcript_id(item.object_id, started_ms, ended_ms, &id_key),
+        source_id: item.source_id.clone(),
+        started_at_ms: started_ms,
+        ended_at_ms: ended_ms,
+        text,
+        language: None,
+        status,
+        provenance: AnalysisProvenance {
+            component_id: ANALYZER_COMPONENT.into(),
+            component_version: env!("CARGO_PKG_VERSION").into(),
+            model_id: Some(model_id),
+            model_version: runtime_version,
+            model_sha256: Some(model_sha256),
+            config_sha256: Some(config_sha256),
+        },
+    })
+}
+
+fn unavailable_payload(
+    item: &PlaybackItem,
+    started_ms: i64,
+    ended_ms: i64,
+    model: String,
+    model_sha256: String,
+    status: TranscriptStatus,
+    reason: &str,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+    whisper_version: String,
+) -> Result<TranscriptSegmentCreate, String> {
+    let config = format!(
+        "{};reason={reason}",
+        analysis_key(
+            &model_sha256,
+            &whisper_version,
+            ffmpeg_version,
+            ffprobe_version
+        )
+    );
+    let mut digest = Sha256::new();
+    digest.update(config.as_bytes());
+    let config_sha256 = hex::encode(digest.finalize());
+    Ok(TranscriptSegmentCreate {
+        transcript_id: transcript_id(
+            item.object_id,
+            started_ms,
+            ended_ms,
+            &analysis_key(
+                &model_sha256,
+                &whisper_version,
+                ffmpeg_version,
+                ffprobe_version,
+            ),
+        ),
+        source_id: item.source_id.clone(),
+        started_at_ms: started_ms,
+        ended_at_ms: ended_ms,
+        text: String::new(),
+        language: None,
+        status,
+        provenance: AnalysisProvenance {
+            component_id: ANALYZER_COMPONENT.into(),
+            component_version: env!("CARGO_PKG_VERSION").into(),
+            model_id: Some(model),
+            model_version: Some(whisper_version),
+            model_sha256: Some(model_sha256),
+            config_sha256: Some(config_sha256),
+        },
+    })
+}
+
+fn transcript_id(object_id: Uuid, start_ms: i64, end_ms: i64, model: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"proctoring-transcript-v1\0");
+    hasher.update(object_id.as_bytes());
+    hasher.update(start_ms.to_be_bytes());
+    hasher.update(end_ms.to_be_bytes());
+    hasher.update(model.as_bytes());
+    let bytes = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&bytes[..16]);
+    id[6] = (id[6] & 0x0f) | 0x50;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id)
+}
+
+fn transcription_key(backend: Option<&WhisperCppBackend>, ffmpeg: &str, ffprobe: &str) -> String {
+    match backend {
+        Some(backend) => analysis_key(
+            backend.model_sha256(),
+            backend.runtime_version(),
+            ffmpeg,
+            ffprobe,
+        ),
+        None => analysis_key("unavailable", "not-configured", ffmpeg, ffprobe),
+    }
+}
+
+fn unavailable_payload_without_backend(
+    item: &PlaybackItem,
+    started_ms: i64,
+    ended_ms: i64,
+    status: TranscriptStatus,
+    reason: &str,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<TranscriptSegmentCreate, String> {
+    let config = format!(
+        "{};reason={reason}",
+        transcription_key(None, ffmpeg_version, ffprobe_version)
+    );
+    let mut digest = Sha256::new();
+    digest.update(config.as_bytes());
+    Ok(TranscriptSegmentCreate {
+        transcript_id: transcript_id(
+            item.object_id,
+            started_ms,
+            ended_ms,
+            &transcription_key(None, ffmpeg_version, ffprobe_version),
+        ),
+        source_id: item.source_id.clone(),
+        started_at_ms: started_ms,
+        ended_at_ms: ended_ms,
+        text: String::new(),
+        language: None,
+        status,
+        provenance: AnalysisProvenance {
+            component_id: ANALYZER_COMPONENT.into(),
+            component_version: env!("CARGO_PKG_VERSION").into(),
+            model_id: None,
+            model_version: None,
+            model_sha256: None,
+            config_sha256: Some(hex::encode(digest.finalize())),
+        },
+    })
+}
+
+fn speech_overlap_key(
+    backend: &dyn NativeSpeechOverlapBackend,
+    ffmpeg: &str,
+    ffprobe: &str,
+) -> String {
+    let availability = match backend.availability() {
+        SpeechOverlapAvailability::Available => "available",
+        SpeechOverlapAvailability::Unavailable(_) => "unavailable",
+    };
+    let model_id = env::var("PROCTORING_SPEECH_OVERLAP_MODEL_ID").unwrap_or_default();
+    let model_version = env::var("PROCTORING_SPEECH_OVERLAP_MODEL_VERSION").unwrap_or_default();
+    let model_sha = env::var("PROCTORING_SPEECH_OVERLAP_MODEL_SHA256").unwrap_or_default();
+    let runtime_version = env::var("PROCTORING_SPEECH_OVERLAP_RUNTIME_VERSION").unwrap_or_default();
+    format!(
+        "speech-overlap-v1;state={availability};model={model_id};version={model_version};sha={model_sha};runtime={runtime_version};ffmpeg={ffmpeg};ffprobe={ffprobe}"
+    )
+}
+
+fn finding_id(object_id: Uuid, start_ms: i64, end_ms: i64, config_key: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"proctoring-speech-overlap-finding-v1\0");
+    hasher.update(object_id.as_bytes());
+    hasher.update(start_ms.to_be_bytes());
+    hasher.update(end_ms.to_be_bytes());
+    hasher.update(config_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn overlap_finding_payload(
+    item: &PlaybackItem,
+    started_ms: i64,
+    ended_ms: i64,
+    finding_id: Uuid,
+    observation: SpeechOverlapObservation,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<AutomatedFindingCreate, String> {
+    let config_key = format!(
+        "speech-overlap-v1;object={};ffmpeg={ffmpeg_version};ffprobe={ffprobe_version};configuration={}",
+        item.object_id, observation.provenance.configuration_id
+    );
+    let mut config_hash = Sha256::new();
+    config_hash.update(config_key.as_bytes());
+    let status = match observation.status {
+        SpeechOverlapStatus::Detected => FindingStatus::Detected,
+        SpeechOverlapStatus::NotDetected => FindingStatus::NotDetected,
+        SpeechOverlapStatus::Unavailable => FindingStatus::Unavailable,
+        SpeechOverlapStatus::Failed => FindingStatus::Failed,
+    };
+    let (finding_type, severity, summary) = match &status {
+        FindingStatus::Detected => (
+            Some("speech_overlap".to_owned()),
+            Some(FindingSeverity::Info),
+            "Speech overlap detected".to_owned(),
+        ),
+        FindingStatus::NotDetected => (None, None, "No speech overlap detected".to_owned()),
+        FindingStatus::Unavailable => {
+            (None, None, "Speech-overlap analysis unavailable".to_owned())
+        }
+        FindingStatus::Failed => (None, None, "Speech-overlap analysis failed".to_owned()),
+    };
+    let details = serde_json::json!({
+        "overlaps": observation.overlaps,
+        "reason": observation.reason,
+    });
+    let provenance = observation.provenance;
+    Ok(AutomatedFindingCreate {
+        finding_id,
+        source_id: item.source_id.clone(),
+        started_at_ms: started_ms,
+        ended_at_ms: ended_ms,
+        finding_type,
+        severity,
+        summary,
+        details,
+        status,
+        provenance: AnalysisProvenance {
+            component_id: provenance.component_id.into(),
+            component_version: provenance
+                .component_version
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+            model_id: provenance.model_id,
+            model_version: provenance.model_version,
+            model_sha256: provenance.model_sha256,
+            config_sha256: Some(hex::encode(config_hash.finalize())),
+        },
+    })
+}
+
+fn unavailable_overlap_payload(
+    item: &PlaybackItem,
+    started_ms: i64,
+    ended_ms: i64,
+    finding_id: Uuid,
+    status: FindingStatus,
+    reason: &str,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<AutomatedFindingCreate, String> {
+    if !matches!(&status, FindingStatus::Unavailable | FindingStatus::Failed) {
+        return Err("non-result speech-overlap payload has an invalid status".into());
+    }
+    let config = format!(
+        "speech-overlap-v1;reason={reason};ffmpeg={ffmpeg_version};ffprobe={ffprobe_version}"
+    );
+    let mut digest = Sha256::new();
+    digest.update(config.as_bytes());
+    let summary = if status == FindingStatus::Unavailable {
+        "Speech-overlap analysis unavailable"
+    } else {
+        "Speech-overlap analysis failed"
+    };
+    Ok(AutomatedFindingCreate {
+        finding_id,
+        source_id: item.source_id.clone(),
+        started_at_ms: started_ms,
+        ended_at_ms: ended_ms,
+        finding_type: None,
+        severity: None,
+        summary: summary.into(),
+        details: serde_json::json!({ "reason": reason }),
+        status,
+        provenance: AnalysisProvenance {
+            component_id: "proctoring.analysis-worker.speech-overlap".into(),
+            component_version: env!("CARGO_PKG_VERSION").into(),
+            model_id: None,
+            model_version: None,
+            model_sha256: None,
+            config_sha256: Some(hex::encode(digest.finalize())),
+        },
+    })
+}
+
+fn emit_overlap_without_audio(
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+    existing: &std::collections::HashSet<Uuid>,
+    finding_count: &mut usize,
+    item: &PlaybackItem,
+    ranges: &[(i64, i64)],
+    status: FindingStatus,
+    reason: &str,
+    ffmpeg_version: &str,
+    ffprobe_version: &str,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for range in ranges {
+        for (start, end) in windows(range.0, range.1) {
+            let config_key = format!(
+                "speech-overlap-v1;reason={reason};ffmpeg={ffmpeg_version};ffprobe={ffprobe_version}"
+            );
+            let id = finding_id(item.object_id, start, end, &config_key);
+            if existing.contains(&id) || store.contains_finding(session, id)? {
+                continue;
+            }
+            if *finding_count >= MAX_SESSION_FINDINGS {
+                return Err("Session analysis exceeds the configured finding limit".into());
+            }
+            let payload = unavailable_overlap_payload(
+                item,
+                start,
+                end,
+                id,
+                status.clone(),
+                reason,
+                ffmpeg_version,
+                ffprobe_version,
+            )?;
+            queue_and_send_finding(api, store, session, retention_deadline, payload)?;
+            *finding_count += 1;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn wav_to_mono_s16le_16khz(wav: &[u8]) -> Result<Vec<i16>, String> {
+    if wav.len() < 44
+        || wav.len() > MAX_WAV_BYTES as usize
+        || &wav[..4] != b"RIFF"
+        || &wav[8..12] != b"WAVE"
+    {
+        return Err("speech-overlap input is not a bounded RIFF/WAVE file".into());
+    }
+    let riff_end = u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize + 8;
+    if riff_end != wav.len() {
+        return Err("speech-overlap WAV has an invalid RIFF size".into());
+    }
+    let mut offset = 12usize;
+    let mut format = None;
+    let mut data = None;
+    while offset + 8 <= wav.len() {
+        let chunk = &wav[offset..offset + 4];
+        let length = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let body = offset + 8;
+        let end = body
+            .checked_add(length)
+            .filter(|end| *end <= wav.len())
+            .ok_or_else(|| "speech-overlap WAV chunk exceeds input bounds".to_owned())?;
+        match chunk {
+            b"fmt " if length >= 16 => {
+                format = Some((
+                    u16::from_le_bytes(wav[body..body + 2].try_into().unwrap()),
+                    u16::from_le_bytes(wav[body + 2..body + 4].try_into().unwrap()),
+                    u32::from_le_bytes(wav[body + 4..body + 8].try_into().unwrap()),
+                    u32::from_le_bytes(wav[body + 8..body + 12].try_into().unwrap()),
+                    u16::from_le_bytes(wav[body + 12..body + 14].try_into().unwrap()),
+                    u16::from_le_bytes(wav[body + 14..body + 16].try_into().unwrap()),
+                ))
+            }
+            b"data" => data = Some(&wav[body..end]),
+            _ => {}
+        }
+        offset = end.saturating_add(length & 1);
+    }
+    let format = format.ok_or_else(|| "speech-overlap WAV format chunk is missing".to_owned())?;
+    if format != (1, 1, 16_000, 32_000, 2, 16) {
+        return Err("speech-overlap WAV must be mono 16 kHz signed 16-bit PCM".into());
+    }
+    let data = data.ok_or_else(|| "speech-overlap WAV data chunk is missing".to_owned())?;
+    if data.is_empty() || data.len() % 2 != 0 {
+        return Err("speech-overlap WAV data length is invalid".into());
+    }
+    Ok(data
+        .chunks_exact(2)
+        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+        .collect())
+}
+
+fn analysis_key(model_sha256: &str, whisper_version: &str, ffmpeg: &str, ffprobe: &str) -> String {
+    format!(
+        "model={model_sha256};whisper={whisper_version};ffmpeg={ffmpeg};ffprobe={ffprobe};{ANALYZER_CONFIG}"
+    )
+}
+
+fn queue_and_send(
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+    payload: TranscriptSegmentCreate,
+) -> Result<(), String> {
+    store.enqueue(session, &payload)?;
+    flush_pending(api, store, session, retention_deadline)
+}
+
+fn queue_and_send_finding(
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+    payload: AutomatedFindingCreate,
+) -> Result<(), String> {
+    store.enqueue_finding(session, &payload)?;
+    flush_pending(api, store, session, retention_deadline)
+}
+
+fn flush_pending(
+    api: &Api,
+    store: &Store,
+    session: Uuid,
+    retention_deadline: i64,
+) -> Result<(), String> {
+    for (id, payload) in store.pending(session)? {
+        if now_seconds() >= retention_deadline {
+            store.purge(session)?;
+            return Err("Session retention ended; pending local transcript data was purged".into());
+        }
+        let _: TranscriptSegment = api.post_json(
+            &format!("/sessions/{session}/analysis/transcripts"),
+            &payload,
+        )?;
+        store.acknowledge(session, id)?;
+    }
+    for (id, payload) in store.pending_findings(session)? {
+        if now_seconds() >= retention_deadline {
+            store.purge(session)?;
+            return Err("Session retention ended; pending local analysis data was purged".into());
+        }
+        let response = api.post_finding(session, &payload)?;
+        if response.finding_id != id {
+            return Err("Finding API confirmed a different finding ID".into());
+        }
+        store.acknowledge_finding(session, id)?;
+    }
+    Ok(())
+}
+
+struct Store(Connection);
+
+impl Store {
+    fn open(path: PathBuf) -> Result<Self, String> {
+        let connection = Connection::open(path)
+            .map_err(|_| "Could not open durable analyzer queue".to_owned())?;
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(|_| "Could not enable analyzer WAL".to_owned())?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(|_| "Could not make analyzer queue durable".to_owned())?;
+        connection
+            .pragma_update(None, "secure_delete", true)
+            .map_err(|_| "Could not enable secure transcript deletion".to_owned())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                connection
+                    .path()
+                    .ok_or_else(|| "Analyzer database path missing".to_owned())?,
+                fs::Permissions::from_mode(0o600),
+            )
+            .map_err(|_| "Could not restrict analyzer database permissions".to_owned())?;
+        }
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_transcripts(
+                session_id TEXT NOT NULL,
+                transcript_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY(session_id, transcript_id)
+            );
+            CREATE TABLE IF NOT EXISTS pending_findings(
+                session_id TEXT NOT NULL,
+                finding_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY(session_id, finding_id)
+            );
+            CREATE TABLE IF NOT EXISTS session_metadata(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+            )
+            .map_err(|_| "Could not initialize durable analyzer queue".to_owned())?;
+        Ok(Self(connection))
+    }
+
+    fn enqueue(&self, session: Uuid, payload: &TranscriptSegmentCreate) -> Result<(), String> {
+        let text = serde_json::to_string(payload)
+            .map_err(|_| "Could not serialize a transcript payload".to_owned())?;
+        self.0.execute(
+            "INSERT INTO pending_transcripts(session_id,transcript_id,payload) VALUES(?1,?2,?3) ON CONFLICT(session_id,transcript_id) DO NOTHING",
+            params![session.to_string(), payload.transcript_id.to_string(), text],
+        ).map_err(|_| "Could not durably queue a transcript".to_owned())?;
+        let stored: String = self
+            .0
+            .query_row(
+                "SELECT payload FROM pending_transcripts WHERE session_id=?1 AND transcript_id=?2",
+                params![session.to_string(), payload.transcript_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Could not read back queued transcript".to_owned())?;
+        if stored != text {
+            return Err("A queued transcript ID already has different content".into());
+        }
+        Ok(())
+    }
+
+    fn enqueue_finding(
+        &self,
+        session: Uuid,
+        payload: &AutomatedFindingCreate,
+    ) -> Result<(), String> {
+        let text = serde_json::to_string(payload)
+            .map_err(|_| "Could not serialize a finding payload".to_owned())?;
+        self.0.execute(
+            "INSERT INTO pending_findings(session_id,finding_id,payload) VALUES(?1,?2,?3) ON CONFLICT(session_id,finding_id) DO NOTHING",
+            params![session.to_string(), payload.finding_id.to_string(), text],
+        ).map_err(|_| "Could not durably queue a finding".to_owned())?;
+        let stored: String = self
+            .0
+            .query_row(
+                "SELECT payload FROM pending_findings WHERE session_id=?1 AND finding_id=?2",
+                params![session.to_string(), payload.finding_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Could not read back queued finding".to_owned())?;
+        if stored != text {
+            return Err("A queued finding ID already has different content".into());
+        }
+        Ok(())
+    }
+
+    fn contains(&self, session: Uuid, id: Uuid) -> Result<bool, String> {
+        self.0
+            .query_row(
+                "SELECT 1 FROM pending_transcripts WHERE session_id=?1 AND transcript_id=?2",
+                params![session.to_string(), id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+            .map_err(|_| "Could not inspect pending transcripts".into())
+    }
+
+    fn contains_finding(&self, session: Uuid, id: Uuid) -> Result<bool, String> {
+        self.0
+            .query_row(
+                "SELECT 1 FROM pending_findings WHERE session_id=?1 AND finding_id=?2",
+                params![session.to_string(), id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+            .map_err(|_| "Could not inspect pending findings".into())
+    }
+
+    fn pending(&self, session: Uuid) -> Result<Vec<(Uuid, TranscriptSegmentCreate)>, String> {
+        let mut statement = self.0.prepare(
+            "SELECT transcript_id,payload FROM pending_transcripts WHERE session_id=?1 ORDER BY transcript_id",
+        ).map_err(|_| "Could not query pending transcripts".to_owned())?;
+        let rows = statement
+            .query_map([session.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| "Could not query pending transcripts".to_owned())?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let (id, payload) = row.map_err(|_| "Could not read pending transcript".to_owned())?;
+            let id = id
+                .parse()
+                .map_err(|_| "Queued transcript ID is invalid".to_owned())?;
+            let payload = serde_json::from_str(&payload)
+                .map_err(|_| "Queued transcript payload is invalid".to_owned())?;
+            pending.push((id, payload));
+        }
+        Ok(pending)
+    }
+
+    fn pending_findings(
+        &self,
+        session: Uuid,
+    ) -> Result<Vec<(Uuid, AutomatedFindingCreate)>, String> {
+        let mut statement = self.0.prepare(
+            "SELECT finding_id,payload FROM pending_findings WHERE session_id=?1 ORDER BY finding_id",
+        ).map_err(|_| "Could not query pending findings".to_owned())?;
+        let rows = statement
+            .query_map([session.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| "Could not query pending findings".to_owned())?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let (id, payload) = row.map_err(|_| "Could not read pending finding".to_owned())?;
+            let id = id
+                .parse()
+                .map_err(|_| "Queued finding ID is invalid".to_owned())?;
+            let payload = serde_json::from_str(&payload)
+                .map_err(|_| "Queued finding payload is invalid".to_owned())?;
+            pending.push((id, payload));
+        }
+        Ok(pending)
+    }
+
+    fn acknowledge(&self, session: Uuid, id: Uuid) -> Result<(), String> {
+        self.0
+            .execute(
+                "DELETE FROM pending_transcripts WHERE session_id=?1 AND transcript_id=?2",
+                params![session.to_string(), id.to_string()],
+            )
+            .map_err(|_| "Could not clear server-confirmed transcript".to_owned())?;
+        self.0
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|_| {
+                "Could not remove acknowledged transcript bytes from the WAL".to_owned()
+            })?;
+        Ok(())
+    }
+
+    fn acknowledge_finding(&self, session: Uuid, id: Uuid) -> Result<(), String> {
+        self.0
+            .execute(
+                "DELETE FROM pending_findings WHERE session_id=?1 AND finding_id=?2",
+                params![session.to_string(), id.to_string()],
+            )
+            .map_err(|_| "Could not clear server-confirmed finding".to_owned())?;
+        self.0
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|_| "Could not remove acknowledged finding bytes from the WAL".to_owned())?;
+        Ok(())
+    }
+
+    fn purge(&self, session: Uuid) -> Result<(), String> {
+        self.0
+            .execute(
+                "DELETE FROM pending_transcripts WHERE session_id=?1",
+                [session.to_string()],
+            )
+            .map_err(|_| "Could not purge expired local transcript data".to_owned())?;
+        self.0
+            .execute(
+                "DELETE FROM pending_findings WHERE session_id=?1",
+                [session.to_string()],
+            )
+            .map_err(|_| "Could not purge expired local finding data".to_owned())?;
+        self.0
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .map_err(|_| "Could not compact expired local transcript data".to_owned())?;
+        Ok(())
+    }
+
+    fn set_retention_deadline(&self, deadline: i64) -> Result<(), String> {
+        if let Some(existing) = self.retention_deadline()?
+            && existing != deadline
+        {
+            return Err("Server retention deadline changed for an admitted session".into());
+        }
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO session_metadata(key,value) VALUES('retention_deadline',?1)",
+                [deadline.to_string()],
+            )
+            .map_err(|_| "Could not persist authoritative retention deadline".to_owned())?;
+        Ok(())
+    }
+
+    fn retention_deadline(&self) -> Result<Option<i64>, String> {
+        let value: Option<String> = self
+            .0
+            .query_row(
+                "SELECT value FROM session_metadata WHERE key='retention_deadline'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "Could not read local retention deadline".to_owned())?;
+        value
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| "Local retention deadline is invalid".to_owned())
+            })
+            .transpose()
+    }
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(i64::MAX)
+}
+
+fn binary_version(binary: &Path) -> Result<String, String> {
+    let result = run_plain(binary, &["-version"], Duration::from_secs(5), 4096)?;
+    let first = String::from_utf8_lossy(&result)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if first.is_empty() || first.len() > 256 {
+        return Err("Configured media runtime did not report a valid version".into());
+    }
+    Ok(first)
+}
+
+fn run_captured(
+    binary: &Path,
+    args: &[&str],
+    input: &Path,
+    timeout: Duration,
+    max: usize,
+) -> Result<String, String> {
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .arg(input)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = run_child(command, timeout, max)?;
+    String::from_utf8(output).map_err(|_| "Media runtime returned invalid text output".to_owned())
+}
+
+fn run_plain(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    run_child(command, timeout, max)
+}
+
+fn run_child(mut command: Command, timeout: Duration, max: usize) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Configured media runtime could not start".to_owned())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Media runtime output unavailable".to_owned())?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut take = (&mut stdout).take(max as u64 + 1);
+        let result = take.read_to_end(&mut bytes);
+        let _ = send.send((result.is_ok(), bytes));
+    });
+    let start = Instant::now();
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let _ = reader.join();
+    let (read_ok, bytes) = receive
+        .recv()
+        .map_err(|_| "Media runtime output failed".to_owned())?;
+    if !success || !read_ok || bytes.len() > max {
+        return Err("Media runtime timed out, failed, or exceeded its output bound".into());
+    }
+    Ok(bytes)
+}
+
+fn run_discarded(binary: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Configured media runtime could not start".to_owned())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("Configured media runtime failed".into()),
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Configured media runtime timed out".into());
+            }
+        }
+    }
+}
+
+fn write_temp_file(directory: &Path, prefix: &str, bytes: &[u8]) -> Result<TempFile, String> {
+    let temp = TempFile(unique_temp_path(directory, prefix, "bin"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp.0)
+        .map_err(|_| "Could not create private media staging file".to_owned())?;
+    file.write_all(bytes)
+        .map_err(|_| "Could not stage bounded media bytes".to_owned())?;
+    file.sync_all()
+        .map_err(|_| "Could not sync staged media".to_owned())?;
+    Ok(temp)
+}
+
+fn unique_temp_path(directory: &Path, prefix: &str, extension: &str) -> PathBuf {
+    directory.join(format!("{prefix}-{}.{}", Uuid::new_v4(), extension))
+}
+
+fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let metadata = fs::metadata(path).map_err(|_| "Could not inspect extracted WAV".to_owned())?;
+    if metadata.len() > max as u64 {
+        return Err("Extracted WAV exceeds worker input bounds".into());
+    }
+    fs::read(path).map_err(|_| "Could not read extracted WAV".into())
+}
+
+#[derive(Debug)]
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn format_seconds(milliseconds: i64) -> String {
+    format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proctoring_contracts::{AnalysisProvenance, CoverageState};
+
+    fn item(started: i64, ended: i64) -> PlaybackItem {
+        PlaybackItem {
+            object_id: Uuid::from_u128(1),
+            source_id: "audio:microphone:device".into(),
+            segment_index: 0,
+            started_at_ms: started,
+            ended_at_ms: ended,
+            size_bytes: 10,
+            content_type: "video/mp4".into(),
+            sha256: "00".repeat(32),
+            integrity_verification:
+                proctoring_contracts::EvidenceIntegrityVerification::direct_provider_sha256(
+                    "00".repeat(32),
+                ),
+            media_validation_status: "valid".into(),
+            url: "https://media.invalid/signed".into(),
+            expires_at: 100,
+        }
+    }
+
+    #[test]
+    fn audio_source_filter_excludes_video_and_accepts_platform_audio_names() {
+        assert!(is_audio_source("audio:microphone:x"));
+        assert!(is_audio_source("microphone:BuiltIn"));
+        assert!(is_audio_source("systemAudio:7"));
+        assert!(!is_audio_source("display:1"));
+        assert!(!is_audio_source("camera:primary"));
+    }
+
+    #[test]
+    fn coverage_is_intersected_per_source_and_split_at_gaps() {
+        let item = item(0, 80_000);
+        let coverage = vec![
+            CoverageRange {
+                source_id: item.source_id.clone(),
+                started_at_ms: 0,
+                ended_at_ms: 35_000,
+                state: CoverageState::Captured,
+            },
+            CoverageRange {
+                source_id: item.source_id.clone(),
+                started_at_ms: 35_000,
+                ended_at_ms: 45_000,
+                state: CoverageState::Gap,
+            },
+            CoverageRange {
+                source_id: item.source_id.clone(),
+                started_at_ms: 50_000,
+                ended_at_ms: 80_000,
+                state: CoverageState::Captured,
+            },
+        ];
+        let ranges = captured_intersections(&coverage, &item);
+        assert_eq!(ranges, vec![(0, 35_000), (50_000, 80_000)]);
+        assert_eq!(windows(0, 35_000), vec![(0, 30_000), (30_000, 35_000)]);
+        assert_eq!(windows(50_000, 80_000), vec![(50_000, 80_000)]);
+    }
+
+    #[test]
+    fn overlapping_captured_ranges_are_merged_before_transcription() {
+        let item = item(0, 40_000);
+        let coverage = vec![
+            CoverageRange {
+                source_id: item.source_id.clone(),
+                started_at_ms: 0,
+                ended_at_ms: 20_000,
+                state: CoverageState::Captured,
+            },
+            CoverageRange {
+                source_id: item.source_id.clone(),
+                started_at_ms: 18_000,
+                ended_at_ms: 40_000,
+                state: CoverageState::Captured,
+            },
+        ];
+        assert_eq!(captured_intersections(&coverage, &item), vec![(0, 40_000)]);
+    }
+
+    #[test]
+    fn transcript_ids_are_stable_but_model_specific() {
+        let object = Uuid::from_u128(55);
+        assert_eq!(
+            transcript_id(object, 1, 2, "model-a"),
+            transcript_id(object, 1, 2, "model-a")
+        );
+        assert_ne!(
+            transcript_id(object, 1, 2, "model-a"),
+            transcript_id(object, 1, 2, "model-b")
+        );
+    }
+
+    #[test]
+    fn speech_overlap_finding_ids_are_stable_but_model_specific() {
+        let object = Uuid::from_u128(55);
+        assert_eq!(
+            finding_id(object, 1, 2, "model-a"),
+            finding_id(object, 1, 2, "model-a")
+        );
+        assert_ne!(
+            finding_id(object, 1, 2, "model-a"),
+            finding_id(object, 1, 2, "model-b")
+        );
+    }
+
+    #[test]
+    fn missing_whisper_backend_keeps_transcript_interval_explicitly_unavailable() {
+        let item = item(10, 20);
+        let payload = unavailable_payload_without_backend(
+            &item,
+            10,
+            20,
+            TranscriptStatus::Unavailable,
+            "whisper_runtime_or_model_unavailable",
+            "ffmpeg-test",
+            "ffprobe-test",
+        )
+        .unwrap();
+        assert_eq!(payload.status, TranscriptStatus::Unavailable);
+        assert!(payload.text.is_empty());
+        assert!(payload.provenance.model_id.is_none());
+        assert!(payload.provenance.model_version.is_none());
+        assert!(payload.provenance.model_sha256.is_none());
+        assert_eq!(
+            payload.transcript_id,
+            transcript_id(
+                item.object_id,
+                10,
+                20,
+                &transcription_key(None, "ffmpeg-test", "ffprobe-test")
+            )
+        );
+    }
+
+    #[test]
+    fn wav_parser_accepts_only_bounded_mono_16khz_s16le() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&(-123i16).to_le_bytes());
+        wav.extend_from_slice(&456i16.to_le_bytes());
+        assert_eq!(wav_to_mono_s16le_16khz(&wav).unwrap(), vec![-123, 456]);
+
+        let mut stereo = wav.clone();
+        stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
+        assert!(wav_to_mono_s16le_16khz(&stereo).is_err());
+    }
+
+    #[test]
+    fn finding_queue_reuses_exact_payload_until_server_ack() {
+        let path =
+            std::env::temp_dir().join(format!("analysis-findings-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open(path.clone()).unwrap();
+        let item = item(10, 20);
+        let id = finding_id(item.object_id, 10, 20, "unavailable");
+        let payload = unavailable_overlap_payload(
+            &item,
+            10,
+            20,
+            id,
+            FindingStatus::Unavailable,
+            "helper unavailable",
+            "ffmpeg-test",
+            "ffprobe-test",
+        )
+        .unwrap();
+        let session = Uuid::from_u128(21);
+        store.enqueue_finding(session, &payload).unwrap();
+        store.enqueue_finding(session, &payload).unwrap();
+        assert_eq!(store.pending_findings(session).unwrap().len(), 1);
+        store.acknowledge_finding(session, id).unwrap();
+        assert!(store.pending_findings(session).unwrap().is_empty());
+        store.enqueue_finding(session, &payload).unwrap();
+        store.purge(session).unwrap();
+        assert!(store.pending_findings(session).unwrap().is_empty());
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn queue_durably_reuses_exact_payload_until_ack() {
+        let path = std::env::temp_dir().join(format!("analysis-worker-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open(path.clone()).unwrap();
+        let payload = TranscriptSegmentCreate {
+            transcript_id: Uuid::from_u128(10),
+            source_id: "audio:mic".into(),
+            started_at_ms: 10,
+            ended_at_ms: 20,
+            text: "hello".into(),
+            language: None,
+            status: TranscriptStatus::Complete,
+            provenance: AnalysisProvenance {
+                component_id: "worker".into(),
+                component_version: "1".into(),
+                model_id: Some("model".into()),
+                model_version: Some("runtime".into()),
+                model_sha256: Some("abc".into()),
+                config_sha256: Some("def".into()),
+            },
+        };
+        let session = Uuid::from_u128(11);
+        store.enqueue(session, &payload).unwrap();
+        assert_eq!(store.pending(session).unwrap()[0].1.text, "hello");
+        store.set_retention_deadline(100).unwrap();
+        assert_eq!(store.retention_deadline().unwrap(), Some(100));
+        assert!(store.set_retention_deadline(101).is_err());
+        store.enqueue(session, &payload).unwrap();
+        assert_eq!(store.pending(session).unwrap().len(), 1);
+        store.acknowledge(session, payload.transcript_id).unwrap();
+        assert!(store.pending(session).unwrap().is_empty());
+        store.enqueue(session, &payload).unwrap();
+        store.purge(session).unwrap();
+        assert!(store.pending(session).unwrap().is_empty());
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn api_base_requires_secure_transport_except_loopback() {
+        assert!(validate_base("https://api.example").is_ok());
+        assert!(validate_base("https://@api.example").is_err());
+        assert!(validate_base("https://api.example?token=secret").is_err());
+        assert!(validate_base("https://api.example/#fragment").is_err());
+        assert!(validate_base("http://127.0.0.1:8080").is_ok());
+        assert!(validate_base("http://api.example").is_err());
+    }
+
+    #[test]
+    fn signed_playback_urls_must_have_processing_time_left() {
+        assert!(signed_url_is_fresh(1_100, 1_000));
+        assert!(!signed_url_is_fresh(1_029, 1_000));
+        assert!(!signed_url_is_fresh(999, 1_000));
+    }
+
+    #[test]
+    fn transient_api_failures_are_retried_but_authorization_errors_are_not() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request).unwrap();
+                let response = if attempt == 0 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .as_slice()
+                };
+                stream.write_all(response).unwrap();
+            }
+        });
+        let client = Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("http://{address}/retry");
+        let response = send_with_retry(|| client.get(&url)).unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().unwrap(), "{}");
+        server.join().unwrap();
+
+        assert!(retryable_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(!retryable_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(!retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn playback_object_is_processed_before_the_next_signed_page_is_fetched() {
+        use std::cell::Cell;
+
+        let first = Uuid::from_u128(100);
+        let second = Uuid::from_u128(200);
+        let processed = Cell::new(0usize);
+        let mut fetch_count = 0usize;
+        let count = walk_playback_pages(
+            |after| {
+                assert_eq!(processed.get(), fetch_count);
+                let page = match (fetch_count, after) {
+                    (0, None) => PlaybackPage {
+                        items: vec![item_with_id(first)],
+                        next_object_id: Some(first),
+                    },
+                    (1, Some(cursor)) if cursor == first => PlaybackPage {
+                        items: vec![item_with_id(second)],
+                        next_object_id: None,
+                    },
+                    _ => panic!("unexpected playback cursor"),
+                };
+                fetch_count += 1;
+                Ok(page)
+            },
+            |_| {
+                processed.set(processed.get() + 1);
+                Ok(1)
+            },
+        )
+        .unwrap();
+        assert_eq!(fetch_count, 2);
+        assert_eq!(count, 2);
+    }
+
+    fn item_with_id(object_id: Uuid) -> PlaybackItem {
+        PlaybackItem {
+            object_id,
+            ..item(10, 20)
+        }
+    }
+}

@@ -1,0 +1,49 @@
+replicaCount: 2
+deployment:
+  maxSurge: 1
+  maxUnavailable: 0
+  minReadySeconds: 5
+  progressDeadlineSeconds: 600
+  terminationGracePeriodSeconds: 45
+image:
+  repository: ghcr.io/beloai/proctoring-server
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+service:
+  port: 8080
+server:
+  apiMaxInFlight: 512
+  databaseMaxConnections: 20
+  changeWsMaxConnections: 64
+metrics:
+  enabled: false
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+mediaValidation:
+  workers: 1
+  ffprobePath: ffprobe
+  tmpdir: /tmp/proctoring-media-validation
+  scratchSizeLimit: 20Gi
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUrl: ""
+  allowedAlgorithms: "RS256"
+  proctoringClaimPath: "ext.proctoring"
+existingSecret: proctoring-server-secrets
+resources:
+  requests: { cpu: 250m, memory: 256Mi, ephemeral-storage: 1Gi }
+  limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 21Gi }
+podDisruptionBudget:
+  minAvailable: 1

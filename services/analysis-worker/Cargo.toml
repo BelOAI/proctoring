@@ -1,0 +1,22 @@
+[package]
+name = "proctoring-analysis-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "proctoring-analysis-worker"
+path = "src/main.rs"
+
+[dependencies]
+proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+proctoring-contracts = { path = "../../crates/contracts" }
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+uuid.workspace = true
+zeroize = "1"

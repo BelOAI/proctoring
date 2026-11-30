@@ -1,0 +1,63 @@
+[package]
+name = "proctoring-desktop"
+version = "0.1.0"
+description = "Proctoring desktop toolkit"
+authors = ["BelOAI"]
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "proctoring_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+swift-rs = { version = "1.0.9", features = ["build"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+proctoring-client-core = { path = "../../crates/client-core" }
+proctoring-contracts = { path = "../../crates/contracts" }
+base64 = "0.22"
+hex = "0.4"
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt", "time"] }
+tracing = "0.1"
+tauri-plugin-deep-link = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = "2"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+proctoring-windows-capture = { path = "../native/windows" }
+livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+proctoring-linux-capture = { path = "../native/linux" }
+livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
+
+[patch.crates-io]
+windows-capture = { path = "../native/windows/vendor/windows-capture" }

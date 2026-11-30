@@ -1,0 +1,14 @@
+{
+  "name": "@beloai/proctoring-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "contract:generate": "openapi-typescript ../../docs/openapi.yaml --output src/generated/openapi.ts",
+    "contract:check": "node scripts/check-openapi.mjs"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.6.1"
+  }
+}

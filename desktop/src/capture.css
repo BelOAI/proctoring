@@ -1,0 +1,7 @@
+.capture-controls{display:grid;gap:12px;max-width:420px;margin:18px 0}
+.capture-controls>label{display:grid;gap:6px;color:#a8b1bb;font-size:11px}
+.capture-controls select{min-height:34px;padding:6px 8px;border:1px solid #303943;border-radius:5px;background:#191f27;color:#e9edf5;font:11px 'DM Sans'}
+.capture-controls fieldset{display:grid;gap:8px;border:1px solid #303943;border-radius:6px;padding:10px;color:#83909e;font-size:10px}
+.capture-controls .check-option{display:flex;align-items:center;gap:8px;color:#a8b1bb;font-size:11px}
+.capture-controls input{accent-color:#d5f277}
+.button-row{display:flex;gap:8px;flex-wrap:wrap}

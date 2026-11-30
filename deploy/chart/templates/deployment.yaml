@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ .Values.deployment.maxSurge }}
+      maxUnavailable: {{ .Values.deployment.maxUnavailable }}
+  minReadySeconds: {{ .Values.deployment.minReadySeconds }}
+  progressDeadlineSeconds: {{ .Values.deployment.progressDeadlineSeconds }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+    spec:
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.deployment.terminationGracePeriodSeconds }}
+      containers:
+        - name: server
+          image: {{- if .Values.image.digest }} {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}{{- else }} {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}{{- end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports: [{ name: http, containerPort: {{ .Values.service.port }} }]
+          volumeMounts:
+            - name: media-validation-tmp
+              mountPath: {{ .Values.mediaValidation.tmpdir | quote }}
+          envFrom:
+            - secretRef: { name: {{ .Values.existingSecret }} }
+          env:
+            - { name: PORT, value: {{ .Values.service.port | quote }} }
+            - { name: OIDC_ISSUER, value: {{ .Values.oidc.issuer | quote }} }
+            - { name: OIDC_AUDIENCE, value: {{ .Values.oidc.audience | quote }} }
+            - { name: OIDC_JWKS_URL, value: {{ .Values.oidc.jwksUrl | quote }} }
+            - { name: OIDC_PROCTORING_CLAIM_PATH, value: {{ .Values.oidc.proctoringClaimPath | quote }} }
+            - { name: OIDC_ALLOWED_ALGORITHMS, value: {{ .Values.oidc.allowedAlgorithms | quote }} }
+            - { name: API_MAX_IN_FLIGHT, value: {{ .Values.server.apiMaxInFlight | quote }} }
+            - { name: DATABASE_MAX_CONNECTIONS, value: {{ .Values.server.databaseMaxConnections | quote }} }
+            - { name: CHANGE_WS_MAX_CONNECTIONS, value: {{ .Values.server.changeWsMaxConnections | quote }} }
+            - { name: METRICS_ENABLED, value: {{ .Values.metrics.enabled | quote }} }
+            - { name: MEDIA_VALIDATION_WORKERS, value: {{ .Values.mediaValidation.workers | quote }} }
+            - { name: FFPROBE_PATH, value: {{ .Values.mediaValidation.ffprobePath | quote }} }
+            - { name: MEDIA_VALIDATION_TMPDIR, value: {{ .Values.mediaValidation.tmpdir | quote }} }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 2 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: media-validation-tmp
+          emptyDir:
+            sizeLimit: {{ .Values.mediaValidation.scratchSizeLimit | quote }}

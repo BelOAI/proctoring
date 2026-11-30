@@ -1,0 +1,57 @@
+# Qualification matrix
+
+The repository baseline is an implementation starting point, not evidence of
+production readiness. Mark a gate `qualified` only with a dated run, artifact
+version, environment and retained report. Never infer archive capacity from
+bounded media samples.
+
+| Gate | Required evidence | Current state |
+| --- | --- | --- |
+| Native feasibility | Packaged minimum-OS builds: multisource capture, system audio, gaze, on-demand live publishing, restart recovery | Not qualified |
+| Client parity | OS matrix including four displays, permission denial, device changes, sleep/resume, disk pressure, crashes, corrupt media, expired URLs and interrupted transfers | Not qualified |
+| Authorization | Wrong issuer/audience, disallowed algorithm, expired token, forged claim, scope escalation, unauthorized reference and revocation are rejected | Not qualified |
+| Outage tolerance | Admitted recording completes and uploads through OIDC and BeloAI outage until its entitlement deadline | Not qualified |
+| Durability | Lost response, duplicate command, process/replica restart, DB failover and interrupted multipart completion preserve acknowledged state and confirmed evidence | Not qualified |
+| Capacity | 1,500 sessions for two hours and 50 live viewers, plus a separate 2,000-session headroom run | Not qualified |
+| Latency | API p95 ≤250 ms, p99 ≤1 s, unexpected 5xx <0.1%, measured separately from storage/live media | Not qualified |
+| Operations | Clean install, schema upgrade, backup/restore, rolling deploy, rollback boundaries and required metrics | Not qualified; Rust CI applies every embedded SQLx migration to disposable PostgreSQL and checks selected schema invariants. This is migration smoke coverage only; it does not qualify backup/restore, database failover, rolling deployment, rollback, or operational metrics. |
+
+Windows, macOS, and Linux camera-to-gaze flows now have bounded sampling,
+session/display-bound calibration, and explicit unavailable events. These are
+implementation slices only: native-target compilation and packaged capture,
+gaze accuracy, approved model distribution, monitor mapping, and recovery
+behavior are not qualified.
+
+Use independent reconciliation for event cursors, manifests, checksums and
+receipts. Report control-plane request cadence, storage throughput/provider
+behavior, live-media latency and capture coverage separately. Use realistic
+event cadence and bounded real media in load runs; extrapolations must be
+labelled as such.
+
+For R2, qualify single-PUT full-object SHA-256 and multipart part-MD5/ETag as
+separate receipt paths. A multipart receipt intentionally labels the full-file
+SHA-256 as client-declared; do not treat the composite ETag as a full-object
+SHA-256. See [evidence integrity](evidence-integrity.md).
+
+[`scripts/synthetic_control_load.py`](../scripts/README.md) provides a
+synthetic capacity driver for loopback or an explicitly allowlisted HTTPS
+staging hostname. It exercises authenticated admission, capabilities reads,
+staggered event and evidence-registration cadence, and durable outbox
+reconciliation. Optional operator-supplied media fixtures are bounded to 8 MiB
+per upload and 64 MiB total; the report separates control API latency from
+direct PUT and provider checksum-confirmation results. The driver never
+exercises LiveKit, does not claim media validation, and cannot qualify full
+archive throughput or the capacity gate. Preserve a full qualification report
+with dated server/chart versions, infrastructure sizing, reconciliation
+results, and separate storage and live-view measurements.
+
+[`tools/live-view-qualifier`](../tools/live-view-qualifier/README.md) separately
+measures reviewer lease API latency, LiveKit connection, decoded first-frame
+delivery, lease renewal, reconnect, and confirmed release for up to 50 distinct
+sessions. Staging runs require HTTPS/WSS targets and exact API/LiveKit hostname
+allowlists; JWTs are supplied through the environment or a protected file, not
+command-line arguments. A successful harness run is evidence for that specific
+live-view configuration only. It does not qualify the 1,500-session control
+plane, storage throughput, database failover, or production readiness; retain
+its report with the exact server, chart, LiveKit, and infrastructure versions.
+

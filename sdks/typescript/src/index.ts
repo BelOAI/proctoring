@@ -1,0 +1,220 @@
+import type { components } from "./generated/openapi.js";
+export type { components, operations, paths } from "./generated/openapi.js";
+
+export type AdmissionResponse = {
+  session_id: string;
+  credential: string;
+  recording_deadline: number;
+  upload_deadline: number;
+  capture_policy_version: number;
+};
+export type SessionStatus = "admitted" | "recording" | "uploading" | "completed" | "revoked";
+export type SessionSnapshot = {
+  session_id: string;
+  status: SessionStatus;
+  revision: number;
+  capture_status: "pending" | "recording" | "complete" | "failed";
+  storage_status: "pending" | "complete";
+  media_validation_status: "pending" | "complete" | "failed";
+  review_status: "pending" | "in_review" | "complete";
+};
+export type SessionCapabilities = components["schemas"]["SessionCapabilities"];
+export type SessionEvent = {
+  sequence: number;
+  kind: string;
+  occurred_at_ms: number;
+  payload: Record<string, unknown>;
+};
+export type ChangeEvent = { cursor: number; session_id: string; revision: number; event_type: string; payload: Record<string, unknown> };
+export type ChangePage = { collection_id: string; items: ChangeEvent[]; next_cursor: number };
+export type AuthenticatedWebSocket = Pick<WebSocket, "addEventListener" | "removeEventListener" | "close" | "readyState">;
+/** Creates a WebSocket authenticated with an Authorization header, never a URL token. */
+export type AuthenticatedWebSocketFactory = (url: string, authorization: string) => AuthenticatedWebSocket;
+export type EvidenceRegistration = components["schemas"]["EvidenceRegistration"];
+export type EvidenceUpload = components["schemas"]["EvidenceUpload"];
+export type EvidenceReceipt = components["schemas"]["EvidenceReceipt"];
+export type MultipartPart = components["schemas"]["MultipartPart"];
+export type MultipartStatus = components["schemas"]["MultipartStatus"];
+export type MultipartPartUpload = components["schemas"]["MultipartPartUpload"];
+export type CoverageRange = components["schemas"]["CoverageRange"];
+export type SessionManifestRequest = components["schemas"]["SessionManifestRequest"];
+export type SessionManifestReceipt = components["schemas"]["SessionManifestReceipt"];
+export type ReviewAnnotationCreate = components["schemas"]["ReviewAnnotationCreate"];
+export type ReviewAnnotation = components["schemas"]["ReviewAnnotation"];
+export type ReviewAnnotationPage = components["schemas"]["ReviewAnnotationPage"];
+export type PlaybackItem = components["schemas"]["PlaybackItem"];
+export type PlaybackPage = components["schemas"]["PlaybackPage"];
+export type CoveragePage = components["schemas"]["CoveragePage"];
+export type RetentionStatus = components["schemas"]["RetentionStatus"];
+export type AuditEvent = components["schemas"]["AuditEvent"];
+export type AuditPage = components["schemas"]["AuditPage"];
+export type LiveLeaseRole = components["schemas"]["LiveLeaseGrant"]["role"];
+export type LiveLeaseGrant = components["schemas"]["LiveLeaseGrant"];
+export type AnalysisProvenance = components["schemas"]["AnalysisProvenance"];
+export type TranscriptStatus = components["schemas"]["TranscriptSegmentCreate"]["status"];
+export type TranscriptSegmentCreate = components["schemas"]["TranscriptSegmentCreate"];
+export type TranscriptSegment = components["schemas"]["TranscriptSegment"];
+export type TranscriptPage = components["schemas"]["TranscriptPage"];
+export type FindingStatus = components["schemas"]["AutomatedFindingCreate"]["status"];
+export type FindingSeverity = NonNullable<components["schemas"]["AutomatedFindingCreate"]["severity"]>;
+export type AutomatedFindingCreate = components["schemas"]["AutomatedFindingCreate"];
+export type AutomatedFinding = components["schemas"]["AutomatedFinding"];
+export type AutomatedFindingPage = components["schemas"]["AutomatedFindingPage"];
+export type ReviewTechnicalEvent = components["schemas"]["ReviewTechnicalEvent"];
+export type ReviewTechnicalEventPage = components["schemas"]["ReviewTechnicalEventPage"];
+
+export class ProctoringApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+
+async function* changePages(url: string, token: () => Promise<string>, factory: AuthenticatedWebSocketFactory): AsyncGenerator<ChangePage> {
+  const socket = factory(url, `Bearer ${await token()}`);
+  const queue: ChangePage[] = [];
+  let failure: Error | undefined;
+  let closed = socket.readyState >= 2;
+  let wake: (() => void) | undefined;
+  const signal = () => { const notify = wake; wake = undefined; notify?.(); };
+  const onMessage: EventListener = (event) => {
+    try {
+      const data = (event as MessageEvent).data;
+      if (typeof data !== "string") throw new Error("Expected a text change notification");
+      const page = JSON.parse(data) as ChangePage;
+      if (!page || !Array.isArray(page.items) || !Number.isInteger(page.next_cursor)) throw new Error("Invalid change notification shape");
+      queue.push(page);
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error("Invalid change notification");
+    }
+    signal();
+  };
+  const onError: EventListener = () => { failure = new Error("Change notification WebSocket failed"); signal(); };
+  const onClose: EventListener = () => { closed = true; signal(); };
+  socket.addEventListener("message", onMessage);
+  socket.addEventListener("error", onError);
+  socket.addEventListener("close", onClose);
+  try {
+    while (true) {
+      if (failure) throw failure;
+      const page = queue.shift();
+      if (page) { yield page; continue; }
+      if (closed) return;
+      await new Promise<void>((resolve) => { wake = resolve; });
+    }
+  } finally {
+    socket.removeEventListener("message", onMessage);
+    socket.removeEventListener("error", onError);
+    socket.removeEventListener("close", onClose);
+    if (socket.readyState < 2) socket.close(1000, "change feed consumer closed");
+  }
+}
+
+export function createProctoringClient(baseUrl: string, hostToken: () => Promise<string>, fetcher: typeof fetch = fetch) {
+  const root = baseUrl.replace(/\/+$/, "") + "/v1";
+  async function call<T>(path: string, token: () => Promise<string>, method = "GET", body?: unknown): Promise<T> {
+    const response = await fetcher(root + path, {
+      method,
+      headers: { Authorization: `Bearer ${await token()}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      cache: "no-store",
+    });
+    const payload = response.status === 204 ? undefined : await response.json().catch(() => undefined);
+    if (!response.ok) {
+      const error = payload as { code?: string; message?: string } | undefined;
+      throw new ProctoringApiError(response.status, error?.code ?? "request_failed", error?.message ?? "Proctoring request failed");
+    }
+    return payload as T;
+  }
+  return {
+    admit: (entitlementId: string, idempotencyKey: string) => call<AdmissionResponse>("/sessions/admit", hostToken, "POST", { entitlement_id: entitlementId, idempotency_key: idempotencyKey }),
+    session: (sessionId: string, credential: string) => call<SessionSnapshot>(`/sessions/${encodeURIComponent(sessionId)}`, async () => credential),
+    capabilities: (sessionId: string, credential: string) =>
+      call<SessionCapabilities>(`/sessions/${encodeURIComponent(sessionId)}/capabilities`, async () => credential),
+    acquireLiveViewer: (sessionId: string, leaseId: string) =>
+      call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases`, hostToken, "POST", { lease_id: leaseId }),
+    renewLiveViewer: (sessionId: string, leaseId: string) =>
+      call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases/${encodeURIComponent(leaseId)}/renew`, hostToken, "POST"),
+    releaseLiveViewer: (sessionId: string, leaseId: string) =>
+      call<void>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases/${encodeURIComponent(leaseId)}`, hostToken, "DELETE"),
+    transcripts: (sessionId: string, afterSequence = 0, limit = 100) => {
+      if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid transcript cursor or page size");
+      return call<TranscriptPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/transcripts?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+    },
+    createTranscript: (sessionId: string, segment: TranscriptSegmentCreate) =>
+      call<TranscriptSegment>(`/sessions/${encodeURIComponent(sessionId)}/analysis/transcripts`, hostToken, "POST", segment),
+    findings: (sessionId: string, afterSequence = 0, limit = 100) => {
+      if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid finding cursor or page size");
+      return call<AutomatedFindingPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+    },
+    technicalEvents: (sessionId: string, afterSequence = 0, limit = 100) => {
+      if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid technical-event cursor or page size");
+      return call<ReviewTechnicalEventPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/events?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+    },
+    createFinding: (sessionId: string, finding: AutomatedFindingCreate) =>
+      call<AutomatedFinding>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings`, hostToken, "POST", finding),
+    acquireLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
+      call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/publisher`, async () => credential, "POST", { lease_id: leaseId }),
+    renewLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
+      call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/publisher/${encodeURIComponent(leaseId)}/renew`, async () => credential, "POST"),
+    releaseLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
+      call<void>(`/sessions/${encodeURIComponent(sessionId)}/live-view/publisher/${encodeURIComponent(leaseId)}`, async () => credential, "DELETE"),
+    events: (sessionId: string, credential: string, events: SessionEvent[]) => call<{ acknowledged_sequence: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/events`, async () => credential, "POST", { events }),
+    registerEvidence: (sessionId: string, credential: string, manifest: EvidenceRegistration) =>
+      call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence`, async () => credential, "POST", manifest),
+    uploadEvidence: async (sessionId: string, credential: string, manifest: EvidenceRegistration, bytes: Blob | ArrayBuffer) => {
+      const upload = await call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence`, async () => credential, "POST", manifest);
+      if (upload.state !== "verified") {
+        if (!upload.upload_url) throw new ProctoringApiError(502, "invalid_upload_grant", "Server omitted the scoped upload URL");
+        const sent = await fetcher(upload.upload_url, { method: "PUT", headers: upload.required_headers, body: bytes });
+        if (!sent.ok) throw new ProctoringApiError(sent.status, "object_upload_failed", "Evidence bytes were not accepted by object storage");
+      }
+      return call<EvidenceReceipt>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(manifest.object_id)}/complete`,
+        async () => credential, "POST", { sha256: manifest.sha256 });
+    },
+    startMultipart: (sessionId: string, objectId: string, credential: string) =>
+      call<MultipartStatus>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart`, async () => credential, "POST", {}),
+    multipartParts: (sessionId: string, objectId: string, credential: string) =>
+      call<MultipartStatus>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart`, async () => credential),
+    signMultipartPart: (sessionId: string, objectId: string, credential: string, partNumber: number, contentMd5: string) =>
+      call<MultipartPartUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/parts`, async () => credential, "POST", { part_number: partNumber, content_md5: contentMd5 }),
+    uploadMultipartPart: async (sessionId: string, objectId: string, credential: string, partNumber: number, contentMd5: string, bytes: Blob | ArrayBuffer) => {
+      const grant = await call<MultipartPartUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/parts`, async () => credential, "POST", { part_number: partNumber, content_md5: contentMd5 });
+      const response = await fetcher(grant.upload_url, { method: "PUT", headers: grant.required_headers, body: bytes });
+      if (!response.ok) throw new ProctoringApiError(response.status, "multipart_part_failed", "Object storage did not accept the multipart part");
+      return { part_number: partNumber, size_bytes: grant.size_bytes };
+    },
+    completeMultipart: (sessionId: string, objectId: string, credential: string, sha256: string) =>
+      call<EvidenceReceipt>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/complete`, async () => credential, "POST", { sha256 }),
+    abortMultipart: (sessionId: string, objectId: string, credential: string) =>
+      call<void>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart`, async () => credential, "DELETE"),
+    completeManifest: (sessionId: string, credential: string, manifest: SessionManifestRequest) =>
+      call<SessionManifestReceipt>(`/sessions/${encodeURIComponent(sessionId)}/manifest/complete`, async () => credential, "POST", manifest),
+    createAnnotation: (sessionId: string, annotation: ReviewAnnotationCreate) =>
+      call<ReviewAnnotation>(`/sessions/${encodeURIComponent(sessionId)}/annotations`, hostToken, "POST", annotation),
+    annotations: (sessionId: string, afterSequence = 0, limit = 100) =>
+      call<ReviewAnnotationPage>(`/sessions/${encodeURIComponent(sessionId)}/annotations?after_sequence=${afterSequence}&limit=${limit}`, hostToken),
+    playback: (sessionId: string, afterObjectId?: string, limit = 100) => {
+      const cursor = afterObjectId ? `&after_object_id=${encodeURIComponent(afterObjectId)}` : "";
+      return call<PlaybackPage>(`/sessions/${encodeURIComponent(sessionId)}/playback?limit=${limit}${cursor}`, hostToken);
+    },
+    coverage: (sessionId: string, afterIndex = 0, limit = 100) => {
+      if (!Number.isInteger(afterIndex) || afterIndex < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid coverage cursor or page size");
+      return call<CoveragePage>(`/sessions/${encodeURIComponent(sessionId)}/coverage?after_index=${afterIndex}&limit=${limit}`, hostToken);
+    },
+    retention: (sessionId: string) => call<RetentionStatus>(`/sessions/${encodeURIComponent(sessionId)}/retention`, hostToken),
+    audit: (sessionId: string, after = 0, limit = 100) => {
+      if (after < 0 || !Number.isInteger(after) || limit < 1 || limit > 500 || !Number.isInteger(limit)) throw new RangeError("Invalid audit cursor or page size");
+      return call<AuditPage>(`/audit?session_id=${encodeURIComponent(sessionId)}&after=${after}&limit=${limit}`, hostToken);
+    },
+    revoke: (sessionId: string, reason: string) => call<void>(`/sessions/${encodeURIComponent(sessionId)}/revoke`, hostToken, "POST", { reason }),
+    changes: (collectionId: string, after = 0, limit = 100) => call<ChangePage>(`/changes?collection_id=${encodeURIComponent(collectionId)}&after=${after}&limit=${limit}`, hostToken),
+    watchChanges: (collectionId: string, factory: AuthenticatedWebSocketFactory, after = 0, limit = 100): AsyncIterable<ChangePage> => {
+      if (!Number.isInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError("Invalid WebSocket change-feed cursor or page size");
+      const endpoint = new URL(`${root}/changes/ws`);
+      endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : endpoint.protocol === "http:" ? "ws:" : endpoint.protocol;
+      endpoint.searchParams.set("collection_id", collectionId);
+      endpoint.searchParams.set("after", String(after));
+      endpoint.searchParams.set("limit", String(limit));
+      return changePages(endpoint.toString(), hostToken, factory);
+    },
+  };
+}

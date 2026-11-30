@@ -1,0 +1,1058 @@
+//! Resumable object-store multipart uploads for finalized evidence segments.
+//!
+//! This router is intentionally state-isolated so the server can merge it
+//! under `/v1` without placing multipart state in the API module. The host
+//! supplies the same PostgreSQL pool, credential pepper, S3 client and
+//! bounded storage semaphore used by the single-PUT path.
+
+use aws_sdk_s3::{
+    Client as S3Client,
+    presigning::PresigningConfig,
+    types::{CompletedMultipartUpload, CompletedPart},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::DateTime;
+use md5::Md5;
+use proctoring_contracts::{EvidenceIntegrityVerification, EvidenceReceipt, EvidenceState};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+const PART_SIZE_BYTES: i64 = 8 * 1024 * 1024;
+const MIN_MULTIPART_BYTES: i64 = PART_SIZE_BYTES;
+const MAX_EVIDENCE_BYTES: i64 = 5 * 1024 * 1024 * 1024;
+const MAX_PARTS: i32 = 10_000;
+const URL_TTL_SECS: u64 = 900;
+
+#[derive(Clone)]
+pub struct MultipartState {
+    pub db: PgPool,
+    pub storage: S3Client,
+    pub bucket: String,
+    pub credential_key: Arc<Vec<u8>>,
+    pub storage_slots: Arc<Semaphore>,
+}
+
+impl MultipartState {
+    pub fn new(
+        db: PgPool,
+        storage: S3Client,
+        bucket: String,
+        credential_key: Arc<Vec<u8>>,
+        storage_slots: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            db,
+            storage,
+            bucket,
+            credential_key,
+            storage_slots,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ApiError {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.code {
+            "unauthorized" => StatusCode::UNAUTHORIZED,
+            "forbidden" => StatusCode::FORBIDDEN,
+            "not_found" => StatusCode::NOT_FOUND,
+            "invalid_request" => StatusCode::BAD_REQUEST,
+            "conflict" => StatusCode::CONFLICT,
+            "integrity_error" => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        let mut response = (status, Json(self)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+        }
+        response
+    }
+}
+
+pub fn router(state: MultipartState) -> Router {
+    Router::new()
+        .route(
+            "/sessions/{session_id}/evidence/{object_id}/multipart",
+            post(start_upload).get(list_parts).delete(abort_upload),
+        )
+        .route(
+            "/sessions/{session_id}/evidence/{object_id}/multipart/parts",
+            post(sign_part),
+        )
+        .route(
+            "/sessions/{session_id}/evidence/{object_id}/multipart/complete",
+            post(complete_upload),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state)
+}
+
+/// Abort incomplete provider uploads before the host retention worker removes
+/// the associated object keys. The operation is idempotent from the SQL side;
+/// the caller should retry the session purge if provider abort fails.
+pub async fn abort_incomplete_for_session(
+    state: &MultipartState,
+    session_id: Uuid,
+) -> Result<(), &'static str> {
+    let rows = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT m.object_id,m.upload_id,e.object_key FROM evidence_multipart_uploads m JOIN evidence_objects e USING(session_id,object_id) WHERE m.session_id=$1 AND m.state='active'",
+    )
+    .bind(session_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| "could not list incomplete multipart uploads")?;
+    for (object_id, upload_id, key) in rows {
+        let _slot = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.storage_slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| "multipart abort storage slot timed out")?
+        .map_err(|_| "multipart abort storage slot unavailable")?;
+        state
+            .storage
+            .abort_multipart_upload()
+            .bucket(&state.bucket)
+            .key(&key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .map_err(|_| "object-store multipart abort failed")?;
+        sqlx::query("UPDATE evidence_multipart_uploads SET state='aborted',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='active'")
+            .bind(session_id)
+            .bind(object_id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| "could not record aborted multipart upload")?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct SessionGrant {
+    upload_deadline: DateTime<chrono::Utc>,
+}
+
+async fn grant_for_session(
+    state: &MultipartState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+) -> Result<SessionGrant, ApiError> {
+    let bearer = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(unauthorized)?;
+    let secret = URL_SAFE_NO_PAD.decode(bearer).map_err(|_| unauthorized())?;
+    let row = sqlx::query_as::<_, (String, DateTime<chrono::Utc>, String, Vec<String>)>(
+        "SELECT credential_hash,upload_deadline,status,scopes FROM sessions WHERE id=$1",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unauthorized)?;
+    let calculated = hex::encode(Sha256::digest(
+        [state.credential_key.as_slice(), &secret].concat(),
+    ));
+    if !constant_time_equal(row.0.as_bytes(), calculated.as_bytes()) {
+        return Err(unauthorized());
+    }
+    if row.1 <= chrono::Utc::now() || row.2 == "revoked" {
+        return Err(unauthorized());
+    }
+    if !row.3.iter().any(|scope| scope == "evidence:write") {
+        return Err(forbidden());
+    }
+    Ok(SessionGrant {
+        upload_deadline: row.1,
+    })
+}
+
+async fn storage_slot(state: &MultipartState) -> Result<OwnedSemaphorePermit, ApiError> {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.storage_slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MultipartPart {
+    pub part_number: i32,
+    pub size_bytes: i64,
+    pub etag: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MultipartStatus {
+    pub object_id: Uuid,
+    pub state: &'static str,
+    pub part_size_bytes: i64,
+    pub expected_parts: i32,
+    pub parts: Vec<MultipartPart>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MultipartPartUpload {
+    pub object_id: Uuid,
+    pub part_number: i32,
+    pub size_bytes: i64,
+    pub upload_url: String,
+    pub expires_at: i64,
+    pub required_headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignPartRequest {
+    pub part_number: i32,
+    /// Standard Base64 MD5 of exactly the bytes for this part.
+    pub content_md5: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteMultipartRequest {
+    pub sha256: String,
+}
+
+fn expected_part_count(size_bytes: i64) -> Result<i32, ApiError> {
+    if !(MIN_MULTIPART_BYTES + 1..=MAX_EVIDENCE_BYTES).contains(&size_bytes) {
+        return Err(invalid_request());
+    }
+    let count = 1 + (size_bytes - 1) / PART_SIZE_BYTES;
+    i32::try_from(count).map_err(|_| invalid_request())
+}
+
+fn expected_part_size(total_size: i64, part_count: i32, part_number: i32) -> Result<i64, ApiError> {
+    if part_number < 1 || part_number > part_count || part_count > MAX_PARTS {
+        return Err(invalid_request());
+    }
+    let offset = i64::from(part_number - 1) * PART_SIZE_BYTES;
+    Ok((total_size - offset).min(PART_SIZE_BYTES))
+}
+
+fn valid_md5_b64(value: &str) -> Result<[u8; 16], ApiError> {
+    let decoded = STANDARD.decode(value).map_err(|_| invalid_request())?;
+    decoded.try_into().map_err(|_| invalid_request())
+}
+
+fn composite_etag(parts: &[PartReservation]) -> Result<String, ApiError> {
+    let mut digests = Vec::with_capacity(parts.len() * 16);
+    for part in parts {
+        digests.extend_from_slice(&valid_md5_b64(&part.content_md5)?);
+    }
+    Ok(format!(
+        "{}-{}",
+        hex::encode(Md5::digest(digests)),
+        parts.len()
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct EvidenceObject {
+    size_bytes: i64,
+    object_key: String,
+    sha256: String,
+    state: String,
+    upload_deadline: DateTime<chrono::Utc>,
+}
+
+async fn evidence_object(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+) -> Result<EvidenceObject, ApiError> {
+    sqlx::query_as::<_, (i64, String, String, String, DateTime<chrono::Utc>)>(
+        "SELECT e.size_bytes,e.object_key,e.sha256,e.state,s.upload_deadline FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .map(|row| EvidenceObject { size_bytes: row.0, object_key: row.1, sha256: row.2, state: row.3, upload_deadline: row.4 })
+    .ok_or_else(not_found)
+}
+
+async fn active_upload(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+) -> Result<(String, i64), ApiError> {
+    let row = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT m.upload_id,m.state,m.part_size_bytes FROM evidence_multipart_uploads m JOIN evidence_objects e USING(session_id,object_id) WHERE m.session_id=$1 AND m.object_id=$2 AND e.state='uploading'",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(not_found)?;
+    if row.1 != "active" {
+        return Err(conflict());
+    }
+    Ok((row.0, row.2))
+}
+
+async fn list_object_parts(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+) -> Result<Json<MultipartStatus>, ApiError> {
+    let (upload_id, part_size) = active_upload(state, session_id, object_id).await?;
+    let evidence = evidence_object(state, session_id, object_id).await?;
+    let expected = expected_part_count(evidence.size_bytes)?;
+    let _slot = storage_slot(state).await?;
+    let result = state
+        .storage
+        .list_parts()
+        .bucket(&state.bucket)
+        .key(&evidence.object_key)
+        .upload_id(&upload_id)
+        .max_parts(1000)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let parts = result
+        .parts()
+        .iter()
+        .map(|part| {
+            Ok(MultipartPart {
+                part_number: part.part_number().ok_or_else(unavailable)?,
+                size_bytes: part.size().ok_or_else(unavailable)?,
+                etag: part
+                    .e_tag()
+                    .ok_or_else(unavailable)?
+                    .trim_matches('"')
+                    .to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(MultipartStatus {
+        object_id,
+        state: "active",
+        part_size_bytes: part_size,
+        expected_parts: expected,
+        parts,
+    }))
+}
+
+async fn start_upload(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<MultipartStatus>, ApiError> {
+    let _grant = grant_for_session(&state, session_id, &headers).await?;
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let evidence = sqlx::query_as::<_, (i64, String, String, DateTime<chrono::Utc>, String)>(
+        "SELECT e.size_bytes,e.object_key,e.state,s.upload_deadline,e.content_type FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2 FOR UPDATE OF e",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(not_found)?;
+    let expected = expected_part_count(evidence.0)?;
+    let current = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT upload_id,state,part_size_bytes FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    if evidence.3 <= chrono::Utc::now() {
+        return Err(forbidden());
+    }
+    if let Some((upload_id, upload_state, part_size)) = current {
+        if upload_state == "completed" {
+            tx.commit().await.map_err(|_| unavailable())?;
+            return Ok(Json(MultipartStatus {
+                object_id,
+                state: "completed",
+                part_size_bytes: part_size,
+                expected_parts: expected,
+                parts: Vec::new(),
+            }));
+        }
+        if upload_state == "active" {
+            tx.commit().await.map_err(|_| unavailable())?;
+            let listed = list_parts_for_upload(&state, &evidence.1, &upload_id).await?;
+            return Ok(Json(MultipartStatus {
+                object_id,
+                state: "active",
+                part_size_bytes: part_size,
+                expected_parts: expected,
+                parts: listed,
+            }));
+        }
+    }
+    if evidence.2 != "uploading" {
+        return Err(forbidden());
+    }
+    let _slot = storage_slot(&state).await?;
+    let created = state
+        .storage
+        .create_multipart_upload()
+        .bucket(&state.bucket)
+        .key(&evidence.1)
+        .content_type(&evidence.4)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let upload_id = created.upload_id().ok_or_else(unavailable)?.to_owned();
+    sqlx::query("INSERT INTO evidence_multipart_uploads(session_id,object_id,upload_id,state,part_size_bytes) VALUES($1,$2,$3,'active',$4) ON CONFLICT(session_id,object_id) DO UPDATE SET upload_id=EXCLUDED.upload_id,state='active',part_size_bytes=EXCLUDED.part_size_bytes,completed_etag=NULL,updated_at=now()")
+        .bind(session_id)
+        .bind(object_id)
+        .bind(&upload_id)
+        .bind(PART_SIZE_BYTES)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.multipart_started',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'expected_parts',$4::integer,'part_size_bytes',$5::bigint))")
+        .bind(session_id).bind(revision).bind(object_id).bind(expected).bind(PART_SIZE_BYTES)
+        .execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(Json(MultipartStatus {
+        object_id,
+        state: "active",
+        part_size_bytes: PART_SIZE_BYTES,
+        expected_parts: expected,
+        parts: Vec::new(),
+    }))
+}
+
+async fn list_parts(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<MultipartStatus>, ApiError> {
+    grant_for_session(&state, session_id, &headers).await?;
+    list_object_parts(&state, session_id, object_id).await
+}
+
+async fn list_parts_for_upload(
+    state: &MultipartState,
+    key: &str,
+    upload_id: &str,
+) -> Result<Vec<MultipartPart>, ApiError> {
+    let _slot = storage_slot(state).await?;
+    let result = state
+        .storage
+        .list_parts()
+        .bucket(&state.bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .max_parts(1000)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    result
+        .parts()
+        .iter()
+        .map(|part| {
+            Ok(MultipartPart {
+                part_number: part.part_number().ok_or_else(unavailable)?,
+                size_bytes: part.size().ok_or_else(unavailable)?,
+                etag: part
+                    .e_tag()
+                    .ok_or_else(unavailable)?
+                    .trim_matches('"')
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+async fn sign_part(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<SignPartRequest>,
+) -> Result<Json<MultipartPartUpload>, ApiError> {
+    let grant = grant_for_session(&state, session_id, &headers).await?;
+    valid_md5_b64(&body.content_md5)?;
+    let evidence = evidence_object(&state, session_id, object_id).await?;
+    if evidence.state != "uploading" || evidence.upload_deadline <= chrono::Utc::now() {
+        return Err(forbidden());
+    }
+    let expected_count = expected_part_count(evidence.size_bytes)?;
+    let expected_size = expected_part_size(evidence.size_bytes, expected_count, body.part_number)?;
+    let (upload_id, part_size) = active_upload(&state, session_id, object_id).await?;
+    if part_size != PART_SIZE_BYTES {
+        return Err(conflict());
+    }
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let active: Option<(String, String)> = sqlx::query_as(
+        "SELECT upload_id,state FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    if active
+        .as_ref()
+        .is_none_or(|(id, state)| id != &upload_id || state != "active")
+    {
+        return Err(conflict());
+    }
+    sqlx::query("INSERT INTO evidence_multipart_parts(session_id,object_id,part_number,size_bytes,content_md5) VALUES($1,$2,$3,$4,$5) ON CONFLICT(session_id,object_id,part_number) DO NOTHING")
+        .bind(session_id).bind(object_id).bind(body.part_number).bind(expected_size).bind(&body.content_md5)
+        .execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let reserved: (i64, String) = sqlx::query_as("SELECT size_bytes,content_md5 FROM evidence_multipart_parts WHERE session_id=$1 AND object_id=$2 AND part_number=$3")
+        .bind(session_id).bind(object_id).bind(body.part_number)
+        .fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+    if reserved.0 != expected_size || reserved.1 != body.content_md5 {
+        return Err(conflict());
+    }
+    tx.commit().await.map_err(|_| unavailable())?;
+    let now = chrono::Utc::now().timestamp();
+    let remaining = grant.upload_deadline.timestamp() - now;
+    if remaining <= 0 {
+        return Err(forbidden());
+    }
+    let ttl = URL_TTL_SECS.min(remaining as u64);
+    let signed = state
+        .storage
+        .upload_part()
+        .bucket(&state.bucket)
+        .key(&evidence.object_key)
+        .upload_id(&upload_id)
+        .part_number(body.part_number)
+        .content_length(expected_size)
+        .content_md5(&body.content_md5)
+        .presigned(
+            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|_| unavailable())?,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    let mut required_headers = std::collections::BTreeMap::new();
+    required_headers.insert("content-md5".to_owned(), body.content_md5);
+    Ok(Json(MultipartPartUpload {
+        object_id,
+        part_number: body.part_number,
+        size_bytes: expected_size,
+        upload_url: signed.uri().to_string(),
+        expires_at: now + ttl as i64,
+        required_headers,
+    }))
+}
+
+#[derive(Clone)]
+struct PartReservation {
+    part_number: i32,
+    size_bytes: i64,
+    content_md5: String,
+}
+
+async fn complete_upload(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<CompleteMultipartRequest>,
+) -> Result<Json<EvidenceReceipt>, ApiError> {
+    let grant = grant_for_session(&state, session_id, &headers).await?;
+    if body.sha256.len() != 64
+        || !body
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid_request());
+    }
+    let evidence = evidence_object(&state, session_id, object_id).await?;
+    if evidence.sha256 != body.sha256 {
+        return Err(conflict());
+    }
+    if evidence.state == "verified" {
+        let row = sqlx::query_as::<_, (i64, Option<DateTime<chrono::Utc>>, Option<String>)>("SELECT stored_size_bytes,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+            .bind(session_id).bind(object_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
+        let multipart = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+        )
+        .bind(session_id)
+        .bind(object_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(integrity_error)?;
+        let multipart_etag =
+            verified_multipart_etag(&multipart.0, row.2.as_deref(), multipart.1.as_deref())?;
+        return Ok(Json(EvidenceReceipt {
+            object_id,
+            state: EvidenceState::Verified,
+            size_bytes: row.0.max(0) as u64,
+            integrity_verification: EvidenceIntegrityVerification::multipart_part_md5_etag(
+                multipart_etag,
+            ),
+            sha256: evidence.sha256,
+            verified_at: row.1.map(|time| time.timestamp()),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        }));
+    }
+    if evidence.upload_deadline <= chrono::Utc::now() {
+        return Err(forbidden());
+    }
+    let (upload_id, part_size) = active_upload(&state, session_id, object_id).await?;
+    if part_size != PART_SIZE_BYTES {
+        return Err(conflict());
+    }
+    let expected_count = expected_part_count(evidence.size_bytes)?;
+    let reservations = sqlx::query_as::<_, (i32, i64, String)>(
+        "SELECT part_number,size_bytes,content_md5 FROM evidence_multipart_parts WHERE session_id=$1 AND object_id=$2 ORDER BY part_number",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .into_iter()
+    .map(|(part_number, size_bytes, content_md5)| PartReservation { part_number, size_bytes, content_md5 })
+    .collect::<Vec<_>>();
+    validate_reservations(&reservations, evidence.size_bytes, expected_count)?;
+    let expected_etag = composite_etag(&reservations)?;
+    let (object_etag, completed) =
+        match remote_parts(&state, &evidence.object_key, &upload_id).await {
+            Ok(parts) => {
+                validate_remote_parts(&parts, &reservations)?;
+                let completed_parts = parts
+                    .into_iter()
+                    .map(|part| {
+                        CompletedPart::builder()
+                            .part_number(part.part_number)
+                            .e_tag(part.etag)
+                            .build()
+                    })
+                    .collect::<Vec<_>>();
+                let upload = CompletedMultipartUpload::builder()
+                    .set_parts(Some(completed_parts))
+                    .build();
+                let _slot = storage_slot(&state).await?;
+                match state
+                    .storage
+                    .complete_multipart_upload()
+                    .bucket(&state.bucket)
+                    .key(&evidence.object_key)
+                    .upload_id(&upload_id)
+                    .multipart_upload(upload)
+                    .send()
+                    .await
+                {
+                    Ok(result) => (
+                        result
+                            .e_tag()
+                            .unwrap_or(&expected_etag)
+                            .trim_matches('"')
+                            .to_owned(),
+                        true,
+                    ),
+                    Err(_) => {
+                        recover_completed_object(&state, &evidence, &expected_etag, expected_count)
+                            .await?
+                    }
+                }
+            }
+            Err(_) => {
+                recover_completed_object(&state, &evidence, &expected_etag, expected_count).await?
+            }
+        };
+    if !completed || object_etag != expected_etag {
+        return Err(integrity_error());
+    }
+    let head = {
+        let _slot = storage_slot(&state).await?;
+        state
+            .storage
+            .head_object()
+            .bucket(&state.bucket)
+            .key(&evidence.object_key)
+            .send()
+            .await
+            .map_err(|_| unavailable())?
+    };
+    if head.content_length().unwrap_or(-1) != evidence.size_bytes {
+        return Err(integrity_error());
+    }
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let session = sqlx::query_as::<_, (String, DateTime<chrono::Utc>, i64)>(
+        "SELECT status,upload_deadline,revision FROM sessions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unauthorized)?;
+    if session.0 == "revoked"
+        || session.1 <= chrono::Utc::now()
+        || session.1 != grant.upload_deadline
+    {
+        return Err(forbidden());
+    }
+    let verified_at: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' RETURNING verified_at",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .bind(evidence.size_bytes)
+    .bind(&object_etag)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    if verified_at.is_none() {
+        return Err(conflict());
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE sessions SET revision=revision+1,status=CASE WHEN status IN ('admitted','recording') THEN 'uploading' ELSE status END,updated_at=now() WHERE id=$1 RETURNING revision",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    sqlx::query("UPDATE evidence_multipart_uploads SET state='completed',completed_etag=$3,updated_at=now() WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(object_id).bind(&object_etag).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.verified',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'size_bytes',$4::bigint,'sha256',$5::text,'multipart_etag',$6::text,'integrity_verification',jsonb_build_object('object_size','provider_verified','storage_checksum',jsonb_build_object('method','multipart_etag_part_md5','value',$6::text),'whole_object_sha256','client_declared')))" )
+        .bind(session_id).bind(revision).bind(object_id).bind(evidence.size_bytes).bind(&evidence.sha256).bind(&object_etag)
+        .execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(Json(EvidenceReceipt {
+        object_id,
+        state: EvidenceState::Verified,
+        size_bytes: evidence.size_bytes as u64,
+        integrity_verification: EvidenceIntegrityVerification::multipart_part_md5_etag(object_etag),
+        sha256: evidence.sha256,
+        verified_at: verified_at.map(|time| time.timestamp()),
+        media_validation_status: "pending".into(),
+        review_status: "pending".into(),
+    }))
+}
+
+fn verified_multipart_etag<'a>(
+    state: &str,
+    storage_etag: Option<&'a str>,
+    completed_etag: Option<&'a str>,
+) -> Result<&'a str, ApiError> {
+    match (state, storage_etag, completed_etag) {
+        ("completed", Some(stored), Some(completed))
+            if !completed.trim().is_empty() && stored == completed =>
+        {
+            Ok(completed)
+        }
+        _ => Err(integrity_error()),
+    }
+}
+
+async fn abort_upload(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    grant_for_session(&state, session_id, &headers).await?;
+    let existing = sqlx::query_as::<_, (String, String)>(
+        "SELECT upload_id,state FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let Some((upload_id, upload_state)) = existing else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if upload_state != "active" {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let evidence = evidence_object(&state, session_id, object_id).await?;
+    {
+        let _slot = storage_slot(&state).await?;
+        state
+            .storage
+            .abort_multipart_upload()
+            .bucket(&state.bucket)
+            .key(&evidence.object_key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+    }
+    sqlx::query("UPDATE evidence_multipart_uploads SET state='aborted',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='active'")
+        .bind(session_id).bind(object_id).execute(&state.db).await.map_err(|_| unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remote_parts(
+    state: &MultipartState,
+    key: &str,
+    upload_id: &str,
+) -> Result<Vec<MultipartPart>, ApiError> {
+    let _slot = storage_slot(state).await?;
+    let result = state
+        .storage
+        .list_parts()
+        .bucket(&state.bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .max_parts(1000)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    result
+        .parts()
+        .iter()
+        .map(|part| {
+            Ok(MultipartPart {
+                part_number: part.part_number().ok_or_else(unavailable)?,
+                size_bytes: part.size().ok_or_else(unavailable)?,
+                etag: part
+                    .e_tag()
+                    .ok_or_else(unavailable)?
+                    .trim_matches('"')
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+async fn recover_completed_object(
+    state: &MultipartState,
+    evidence: &EvidenceObject,
+    expected_etag: &str,
+    expected_parts: i32,
+) -> Result<(String, bool), ApiError> {
+    let _slot = storage_slot(state).await?;
+    let head = state
+        .storage
+        .head_object()
+        .bucket(&state.bucket)
+        .key(&evidence.object_key)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let etag = head
+        .e_tag()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_owned();
+    if head.content_length().unwrap_or(-1) != evidence.size_bytes
+        || !etag.eq_ignore_ascii_case(expected_etag)
+        || !etag.ends_with(&format!("-{expected_parts}"))
+    {
+        return Err(conflict());
+    }
+    Ok((etag, true))
+}
+
+fn validate_reservations(
+    parts: &[PartReservation],
+    total_size: i64,
+    expected_count: i32,
+) -> Result<(), ApiError> {
+    if parts.len() != expected_count as usize {
+        return Err(conflict());
+    }
+    let mut total = 0i64;
+    for (index, part) in parts.iter().enumerate() {
+        let number = index as i32 + 1;
+        if part.part_number != number
+            || part.size_bytes != expected_part_size(total_size, expected_count, number)?
+        {
+            return Err(conflict());
+        }
+        valid_md5_b64(&part.content_md5)?;
+        total = total
+            .checked_add(part.size_bytes)
+            .ok_or_else(invalid_request)?;
+    }
+    if total != total_size {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+fn validate_remote_parts(
+    remote: &[MultipartPart],
+    reserved: &[PartReservation],
+) -> Result<(), ApiError> {
+    if remote.len() != reserved.len() {
+        return Err(conflict());
+    }
+    for (remote, reserved) in remote.iter().zip(reserved) {
+        let expected_etag = hex::encode(valid_md5_b64(&reserved.content_md5)?);
+        if remote.part_number != reserved.part_number
+            || remote.size_bytes != reserved.size_bytes
+            || !remote.etag.eq_ignore_ascii_case(&expected_etag)
+        {
+            return Err(integrity_error());
+        }
+    }
+    Ok(())
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+fn unauthorized() -> ApiError {
+    ApiError {
+        code: "unauthorized",
+        message: "Valid session credential required",
+    }
+}
+fn forbidden() -> ApiError {
+    ApiError {
+        code: "forbidden",
+        message: "Session does not grant evidence upload",
+    }
+}
+fn unavailable() -> ApiError {
+    ApiError {
+        code: "unavailable",
+        message: "Multipart upload service unavailable",
+    }
+}
+fn not_found() -> ApiError {
+    ApiError {
+        code: "not_found",
+        message: "Evidence object or multipart upload was not found",
+    }
+}
+fn conflict() -> ApiError {
+    ApiError {
+        code: "conflict",
+        message: "Multipart state conflicts with the registered evidence manifest",
+    }
+}
+fn invalid_request() -> ApiError {
+    ApiError {
+        code: "invalid_request",
+        message: "Multipart request is invalid or exceeds configured limits",
+    }
+}
+fn integrity_error() -> ApiError {
+    ApiError {
+        code: "integrity_error",
+        message: "Multipart parts do not match the registered sizes and checksums",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn md5_b64(bytes: &[u8]) -> String {
+        STANDARD.encode(Md5::digest(bytes))
+    }
+
+    #[test]
+    fn multipart_part_bounds_match_registered_file_size() {
+        let total = PART_SIZE_BYTES * 2 + 123;
+        let count = expected_part_count(total).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            expected_part_size(total, count, 1).unwrap(),
+            PART_SIZE_BYTES
+        );
+        assert_eq!(expected_part_size(total, count, 3).unwrap(), 123);
+        assert!(expected_part_size(total, count, 4).is_err());
+        assert!(expected_part_count(PART_SIZE_BYTES).is_err());
+    }
+
+    #[test]
+    fn reservations_are_contiguous_and_exact_size() {
+        let total = PART_SIZE_BYTES + 17;
+        let reservations = vec![
+            PartReservation {
+                part_number: 1,
+                size_bytes: PART_SIZE_BYTES,
+                content_md5: md5_b64(b"part1"),
+            },
+            PartReservation {
+                part_number: 2,
+                size_bytes: 17,
+                content_md5: md5_b64(b"part2"),
+            },
+        ];
+        assert!(validate_reservations(&reservations, total, 2).is_ok());
+        let mut skipped = reservations.clone();
+        skipped[1].part_number = 3;
+        assert!(validate_reservations(&skipped, total, 2).is_err());
+    }
+
+    #[test]
+    fn multipart_etag_uses_part_md5s_not_a_plain_file_md5() {
+        let parts = vec![
+            PartReservation {
+                part_number: 1,
+                size_bytes: 8,
+                content_md5: md5_b64(b"first"),
+            },
+            PartReservation {
+                part_number: 2,
+                size_bytes: 9,
+                content_md5: md5_b64(b"second"),
+            },
+        ];
+        assert_eq!(composite_etag(&parts).unwrap().split('-').last(), Some("2"));
+        assert_ne!(
+            composite_etag(&parts).unwrap(),
+            hex::encode(Md5::digest(b"firstsecond"))
+        );
+    }
+
+    #[test]
+    fn verified_multipart_retry_requires_consistent_completed_etag() {
+        assert_eq!(
+            verified_multipart_etag("completed", Some("etag-2"), Some("etag-2")).unwrap(),
+            "etag-2"
+        );
+        for (state, storage, completed) in [
+            ("completed", None, Some("etag-2")),
+            ("completed", Some("etag-2"), None),
+            ("completed", Some("etag-1"), Some("etag-2")),
+            ("completed", Some(""), Some("")),
+            ("active", Some("etag-2"), Some("etag-2")),
+        ] {
+            assert!(verified_multipart_etag(state, storage, completed).is_err());
+        }
+    }
+}

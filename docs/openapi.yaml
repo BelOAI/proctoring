@@ -1,0 +1,1236 @@
+openapi: 3.1.0
+info:
+  title: Proctoring Toolkit API
+  version: 1.0.0
+servers:
+  - url: /v1
+security:
+  - HostAccessToken: []
+paths:
+  /sessions/admit:
+    post:
+      summary: Exchange a host entitlement for a proctoring session credential
+      operationId: admitSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [entitlement_id, idempotency_key]
+              properties:
+                entitlement_id: { type: string, minLength: 1, maxLength: 128 }
+                idempotency_key: { type: string, format: uuid, description: Stable across retries of one admission command }
+      responses:
+        '201':
+          description: Session admitted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, credential, recording_deadline, upload_deadline, capture_policy_version, process_risk_policy]
+                properties:
+                  session_id: { type: string, format: uuid }
+                  credential: { type: string }
+                  recording_deadline: { type: integer }
+                  upload_deadline: { type: integer }
+                  capture_policy_version: { type: integer }
+                  process_risk_policy:
+                    description: Immutable host-issued process policy; null when absent or unauthorized.
+                    oneOf:
+                      - $ref: '#/components/schemas/ProcessRiskPolicy'
+                      - type: 'null'
+        '200':
+          description: Idempotent admission retry; returns the original session and credential
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, credential, recording_deadline, upload_deadline, capture_policy_version, process_risk_policy]
+                properties:
+                  session_id: { type: string, format: uuid }
+                  credential: { type: string }
+                  recording_deadline: { type: integer }
+                  upload_deadline: { type: integer }
+                  capture_policy_version: { type: integer }
+                  process_risk_policy:
+                    description: Immutable host-issued process policy; null when absent or unauthorized.
+                    oneOf:
+                      - $ref: '#/components/schemas/ProcessRiskPolicy'
+                      - type: 'null'
+        '401': { description: Invalid host access token }
+        '403': { description: Entitlement does not grant admission }
+        '409': { description: Idempotency key was already used for a different entitlement }
+        '503': { description: Admission store unavailable }
+      security:
+        - HostAccessToken: []
+  /healthz:
+    servers:
+      - url: /
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: Process is accepting HTTP requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, api_version]
+                properties:
+                  status: { type: string, const: ok }
+                  api_version: { type: integer }
+  /readyz:
+    servers:
+      - url: /
+    get:
+      operationId: readiness
+      security: []
+      responses:
+        '200':
+          description: PostgreSQL is reachable for durable API operations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, api_version]
+                properties:
+                  status: { type: string, const: ready }
+                  api_version: { type: integer }
+        '503':
+          description: PostgreSQL is unavailable or did not respond before the probe deadline
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, api_version]
+                properties:
+                  status: { type: string, const: not_ready }
+                  api_version: { type: integer }
+  /sessions/{session_id}:
+    get:
+      operationId: getSession
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Current session state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, status, revision, capture_status, storage_status, media_validation_status, review_status]
+                properties:
+                  session_id: { type: string, format: uuid }
+                  status: { type: string, enum: [admitted, recording, uploading, completed, revoked] }
+                  revision: { type: integer }
+                  capture_status: { type: string, enum: [pending, recording, complete, failed] }
+                  storage_status: { type: string, enum: [pending, complete] }
+                  media_validation_status: { type: string, enum: [pending, complete, failed] }
+                  review_status: { type: string, enum: [pending, in_review, complete] }
+  /sessions/{session_id}/capabilities:
+    get:
+      operationId: getSessionCapabilities
+      summary: Read the admitted session's authoritative capture and operation capabilities
+      description: Returns the policy version, operation scopes, and immutable recording, upload, and retention deadlines bound to this admitted session. These values come from the signed entitlement validated at admission; client-provided session references do not change them.
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Authoritative session capabilities
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionCapabilities' }
+        '401': { description: Invalid, expired, revoked, or session-mismatched credential }
+        '429': { description: API work limit reached; retry shortly }
+        '503': { description: Session store unavailable }
+  /sessions/{session_id}/events:
+    post:
+      operationId: appendSessionEvents
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              properties:
+                events:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [sequence, kind, occurred_at_ms, payload]
+                    properties:
+                      sequence: { type: integer, minimum: 1 }
+                      kind: { type: string, minLength: 1, maxLength: 96 }
+                      occurred_at_ms: { type: integer, minimum: 1 }
+                      payload: { type: object }
+      responses:
+        '200': { description: Events durably acknowledged }
+        '409': { description: Sequence conflicts with previously acknowledged events }
+  /sessions/{session_id}/evidence:
+    post:
+      operationId: registerEvidenceObject
+      summary: Register a finalized segment and receive a short-lived direct upload URL
+      description: The client uploads bytes directly to the configured S3-compatible object store. Registration is idempotent for an identical manifest. Upload URLs expire no later than the session upload deadline.
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EvidenceRegistration' }
+      responses:
+        '201':
+          description: Upload URL issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceUpload' }
+        '200':
+          description: Identical object was already verified
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceUpload' }
+        '401': { description: Invalid or expired session credential }
+        '409': { description: Object identity conflicts with a previously registered manifest }
+  /sessions/{session_id}/evidence/{object_id}/complete:
+    post:
+      operationId: completeEvidenceUpload
+      summary: Verify object-store bytes and durably acknowledge evidence
+      description: Completion checks stored byte size and checksum using the object-store HEAD response. A verified receipt is idempotent and emits a durable evidence.verified change.
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: object_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sha256]
+              properties:
+                sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+      responses:
+        '200':
+          description: Stored object was verified
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceReceipt' }
+        '401': { description: Invalid or expired session credential }
+        '404': { description: Evidence object is not registered }
+        '409': { description: Completion digest conflicts with registration }
+        '422': { description: Object size or checksum does not match the registered manifest }
+  /sessions/{session_id}/evidence/{object_id}/multipart:
+    post:
+      operationId: startMultipartEvidenceUpload
+      summary: Start or resume a durable multipart upload
+      description: Available for registered objects larger than 8 MiB. The server stores the provider upload ID and returns already stored part receipts for recovery. Part size is fixed at 8 MiB; media stays in object storage.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Existing upload resumed or already completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MultipartStatus' }
+        '401': { description: Invalid session credential or upload deadline passed }
+        '403': { description: "Session does not grant evidence:write" }
+        '404': { description: Evidence object was not registered }
+        '409': { description: Object is already closed or multipart state conflicts }
+    get:
+      operationId: listMultipartEvidenceParts
+      summary: List confirmed provider parts for restart recovery
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Current provider part list, bounded to at most 640 parts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MultipartStatus' }
+        '401': { description: Invalid session credential }
+        '404': { description: Active multipart upload was not found }
+    delete:
+      operationId: abortMultipartEvidenceUpload
+      summary: Abort an incomplete upload for an evidence object
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Upload aborted; an identical retry is harmless }
+        '401': { description: Invalid session credential }
+        '403': { description: "Session does not grant evidence:write" }
+  /sessions/{session_id}/evidence/{object_id}/multipart/parts:
+    post:
+      operationId: signMultipartEvidencePart
+      summary: Issue a short-lived URL for one immutable multipart part
+      description: The URL is scoped to one upload, one part number, expected byte length, and Content-MD5. Retrying a part is allowed only with the original size and digest.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [part_number, content_md5]
+              properties:
+                part_number: { type: integer, minimum: 1, maximum: 640 }
+                content_md5: { type: string, contentEncoding: base64, description: Standard Base64 MD5 of this part's bytes }
+      responses:
+        '200':
+          description: Short-lived signed upload URL
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MultipartPartUpload' }
+        '400': { description: Invalid part number or digest }
+        '401': { description: Invalid or expired session credential }
+        '409': { description: Part retry changed a previously reserved digest or size }
+  /sessions/{session_id}/evidence/{object_id}/multipart/complete:
+    post:
+      operationId: completeMultipartEvidenceUpload
+      summary: Verify provider parts and finalize the evidence object
+      description: Requires every expected part with immutable size/MD5 reservations. The service checks provider part ETags and sizes, completes the object, verifies stored total size, and records a durable receipt. The registered whole-file SHA-256 remains the client declaration; multipart bytes are independently confirmed using per-part Content-MD5 and provider ETags.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sha256]
+              properties:
+                sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+      responses:
+        '200':
+          description: Multipart object durably verified, including an identical retry
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceReceipt' }
+        '401': { description: Invalid or expired session credential }
+        '409': { description: Missing, reordered, or conflicting multipart state }
+        '422': { description: Provider part checksum or total size failed verification }
+  /sessions/{session_id}/manifest/complete:
+    post:
+      operationId: completeSessionManifest
+      summary: Close capture and confirm that all expected evidence is stored
+      description: Requires an exact match between the final expected object IDs and all registered objects, with every object checksum-verified. This records capture and storage completion only; media validation and review remain pending. Identical retries return the original receipt; a conflicting manifest or incomplete object set returns 409.
+      security:
+        - SessionCredential: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionManifestRequest' }
+      responses:
+        '201':
+          description: Capture and storage completion durably recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionManifestReceipt' }
+        '200':
+          description: Identical manifest retry; returns original completion receipt
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionManifestReceipt' }
+        '400': { description: Invalid manifest or duplicate object IDs }
+        '401': { description: Invalid or expired session credential }
+        '409': { description: Manifest conflicts with prior closure, event sequence, registered objects, or verification state }
+  /sessions/{session_id}/annotations:
+    get:
+      operationId: listReviewAnnotations
+      summary: List human-authored annotations for an explicitly entitled completed session
+      description: Requires a reviewer entitlement scoped to this session or its collection. Results contain no participant or reviewer identity and are ordered by immutable per-session sequence.
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+        - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Authorized annotation page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewAnnotationPage' }
+        '401': { description: Invalid host access token }
+        '403': { description: "Reviewer token lacks review:read for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+    post:
+      operationId: createReviewAnnotation
+      summary: Add an immutable human review note
+      description: "Requires review:annotate for the exact session or its collection and a closed, stored session. Reuse annotation_id after a lost response. Notes are distinct from automated findings."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewAnnotationCreate' }
+      responses:
+        '201':
+          description: Human annotation durably saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewAnnotation' }
+        '200':
+          description: Idempotent retry; returns the original annotation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewAnnotation' }
+        '400': { description: Invalid text or timestamp outside the session timeline }
+        '401': { description: Invalid host access token }
+        '403': { description: "Reviewer token lacks review:annotate for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Annotation ID conflicts with prior content or session is closed to review }
+  /sessions/{session_id}/analysis/transcripts:
+    get:
+      operationId: listTranscriptSegments
+      summary: Read automated transcript segments
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence; use after_sequence as a stable cursor. Human notes are returned from the separate annotations endpoint."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Bounded transcript page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TranscriptPage' }
+        '400': { description: Invalid cursor or page limit }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Reviewer entitlement lacks review:read for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+    post:
+      operationId: writeTranscriptSegment
+      summary: Persist an automated transcript segment
+      description: "Writes require an analysis or analyzer entitlement with analysis:write for the exact session or its collection and a completed stored session. transcript_id is an idempotency key; exact retries return the original segment and conflicting reuse returns 409. Source and interval must overlap declared session coverage. A complete transcript must be fully covered by captured ranges and cannot cross gaps. Text is limited to 48 KiB and model/component provenance is required."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TranscriptSegmentCreate' }
+      responses:
+        '201':
+          description: Transcript segment durably saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TranscriptSegment' }
+        '200':
+          description: Idempotent retry; returns the original segment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TranscriptSegment' }
+        '400': { description: Invalid interval, source, status, provenance, or payload size }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Entitlement lacks analysis:write for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Idempotency key conflicts or session is not complete }
+  /sessions/{session_id}/analysis/findings:
+    get:
+      operationId: listAutomatedFindings
+      summary: Read automated detector results
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence and remain distinct from human annotations."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Bounded automated finding page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomatedFindingPage' }
+        '400': { description: Invalid cursor or page limit }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Reviewer entitlement lacks review:read for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+    post:
+      operationId: writeAutomatedFinding
+      summary: Persist an automated detector result
+      description: "Writes require an analysis or analyzer entitlement with analysis:write for the exact session or its collection and a completed stored session. finding_id is an idempotency key; exact retries return the original result and conflicting reuse returns 409. Source and interval must overlap declared session coverage. Details are limited to 32 KiB; detector/model provenance is required. This records a machine result, not a human conclusion."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AutomatedFindingCreate' }
+      responses:
+        '201':
+          description: Automated finding durably saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomatedFinding' }
+        '200':
+          description: Idempotent retry; returns the original finding
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomatedFinding' }
+        '400': { description: Invalid interval, source, status, provenance, or payload size }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Entitlement lacks analysis:write for this session or collection" }
+        '404': { description: Session was not found }
+        '409': { description: Idempotency key conflicts or session is not complete }
+  /sessions/{session_id}/analysis/events:
+    get:
+      operationId: listReviewTechnicalEvents
+      summary: Read time-anchored technical evidence
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Bounded page of technical events
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewTechnicalEventPage' }
+        '400': { description: Invalid cursor or page limit }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Reviewer entitlement lacks review:read" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+  /sessions/{session_id}/playback:
+    get:
+      operationId: getPlaybackPage
+      summary: Return short-lived, scoped URLs for stored session segments
+      description: "Requires review:read for the exact session or collection and a completed manifest. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline. Media validation status remains explicit and pending/invalid objects must not be treated as verified playable media."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+        - { in: query, name: after_object_id, schema: { type: string, format: uuid } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+      responses:
+        '200':
+          description: Page of verified stored objects with bounded presigned GET URLs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaybackPage' }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Reviewer token lacks review:read or the session retention deadline has passed" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+  /sessions/{session_id}/coverage:
+    get:
+      operationId: getCoveragePage
+      summary: Read captured, gap, and unavailable ranges for the review timeline
+      description: "Requires review:read for the exact session or collection. Pages follow the immutable manifest order so large manifests remain bounded."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+        - { in: query, name: after_index, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Page of manifest coverage intervals
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoveragePage' }
+        '401': { description: Invalid host access token }
+        '403': { description: "Reviewer token lacks review:read" }
+        '404': { description: Session was not found }
+        '409': { description: Session evidence is not closed and stored }
+  /sessions/{session_id}/retention:
+    get:
+      operationId: getRetentionStatus
+      summary: Read retention deadline and evidence purge status
+      description: "Requires an entitlement with retention:read for this exact session or collection. At the authoritative retention deadline the server deletes stored evidence objects and emits session.retention_purged; metadata and integrity receipts remain for reconciliation."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Current retention state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '401': { description: Invalid host access token }
+        '403': { description: "Entitlement lacks retention:read for this session or collection" }
+        '404': { description: Session was not found }
+  /sessions/{session_id}/live-view/leases:
+    post:
+      operationId: acquireLiveViewerLease
+      summary: Acquire a scoped LiveKit viewer lease
+      description: "Requires a fresh host access token carrying a reviewer entitlement with live:view for this exact session or its collection. The request lease_id is a client-generated UUID stable across retries. The session must be recording or uploading and within its recording and retention deadlines. The returned viewer token can subscribe but cannot publish and expires within 30 seconds; the database lease lasts at most five minutes and no later than the host token and recording deadline."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LiveLeaseRequest' }
+      responses:
+        '200':
+          description: Viewer lease acquired or idempotently retried
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveLeaseGrant' }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Token lacks live:view for this session or collection" }
+        '409': { description: Session is unavailable or lease ID conflicts with another operation }
+        '429': { description: Session has reached the 50-viewer lease limit }
+        '503': { description: Database or LiveKit service unavailable }
+  /sessions/{session_id}/live-view/leases/{lease_id}/renew:
+    post:
+      operationId: renewLiveViewerLease
+      summary: Renew an active viewer lease
+      description: "Requires a fresh host access token with the same live:view session or collection entitlement. Renewal cannot extend the lease beyond five minutes from now, the new host token expiry, or the recording deadline. A fresh short-lived LiveKit token is returned."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: lease_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Viewer lease renewed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveLeaseGrant' }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Token lacks live:view for this session or collection" }
+        '409': { description: Lease is inactive or session is unavailable }
+        '503': { description: Database or LiveKit service unavailable }
+  /sessions/{session_id}/live-view/leases/{lease_id}:
+    delete:
+      operationId: releaseLiveViewerLease
+      summary: Release a viewer lease
+      description: "Requires a host access token with live:view for this session or its collection. Only a viewer lease belonging to this session can be released. Releasing the final viewer immediately terminates the publisher; removal failures are retried by the lease worker."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: lease_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Viewer lease released }
+        '401': { description: Invalid or expired host access token }
+        '403': { description: "Token lacks live:view or lease is not a viewer lease for this session" }
+        '503': { description: LiveKit participant removal failed; retry the request }
+  /sessions/{session_id}/live-view/publisher:
+    post:
+      operationId: acquireLivePublisherLease
+      summary: Acquire a participant publisher lease
+      description: "Requires the admitted session credential with live:publish scope. The authenticated participant must own the session, and at least one active viewer lease must exist. The request lease_id is stable across retries. The returned token can publish but cannot subscribe or publish data; it expires within 30 seconds and its lease lasts at most 60 seconds and no later than the active viewer or recording deadline."
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LiveLeaseRequest' }
+      responses:
+        '200':
+          description: Publisher lease acquired or idempotently retried
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveLeaseGrant' }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: "Session credential lacks live:publish or caller is not the participant" }
+        '409': { description: No active viewers, another publisher is active, or session/lease is unavailable }
+        '503': { description: Database or LiveKit service unavailable }
+  /sessions/{session_id}/live-view/publisher/{lease_id}/renew:
+    post:
+      operationId: renewLivePublisherLease
+      summary: Renew an active participant publisher lease
+      description: "Requires the owning participant's session credential with live:publish scope. A fresh publisher token is returned only while at least one active viewer remains. The lease is bounded by 60 seconds, the latest active viewer lease, and the recording deadline."
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: lease_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Publisher lease renewed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveLeaseGrant' }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: "Session credential lacks live:publish or caller is not the participant" }
+        '409': { description: Lease is inactive, no viewers remain, or session is unavailable }
+        '503': { description: Database or LiveKit service unavailable }
+  /sessions/{session_id}/live-view/publisher/{lease_id}:
+    delete:
+      operationId: releaseLivePublisherLease
+      summary: Release the participant publisher lease
+      description: "Requires the owning participant's session credential with live:publish scope. Stops the server-side LiveKit participant and releases the lease; repeated release is safe for an existing publisher lease belonging to this session."
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: lease_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Publisher lease released }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: "Session credential lacks live:publish or lease does not belong to the session" }
+        '503': { description: Database or LiveKit service unavailable }
+  /audit:
+    get:
+      operationId: listAuditEvents
+      summary: Read the append-only audit stream for one authorized session
+      description: "Requires audit:read for the exact session or its collection. Write-side session, evidence, revocation, retention and review changes are captured transactionally from the durable outbox. Reviewers opening annotations or requesting playback URLs are captured as read events."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: query, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Ordered audit page with actor and action details
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditPage' }
+        '401': { description: Invalid host access token }
+        '403': { description: "Entitlement lacks audit:read for this session or collection" }
+        '404': { description: Session was not found }
+  /sessions/{session_id}/revoke:
+    post:
+      operationId: revokeSession
+      security:
+        - HostAccessToken: []
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 256 }
+      responses:
+        '204': { description: Session revoked }
+        '403': { description: Host entitlement lacks revoke scope }
+  /changes:
+    get:
+      operationId: getChanges
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: query, name: collection_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Durable change page scoped to entitled collections
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [collection_id, items, next_cursor]
+                properties:
+                  collection_id: { type: string, format: uuid }
+                  next_cursor: { type: integer }
+                  items: { type: array, items: { type: object } }
+        '400': { description: Invalid cursor or page limit }
+        '403': { description: Token has no projection read scope for this collection }
+  /changes/ws:
+    get:
+      operationId: subscribeChangeNotifications
+      summary: Subscribe to best-effort change-feed notifications
+      description: "Upgrade to WebSocket using the same HostAccessToken Authorization header as /changes. The server sends serialized ChangePage JSON at up to one-second intervals when new durable outbox records exist. Reconnect with the last cursor committed by your projection consumer. Notifications are best-effort, bounded by per-connection pages and the configured connection limit, and stop at token expiry; poll GET /changes to recover any missing changes."
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: query, name: collection_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: after, description: Last durably committed cursor, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: limit, description: Maximum records in one notification page, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+      responses:
+        '101': { description: WebSocket upgrade accepted; text messages contain ChangePage JSON }
+        '400': { description: Invalid cursor or page limit }
+        '403': { description: Token has no projection read scope for this collection }
+        '429': { description: WebSocket connection limit reached; use GET /changes and retry later }
+components:
+  schemas:
+    SessionCapabilities:
+      type: object
+      additionalProperties: false
+      required: [session_id, allowed_operations, capture_policy_version, recording_deadline, upload_deadline, retention_deadline, process_risk_policy]
+      properties:
+        session_id: { type: string, format: uuid }
+        allowed_operations:
+          type: array
+          description: Operation scopes bound to the admitted entitlement; values are defined by the configured host policy.
+          maxItems: 64
+          items: { type: string, minLength: 1, maxLength: 128 }
+        capture_policy_version: { type: integer, minimum: 1, maximum: 2147483647 }
+        recording_deadline: { type: integer, description: Unix timestamp in seconds }
+        upload_deadline: { type: integer, description: Unix timestamp in seconds }
+        retention_deadline: { type: integer, description: Unix timestamp in seconds }
+        process_risk_policy:
+          description: Host-issued policy for this admitted participant; null means process-risk sampling is not authorized or configured.
+          oneOf:
+            - $ref: '#/components/schemas/ProcessRiskPolicy'
+            - type: 'null'
+    ProcessRiskPolicy:
+      type: object
+      description: Compact serialized JSON policy is limited to 2,048 bytes so admitted clients can cache it in supported OS credential stores.
+      x-max-serialized-bytes: 2048
+      additionalProperties: false
+      required: [version, snapshot_interval_secs, rules]
+      properties:
+        version: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$' }
+        snapshot_interval_secs: { type: integer, minimum: 30, maximum: 3600 }
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items: { $ref: '#/components/schemas/ProcessRiskRule' }
+    ProcessRiskRule:
+      type: object
+      additionalProperties: false
+      required: [id, executable_names]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$' }
+        executable_names:
+          type: array
+          minItems: 1
+          maxItems: 2048
+          items:
+            type: string
+            minLength: 1
+            maxLength: 260
+            pattern: '^[A-Za-z0-9._ -]+$'
+            description: Exact executable basename; server rejects paths, globs, duplicate names and total rule lists over 2048 names.
+    EvidenceRegistration:
+      type: object
+      additionalProperties: false
+      required: [object_id, source_id, segment_index, started_at_ms, ended_at_ms, size_bytes, content_type, sha256, content_md5]
+      properties:
+        object_id: { type: string, format: uuid }
+        source_id: { type: string, minLength: 1, maxLength: 128 }
+        segment_index: { type: integer, minimum: 0 }
+        started_at_ms: { type: integer, minimum: 1 }
+        ended_at_ms: { type: integer, minimum: 1 }
+        size_bytes: { type: integer, minimum: 1, maximum: 5368709120 }
+        content_type: { type: string, enum: [video/mp4, audio/mp4, application/json, application/octet-stream] }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        content_md5: { type: string, contentEncoding: base64 }
+    EvidenceUpload:
+      type: object
+      required: [object_id, state, required_headers]
+      properties:
+        object_id: { type: string, format: uuid }
+        state: { type: string, enum: [uploading, verified] }
+        integrity_verification:
+          $ref: '#/components/schemas/EvidenceIntegrityVerification'
+        upload_url: { type: string, format: uri }
+        expires_at: { type: integer }
+        required_headers: { type: object, additionalProperties: { type: string } }
+    EvidenceReceipt:
+      type: object
+      description: Storage verification receipt. Integrity verification explains the provider-confirmed checksum and whether the whole-object SHA-256 is provider verified or only client declared. A verified object is not thereby playable or reviewed.
+      required: [object_id, state, size_bytes, sha256, integrity_verification, verified_at, media_validation_status, review_status]
+      properties:
+        object_id: { type: string, format: uuid }
+        state: { type: string, enum: [verified] }
+        size_bytes: { type: integer }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        integrity_verification: { $ref: '#/components/schemas/EvidenceIntegrityVerification' }
+        verified_at: { type: integer, nullable: true }
+        media_validation_status: { type: string, enum: [pending, valid, invalid, unavailable] }
+        review_status: { type: string, enum: [pending, in_review, complete] }
+    EvidenceIntegrityVerification:
+      type: object
+      additionalProperties: false
+      description: Distinguishes object-size and provider checksum confirmation from the trust status of the whole-object SHA-256 in the receipt.
+      required: [object_size, storage_checksum, whole_object_sha256]
+      properties:
+        object_size:
+          type: string
+          const: provider_verified
+          description: The object store HEAD response confirmed the stored size.
+        storage_checksum:
+          type: object
+          additionalProperties: false
+          required: [method, value]
+          properties:
+            method:
+              type: string
+              enum: [provider_sha256_full_object, multipart_etag_part_md5]
+              description: Single PUT confirms the full SHA-256; multipart confirms each reserved part MD5 and the resulting provider ETag.
+            value:
+              type: string
+              minLength: 1
+              description: Lowercase hex whole-object SHA-256 for provider_sha256_full_object; exact unquoted provider ETag for multipart_etag_part_md5.
+        whole_object_sha256:
+          type: string
+          enum: [provider_verified, client_declared]
+          description: Multipart receipts keep sha256 client_declared because the composite ETag is not a whole-object SHA-256.
+    MultipartPart:
+      type: object
+      required: [part_number, size_bytes, etag]
+      properties:
+        part_number: { type: integer, minimum: 1, maximum: 10000 }
+        size_bytes: { type: integer, minimum: 1 }
+        etag: { type: string }
+    MultipartStatus:
+      type: object
+      required: [object_id, state, part_size_bytes, expected_parts, parts]
+      properties:
+        object_id: { type: string, format: uuid }
+        state: { type: string, enum: [active, completed] }
+        part_size_bytes: { type: integer, minimum: 5242880 }
+        expected_parts: { type: integer, minimum: 1, maximum: 640 }
+        parts:
+          type: array
+          maxItems: 640
+          items: { $ref: '#/components/schemas/MultipartPart' }
+    MultipartPartUpload:
+      type: object
+      required: [object_id, part_number, size_bytes, upload_url, expires_at, required_headers]
+      properties:
+        object_id: { type: string, format: uuid }
+        part_number: { type: integer, minimum: 1, maximum: 10000 }
+        size_bytes: { type: integer, minimum: 1 }
+        upload_url: { type: string, format: uri }
+        expires_at: { type: integer }
+        required_headers: { type: object, additionalProperties: { type: string } }
+    LiveLeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [lease_id]
+      properties:
+        lease_id: { type: string, format: uuid, description: Client-generated idempotency key for this lease operation }
+    LiveLeaseGrant:
+      type: object
+      required: [lease_id, session_id, role, room, participant_identity, livekit_url, token, expires_at, token_expires_at]
+      properties:
+        lease_id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid }
+        role: { type: string, enum: [viewer, publisher] }
+        room: { type: string }
+        participant_identity: { type: string }
+        livekit_url: { type: string, format: uri }
+        token: { type: string, description: Short-lived LiveKit JWT; treat as a secret and never log it }
+        expires_at: { type: integer, description: Database lease expiry as Unix seconds }
+        token_expires_at: { type: integer, description: LiveKit JWT expiry as Unix seconds }
+    CoverageRange:
+      type: object
+      additionalProperties: false
+      required: [source_id, started_at_ms, ended_at_ms, state]
+      properties:
+        source_id: { type: string, minLength: 1, maxLength: 128 }
+        started_at_ms: { type: integer, minimum: 1 }
+        ended_at_ms: { type: integer, minimum: 1 }
+        state: { type: string, enum: [captured, gap, unavailable] }
+    SessionManifestRequest:
+      type: object
+      additionalProperties: false
+      required: [manifest_id, expected_object_ids, coverage, final_event_sequence]
+      properties:
+        manifest_id: { type: string, format: uuid }
+        expected_object_ids:
+          type: array
+          minItems: 0
+          maxItems: 100000
+          uniqueItems: true
+          items: { type: string, format: uuid }
+        coverage:
+          type: array
+          minItems: 1
+          maxItems: 100000
+          items: { $ref: '#/components/schemas/CoverageRange' }
+        final_event_sequence: { type: integer, minimum: 0 }
+    SessionManifestReceipt:
+      type: object
+      required: [manifest_id, object_count, manifest_sha256, capture_status, storage_status, media_validation_status, review_status, completed_at]
+      properties:
+        manifest_id: { type: string, format: uuid }
+        object_count: { type: integer, minimum: 0 }
+        manifest_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        capture_status: { type: string, enum: [complete] }
+        storage_status: { type: string, enum: [complete] }
+        media_validation_status: { type: string, enum: [pending, complete, failed] }
+        review_status: { type: string, enum: [pending, in_review, complete] }
+        completed_at: { type: integer }
+    ReviewAnnotationCreate:
+      type: object
+      additionalProperties: false
+      required: [annotation_id, at_ms, text]
+      properties:
+        annotation_id: { type: string, format: uuid, description: Client-generated key reused for retries }
+        at_ms: { type: integer, minimum: 0 }
+        text: { type: string, minLength: 1, maxLength: 2000 }
+    ReviewAnnotation:
+      type: object
+      required: [annotation_id, session_id, sequence, at_ms, text, created_at]
+      properties:
+        annotation_id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid }
+        sequence: { type: integer, minimum: 1 }
+        at_ms: { type: integer, minimum: 0 }
+        text: { type: string }
+        created_at: { type: integer, description: Unix timestamp in seconds }
+    ReviewAnnotationPage:
+      type: object
+      required: [items, next_sequence]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ReviewAnnotation' }
+        next_sequence: { type: integer, minimum: 1, nullable: true }
+    AnalysisProvenance:
+      type: object
+      additionalProperties: false
+      required: [component_id, component_version, model_id, model_version, model_sha256, config_sha256]
+      properties:
+        component_id: { type: string, minLength: 1, maxLength: 128, description: Model or detector implementation identifier }
+        component_version: { type: string, minLength: 1, maxLength: 128 }
+        model_id: { type: string, minLength: 1, maxLength: 128, nullable: true }
+        model_version: { type: string, minLength: 1, maxLength: 128, nullable: true }
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$', nullable: true }
+        config_sha256: { type: string, pattern: '^[0-9a-f]{64}$', nullable: true }
+    TranscriptSegmentCreate:
+      type: object
+      additionalProperties: false
+      required: [transcript_id, source_id, started_at_ms, ended_at_ms, text, status, provenance]
+      properties:
+        transcript_id: { type: string, format: uuid, description: Client-generated idempotency key }
+        source_id: { type: string, minLength: 1, maxLength: 128 }
+        started_at_ms: { type: integer, minimum: 0 }
+        ended_at_ms: { type: integer, minimum: 0 }
+        text: { type: string, maxLength: 49152, description: UTF-8 byte length must not exceed 48 KiB }
+        language: { type: string, minLength: 1, maxLength: 32, nullable: true }
+        status: { type: string, enum: [complete, partial, unavailable, failed] }
+        provenance: { $ref: '#/components/schemas/AnalysisProvenance' }
+    TranscriptSegment:
+      allOf:
+        - $ref: '#/components/schemas/TranscriptSegmentCreate'
+        - type: object
+          required: [session_id, sequence, created_at]
+          properties:
+            session_id: { type: string, format: uuid }
+            sequence: { type: integer, minimum: 1 }
+            created_at: { type: integer, description: Unix timestamp in seconds }
+    TranscriptPage:
+      type: object
+      required: [items, next_sequence]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/TranscriptSegment' }
+        next_sequence: { type: integer, minimum: 1, nullable: true }
+    AutomatedFindingCreate:
+      type: object
+      additionalProperties: false
+      required: [finding_id, source_id, started_at_ms, ended_at_ms, summary, details, status, provenance]
+      properties:
+        finding_id: { type: string, format: uuid, description: Client-generated idempotency key }
+        source_id: { type: string, minLength: 1, maxLength: 128 }
+        started_at_ms: { type: integer, minimum: 0 }
+        ended_at_ms: { type: integer, minimum: 0 }
+        finding_type: { type: string, minLength: 1, maxLength: 96, nullable: true }
+        severity: { type: string, enum: [info, low, medium, high, critical], nullable: true }
+        summary: { type: string, minLength: 1, maxLength: 2000 }
+        details: { description: JSON details, maxLength: 32768 }
+        status: { type: string, enum: [detected, not_detected, unavailable, failed] }
+        provenance: { $ref: '#/components/schemas/AnalysisProvenance' }
+    AutomatedFinding:
+      allOf:
+        - $ref: '#/components/schemas/AutomatedFindingCreate'
+        - type: object
+          required: [session_id, sequence, created_at]
+          properties:
+            session_id: { type: string, format: uuid }
+            sequence: { type: integer, minimum: 1 }
+            created_at: { type: integer, description: Unix timestamp in seconds }
+    AutomatedFindingPage:
+      type: object
+      required: [items, next_sequence]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/AutomatedFinding' }
+        next_sequence: { type: integer, minimum: 1, nullable: true }
+    ReviewTechnicalEvent:
+      type: object
+      required: [sequence, kind, occurred_at_ms, summary, details]
+      properties:
+        sequence: { type: integer, minimum: 1 }
+        kind: { type: string, enum: [capture.started, capture.stopped, capture.interrupted, capture.deadline_reached, capture.source_started, capture.source_state, capture.source_failure, capture.source_unavailable, capture.coverage_gap, analysis.input_activity, analysis.process_risk, analysis.audio_level, analysis.ocr_overload, analysis.ocr, analysis.gaze, analysis.face_presence] }
+        occurred_at_ms: { type: integer }
+        source_id: { type: string, maxLength: 128, nullable: true }
+        state: { type: string, maxLength: 128, nullable: true }
+        summary: { type: string }
+        details: { type: object, additionalProperties: true, description: Allowlisted counts and detector metadata only; never OCR text or raw payloads }
+    ReviewTechnicalEventPage:
+      type: object
+      required: [items, next_sequence]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/ReviewTechnicalEvent' }
+        next_sequence: { type: integer, minimum: 1, nullable: true }
+    PlaybackItem:
+      type: object
+      required: [object_id, source_id, segment_index, started_at_ms, ended_at_ms, size_bytes, content_type, sha256, integrity_verification, media_validation_status, url, expires_at]
+      properties:
+        object_id: { type: string, format: uuid }
+        source_id: { type: string }
+        segment_index: { type: integer, minimum: 0 }
+        started_at_ms: { type: integer, minimum: 1 }
+        ended_at_ms: { type: integer, minimum: 1 }
+        size_bytes: { type: integer, minimum: 1 }
+        content_type: { type: string }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        integrity_verification: { $ref: '#/components/schemas/EvidenceIntegrityVerification' }
+        media_validation_status: { type: string, enum: [pending, valid, invalid, unavailable] }
+        url: { type: string, format: uri, description: Presigned object GET URL; never persists beyond expires_at }
+        expires_at: { type: integer, description: Unix timestamp in seconds }
+    PlaybackPage:
+      type: object
+      required: [items, next_object_id]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PlaybackItem' }
+        next_object_id: { type: string, format: uuid, nullable: true }
+    CoveragePage:
+      type: object
+      required: [items, next_index]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CoverageRange' }
+        next_index: { type: integer, minimum: 1, nullable: true }
+    RetentionStatus:
+      type: object
+      required: [session_id, retention_deadline, retained_deleted_at, objects_remaining]
+      properties:
+        session_id: { type: string, format: uuid }
+        retention_deadline: { type: integer }
+        retained_deleted_at: { type: integer, nullable: true }
+        objects_remaining: { type: integer, minimum: 0 }
+    AuditEvent:
+      type: object
+      required: [cursor, session_id, actor_subject, action, details, created_at]
+      properties:
+        cursor: { type: integer, minimum: 1 }
+        session_id: { type: string, format: uuid }
+        actor_subject: { type: string }
+        action: { type: string }
+        details: { type: object }
+        created_at: { type: integer }
+    AuditPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEvent' }
+        next_cursor: { type: integer, minimum: 0 }
+  securitySchemes:
+    HostAccessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    SessionCredential:
+      type: http
+      scheme: bearer

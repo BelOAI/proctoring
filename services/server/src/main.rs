@@ -1,0 +1,3196 @@
+use aws_credential_types::Credentials;
+use aws_sdk_s3::{Client as S3Client, config::Region, presigning::PresigningConfig};
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Extension, Query, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use futures_util::{SinkExt, StreamExt};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use proctoring_analysis_runtime::activity::{ProcessRiskPolicy, ProcessRule};
+use proctoring_contracts::{
+    API_VERSION, AdmissionRequest, AdmissionResponse, AuditEvent, AuditPage, ChangeEvent,
+    ChangePage, CoveragePage, EventAck, EventBatch, EvidenceCompletionRequest,
+    EvidenceIntegrityVerification, EvidenceReceipt, EvidenceRegistration, EvidenceState,
+    EvidenceUpload, MAX_PROCESS_RISK_POLICY_JSON_BYTES, PlaybackItem, PlaybackPage,
+    ProcessRiskPolicySpec, RetentionStatus, ReviewAnnotation, ReviewAnnotationCreate,
+    ReviewAnnotationPage, RevokeRequest, SessionCapabilities, SessionManifestReceipt,
+    SessionManifestRequest, SessionSnapshot, SessionStatus,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::{env, sync::Arc, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use uuid::Uuid;
+
+mod analysis;
+mod live_view;
+mod media_validation;
+mod metrics;
+mod multipart;
+
+use analysis::{
+    AnalysisAuthError, AnalysisAuthFuture, AnalysisAuthorizer, AnalysisGrant, AnalysisPrincipal,
+    AnalysisState,
+};
+use live_view::{LiveLeaseGrant, LiveViewError, LiveViewService, ViewerAuthorization};
+
+#[derive(Clone)]
+struct AppState {
+    db: PgPool,
+    oidc: Arc<OidcVerifier>,
+    credential_key: Arc<Vec<u8>>,
+    storage: Arc<ObjectStorage>,
+    storage_slots: Arc<Semaphore>,
+    live_view: LiveViewService,
+    change_ws_slots: Arc<Semaphore>,
+}
+#[derive(Clone)]
+struct ObjectStorage {
+    client: S3Client,
+    bucket: String,
+}
+#[derive(Debug, Serialize)]
+struct ApiError {
+    code: &'static str,
+    message: &'static str,
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.code {
+            "unauthorized" => StatusCode::UNAUTHORIZED,
+            "forbidden" => StatusCode::FORBIDDEN,
+            "conflict" => StatusCode::CONFLICT,
+            "too_many_requests" => StatusCode::TOO_MANY_REQUESTS,
+            "invalid_request" => StatusCode::BAD_REQUEST,
+            "not_found" => StatusCode::NOT_FOUND,
+            "integrity_error" => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        let mut response = (status, Json(self)).into_response();
+        if matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+        ) {
+            response
+                .headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+        }
+        response
+    }
+}
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+    api_version: u32,
+}
+async fn health() -> Json<Health> {
+    Json(Health {
+        status: "ok",
+        api_version: API_VERSION,
+    })
+}
+
+/// Readiness reflects the dependency needed for every durable API operation.
+/// Keep liveness independent so a database outage does not cause a restart loop.
+async fn ready(Extension(db): Extension<PgPool>) -> Response {
+    let probe = async {
+        let mut connection = db.acquire().await?;
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&mut *connection)
+            .await
+    };
+    match tokio::time::timeout(Duration::from_millis(750), probe).await {
+        Ok(Ok(1)) => Json(Health {
+            status: "ready",
+            api_version: API_VERSION,
+        })
+        .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Health {
+                status: "not_ready",
+                api_version: API_VERSION,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// Bounds the number of API handlers doing database, identity-provider, or
+/// object-store work at once. Under overload, callers get a retryable 429
+/// instead of an unbounded queue of requests and retained request bodies.
+async fn limit_api_work(
+    State(slots): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = std::time::Instant::now();
+    let permit = tokio::time::timeout(Duration::from_millis(100), slots.acquire()).await;
+    metrics::observe_api_slot_wait(started.elapsed().as_secs_f64());
+    let Ok(Ok(_permit)) = permit else {
+        metrics::increment_api_overload();
+        return ApiError {
+            code: "too_many_requests",
+            message: "Proctoring service is at capacity; retry shortly",
+        }
+        .into_response();
+    };
+    next.run(request).await
+}
+
+#[derive(Clone)]
+struct OidcVerifier {
+    issuer: String,
+    audience: String,
+    jwks_url: String,
+    proctoring_claim_path: Vec<String>,
+    allowed_algorithms: Vec<Algorithm>,
+    client: reqwest::Client,
+    keys: Arc<RwLock<Option<(std::time::Instant, Vec<Jwk>)>>>,
+}
+
+struct OidcAnalysisAuthorizer {
+    oidc: Arc<OidcVerifier>,
+}
+
+impl AnalysisAuthorizer for OidcAnalysisAuthorizer {
+    fn authorize<'a>(&'a self, headers: &'a HeaderMap) -> AnalysisAuthFuture<'a> {
+        Box::pin(async move {
+            let token = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .ok_or(AnalysisAuthError::Unauthorized)?;
+            let claims = self.oidc.validate(token).await.map_err(|error| {
+                if error.code == "unauthorized" {
+                    AnalysisAuthError::Unauthorized
+                } else {
+                    AnalysisAuthError::Unavailable
+                }
+            })?;
+            let grants = self
+                .oidc
+                .proctoring_entitlements(&claims)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|grant| AnalysisGrant {
+                    kind: grant.kind,
+                    session_id: grant.session_id,
+                    collection_id: grant.collection_id,
+                    scopes: grant.scopes,
+                })
+                .collect();
+            Ok(AnalysisPrincipal {
+                subject: claims.sub,
+                token_expires_at: claims.exp as i64,
+                grants,
+            })
+        })
+    }
+}
+#[derive(Clone, Deserialize)]
+struct JwkSet {
+    keys: Vec<Jwk>,
+}
+#[derive(Clone, Deserialize)]
+struct Jwk {
+    kid: String,
+    kty: String,
+    n: String,
+    e: String,
+    alg: Option<String>,
+    #[serde(rename = "use")]
+    use_: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+struct HostClaims {
+    iss: String,
+    sub: String,
+    aud: Audiences,
+    exp: usize,
+    nbf: Option<usize>,
+    #[serde(flatten)]
+    additional: serde_json::Map<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Audiences {
+    One(String),
+    Many(Vec<String>),
+}
+impl Audiences {
+    fn has(&self, expected: &str) -> bool {
+        match self {
+            Self::One(a) => a == expected,
+            Self::Many(a) => a.iter().any(|v| v == expected),
+        }
+    }
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProctoringClaim {
+    schema_version: u32,
+    entitlements: Vec<Entitlement>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entitlement {
+    id: String,
+    kind: String,
+    host_reference: Option<String>,
+    session_id: Option<Uuid>,
+    collection_id: Uuid,
+    scopes: Vec<String>,
+    capture_policy_version: u32,
+    #[serde(default)]
+    process_risk_policy: Option<ProcessRiskPolicySpec>,
+    recording_deadline: i64,
+    upload_deadline: i64,
+    retention_deadline: i64,
+}
+
+struct PersistedAdmissionBinding {
+    entitlement_id: String,
+    capture_policy_version: i32,
+    recording_deadline: chrono::DateTime<chrono::Utc>,
+    upload_deadline: chrono::DateTime<chrono::Utc>,
+    retention_deadline: chrono::DateTime<chrono::Utc>,
+    subject: String,
+    host_reference: Option<String>,
+    collection_id: Uuid,
+    scopes: Vec<String>,
+    process_risk_policy: Option<serde_json::Value>,
+}
+
+fn admission_binding_matches(
+    entitlement: &Entitlement,
+    persisted: &PersistedAdmissionBinding,
+) -> bool {
+    persisted.entitlement_id == entitlement.id
+        && persisted.capture_policy_version == entitlement.capture_policy_version as i32
+        && persisted.recording_deadline.timestamp() == entitlement.recording_deadline
+        && persisted.upload_deadline.timestamp() == entitlement.upload_deadline
+        && persisted.retention_deadline.timestamp() == entitlement.retention_deadline
+        && persisted.host_reference == entitlement.host_reference
+        && persisted.collection_id == entitlement.collection_id
+        && persisted
+            .scopes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            == entitlement
+                .scopes
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        && match entitlement.process_risk_policy.as_ref() {
+            Some(policy) => serde_json::to_value(policy)
+                .is_ok_and(|value| persisted.process_risk_policy.as_ref() == Some(&value)),
+            None => persisted.process_risk_policy.is_none(),
+        }
+}
+
+impl OidcVerifier {
+    fn proctoring_entitlements(&self, claims: &HostClaims) -> Result<Vec<Entitlement>, ApiError> {
+        let mut value = serde_json::Value::Object(claims.additional.clone());
+        for segment in &self.proctoring_claim_path {
+            value = value.get(segment).cloned().ok_or_else(forbidden)?;
+        }
+        let claim: ProctoringClaim = serde_json::from_value(value).map_err(|_| forbidden())?;
+        if claim.schema_version != 1 {
+            return Err(forbidden());
+        }
+        Ok(claim.entitlements)
+    }
+
+    async fn validate(&self, token: &str) -> Result<HostClaims, ApiError> {
+        let header = decode_header(token).map_err(|_| unauthorized())?;
+        if !self.allowed_algorithms.contains(&header.alg) {
+            return Err(unauthorized());
+        }
+        let kid = header.kid.ok_or_else(unauthorized)?;
+        let keys = {
+            let mut cache = self.keys.write().await;
+            if cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(300))
+            {
+                let response = self
+                    .client
+                    .get(&self.jwks_url)
+                    .send()
+                    .await
+                    .map_err(|_| unavailable())?;
+                if !response.status().is_success() {
+                    return Err(unavailable());
+                }
+                let set = response.json::<JwkSet>().await.map_err(|_| unavailable())?;
+                *cache = Some((std::time::Instant::now(), set.keys));
+            }
+            cache.as_ref().unwrap().1.clone()
+        };
+        let algorithm_name = match header.alg {
+            Algorithm::RS256 => "RS256",
+            Algorithm::RS384 => "RS384",
+            Algorithm::RS512 => "RS512",
+            _ => return Err(unauthorized()),
+        };
+        let jwk = keys
+            .iter()
+            .find(|j| {
+                j.kid == kid
+                    && j.kty == "RSA"
+                    && j.alg.as_deref().is_none_or(|a| a == algorithm_name)
+                    && j.use_.as_deref().is_none_or(|u| u == "sig")
+            })
+            .ok_or_else(unauthorized)?;
+        let decoding =
+            DecodingKey::from_rsa_components(&jwk.n, &jwk.e).map_err(|_| unauthorized())?;
+        let mut validation = Validation::new(header.alg);
+        validation.validate_aud = false;
+        validation.required_spec_claims = ["iss", "sub", "exp"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let claims = decode::<HostClaims>(token, &decoding, &validation)
+            .map_err(|_| unauthorized())?
+            .claims;
+        if claims.iss != self.issuer
+            || !claims.aud.has(&self.audience)
+            || claims.sub.is_empty()
+            || claims
+                .nbf
+                .is_some_and(|v| v > chrono::Utc::now().timestamp() as usize)
+        {
+            return Err(unauthorized());
+        }
+        Ok(claims)
+    }
+}
+fn configured_algorithms() -> Vec<Algorithm> {
+    let configured = env::var("OIDC_ALLOWED_ALGORITHMS").unwrap_or_else(|_| "RS256".into());
+    let algorithms: Vec<Algorithm> = configured
+        .split(',')
+        .map(str::trim)
+        .map(|name| match name {
+            "RS256" => Algorithm::RS256,
+            "RS384" => Algorithm::RS384,
+            "RS512" => Algorithm::RS512,
+            _ => panic!("unsupported OIDC signing algorithm: {name}"),
+        })
+        .collect();
+    assert!(
+        !algorithms.is_empty(),
+        "OIDC_ALLOWED_ALGORITHMS must not be empty"
+    );
+    algorithms
+}
+fn configured_proctoring_claim_path() -> Vec<String> {
+    let configured =
+        env::var("OIDC_PROCTORING_CLAIM_PATH").unwrap_or_else(|_| "ext.proctoring".into());
+    let segments: Vec<String> = configured.split('.').map(str::to_owned).collect();
+    assert!(
+        !segments.is_empty() && segments.iter().all(|segment| !segment.trim().is_empty()),
+        "OIDC_PROCTORING_CLAIM_PATH must be a dot-separated JSON claim path"
+    );
+    segments
+}
+async fn request_claims(state: &AppState, headers: &HeaderMap) -> Result<HostClaims, ApiError> {
+    let value = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(unauthorized)?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(unauthorized)?;
+    state.oidc.validate(token).await
+}
+async fn admit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AdmissionRequest>,
+) -> Result<(StatusCode, Json<AdmissionResponse>), ApiError> {
+    let claims = request_claims(&state, &headers).await?;
+    let entitlements = state.oidc.proctoring_entitlements(&claims)?;
+    let ent = entitlements
+        .iter()
+        .find(|e| e.id == body.entitlement_id)
+        .ok_or_else(forbidden)?;
+    let now = chrono::Utc::now().timestamp();
+    if !participant_entitlement_is_admissible(ent, now) {
+        return Err(forbidden());
+    }
+    let session_id = Uuid::new_v4();
+    let mut secret = Sha256::digest(
+        [
+            state.credential_key.as_slice(),
+            claims.sub.as_bytes(),
+            body.idempotency_key.as_bytes(),
+        ]
+        .concat(),
+    )
+    .to_vec();
+    let credential = URL_SAFE_NO_PAD.encode(&secret);
+    let digest = Sha256::digest([state.credential_key.as_slice(), &secret].concat());
+    let process_risk_policy = ent
+        .process_risk_policy
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| invalid_request())?;
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let inserted: Option<Uuid> = sqlx::query_scalar("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy) VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13) ON CONFLICT(subject,admission_idempotency_key) DO NOTHING RETURNING id")
+        .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    if inserted.is_none() {
+        let prior = sqlx::query_as::<_, (Uuid,String,String,i32,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,String,Option<String>,Uuid,Vec<String>,Option<serde_json::Value>)>("SELECT id,entitlement_id,credential_hash,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,subject,host_reference,collection_id,scopes,process_risk_policy FROM sessions WHERE subject=$1 AND admission_idempotency_key=$2")
+            .bind(&claims.sub).bind(body.idempotency_key).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(unavailable)?;
+        let persisted = PersistedAdmissionBinding {
+            entitlement_id: prior.1.clone(),
+            capture_policy_version: prior.3,
+            recording_deadline: prior.4,
+            upload_deadline: prior.5,
+            retention_deadline: prior.6,
+            subject: prior.7.clone(),
+            host_reference: prior.8.clone(),
+            collection_id: prior.9,
+            scopes: prior.10.clone(),
+            process_risk_policy: prior.11.clone(),
+        };
+        let expected_hash = hex::encode(Sha256::digest(
+            [state.credential_key.as_slice(), &secret].concat(),
+        ));
+        if !admission_binding_matches(ent, &persisted)
+            || persisted.subject != claims.sub
+            || !constant_time_equal(prior.2.as_bytes(), expected_hash.as_bytes())
+        {
+            return Err(conflict());
+        }
+        tx.commit().await.map_err(|_| unavailable())?;
+        secret.fill(0);
+        return Ok((
+            StatusCode::OK,
+            Json(AdmissionResponse {
+                session_id: prior.0,
+                credential,
+                recording_deadline: prior.4.timestamp(),
+                upload_deadline: prior.5.timestamp(),
+                capture_policy_version: prior.3 as u32,
+                process_risk_policy: ent.process_risk_policy.clone(),
+            }),
+        ));
+    }
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,1,'session.admitted',jsonb_build_object('session_id',$1::text,'subject',$2::text,'collection_id',$3::text,'host_reference',$4::text))")
+        .bind(session_id).bind(&claims.sub).bind(ent.collection_id).bind(&ent.host_reference).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    secret.fill(0);
+    Ok((
+        StatusCode::CREATED,
+        Json(AdmissionResponse {
+            session_id,
+            credential,
+            recording_deadline: ent.recording_deadline,
+            upload_deadline: ent.upload_deadline,
+            capture_policy_version: ent.capture_policy_version,
+            process_risk_policy: ent.process_risk_policy.clone(),
+        }),
+    ))
+}
+
+fn participant_entitlement_is_admissible(ent: &Entitlement, now: i64) -> bool {
+    const UPLOAD_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
+    const PARTICIPANT_SCOPES: [&str; 5] = [
+        "session:create",
+        "session:write",
+        "evidence:write",
+        "live:publish",
+        "analysis:process-risk",
+    ];
+    ent.kind == "participant"
+        && !ent
+            .host_reference
+            .as_ref()
+            .is_some_and(|reference| reference.trim().is_empty() || reference.len() > 256)
+        && ent.session_id.is_none()
+        && ent.scopes.len() <= 64
+        && ent
+            .scopes
+            .iter()
+            .all(|scope| !scope.trim().is_empty() && scope.len() <= 128)
+        && ent.scopes.iter().enumerate().all(|(index, scope)| {
+            PARTICIPANT_SCOPES.contains(&scope.as_str()) && !ent.scopes[..index].contains(scope)
+        })
+        && ent.scopes.iter().any(|scope| scope == "session:create")
+        && ent.scopes.iter().any(|scope| scope == "session:write")
+        && (ent.process_risk_policy.is_none()
+            || ent
+                .scopes
+                .iter()
+                .any(|scope| scope == "analysis:process-risk"))
+        && process_risk_policy_is_valid(ent.process_risk_policy.as_ref())
+        && ent.recording_deadline > now
+        && ent.recording_deadline.checked_add(UPLOAD_GRACE_SECS) == Some(ent.upload_deadline)
+        && ent.retention_deadline >= ent.upload_deadline
+        && (1..=i32::MAX as u32).contains(&ent.capture_policy_version)
+}
+
+fn process_risk_policy_is_valid(policy: Option<&ProcessRiskPolicySpec>) -> bool {
+    let Some(policy) = policy else {
+        return true;
+    };
+    if !(30..=3600).contains(&policy.snapshot_interval_secs)
+        || !matches!(
+            policy.serialized_size_bytes(),
+            Ok(size) if size <= MAX_PROCESS_RISK_POLICY_JSON_BYTES
+        )
+    {
+        return false;
+    }
+    let rules: Vec<ProcessRule> = policy
+        .rules
+        .iter()
+        .map(|rule| ProcessRule {
+            id: rule.id.clone(),
+            executable_names: rule.executable_names.clone(),
+        })
+        .collect();
+    ProcessRiskPolicy::new(&policy.version, &rules).is_ok()
+}
+async fn session_status(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<SessionSnapshot>, ApiError> {
+    let (revision, status) = authorize_session(&state, session_id, &headers).await?;
+    let status = match status.as_str() {
+        "admitted" => SessionStatus::Admitted,
+        "recording" => SessionStatus::Recording,
+        "uploading" => SessionStatus::Uploading,
+        "completed" => SessionStatus::Completed,
+        _ => SessionStatus::Revoked,
+    };
+    let (capture_status, storage_status, media_validation_status, review_status) = sqlx::query_as::<_, (String,String,String,String)>("SELECT capture_status,storage_status,media_validation_status,review_status FROM sessions WHERE id=$1")
+        .bind(session_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
+    Ok(Json(SessionSnapshot {
+        session_id,
+        status,
+        revision,
+        capture_status,
+        storage_status,
+        media_validation_status,
+        review_status,
+    }))
+}
+
+async fn session_capabilities(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<SessionCapabilities>, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    let row = sqlx::query_as::<_, (Vec<String>, i32, i64, i64, i64, Option<serde_json::Value>)>(
+        "SELECT scopes,capture_policy_version,extract(epoch FROM recording_deadline)::bigint,extract(epoch FROM upload_deadline)::bigint,extract(epoch FROM retention_deadline)::bigint,process_risk_policy FROM sessions WHERE id=$1 AND status <> 'revoked'",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unauthorized)?;
+    let process_risk_policy = if row.0.iter().any(|scope| scope == "analysis:process-risk") {
+        row.5
+            .map(serde_json::from_value::<ProcessRiskPolicySpec>)
+            .transpose()
+            .map_err(|_| unavailable())?
+    } else {
+        None
+    };
+    Ok(Json(SessionCapabilities {
+        session_id,
+        allowed_operations: row.0,
+        capture_policy_version: row.1 as u32,
+        recording_deadline: row.2,
+        upload_deadline: row.3,
+        retention_deadline: row.4,
+        process_risk_policy,
+    }))
+}
+
+async fn authorize_session(
+    state: &AppState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+) -> Result<(i64, String), ApiError> {
+    let bearer = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(unauthorized)?;
+    let secret = URL_SAFE_NO_PAD.decode(bearer).map_err(|_| unauthorized())?;
+    let row = sqlx::query_as::<_, (String, i64, String)>("SELECT credential_hash, revision, status FROM sessions WHERE id=$1 AND upload_deadline > now() AND status <> 'revoked'")
+        .bind(session_id).fetch_optional(&state.db).await.map_err(|_| unavailable())?.ok_or_else(unauthorized)?;
+    let calculated = hex::encode(Sha256::digest(
+        [state.credential_key.as_slice(), &secret].concat(),
+    ));
+    if !constant_time_equal(row.0.as_bytes(), calculated.as_bytes()) {
+        return Err(unauthorized());
+    }
+    Ok((row.1, row.2))
+}
+async fn submit_events(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(batch): Json<EventBatch>,
+) -> Result<Json<EventAck>, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    if batch.events.is_empty() || batch.events.len() > 100 {
+        return Err(invalid_request());
+    }
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let (mut revision, mut last_sequence): (i64, i64) = sqlx::query_as("SELECT revision,last_sequence FROM sessions WHERE id=$1 AND status IN ('admitted','recording','uploading') FOR UPDATE")
+        .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(forbidden)?;
+    let mut coverage_states = Vec::new();
+    for event in batch.events {
+        if event.sequence <= 0
+            || event.kind.is_empty()
+            || event.kind.len() > 96
+            || event.payload.to_string().len() > 16_384
+            || event.occurred_at_ms <= 0
+        {
+            return Err(invalid_request());
+        }
+        if event.sequence <= last_sequence {
+            let prior: Option<(String, bool, bool)> = sqlx::query_as("SELECT event_type,payload=$3,occurred_at=to_timestamp($4::double precision/1000.0) FROM session_events WHERE session_id=$1 AND sequence=$2")
+                .bind(session_id).bind(event.sequence).bind(&event.payload).bind(event.occurred_at_ms).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+            if prior.is_some_and(|(kind, same_payload, same_time)| {
+                kind == event.kind && same_payload && same_time
+            }) {
+                continue;
+            }
+            return Err(conflict());
+        }
+        if event.sequence != last_sequence + 1 {
+            return Err(conflict());
+        }
+        if let Some(state) = metrics::capture_coverage_state(&event.kind, &event.payload) {
+            coverage_states.push(state);
+        }
+        let event_id = Uuid::new_v4();
+        let payload = serde_json::json!({"event_id":event_id,"sequence":event.sequence,"kind":event.kind,"occurred_at_ms":event.occurred_at_ms,"payload":event.payload});
+        sqlx::query("INSERT INTO session_events(session_id,sequence,event_id,event_type,occurred_at,payload) VALUES($1,$2,$3,$4,to_timestamp($5),$6)")
+            .bind(session_id).bind(event.sequence).bind(event_id).bind(&event.kind).bind(event.occurred_at_ms as f64/1000.0).bind(&payload["payload"])
+            .execute(&mut *tx).await.map_err(|_| conflict())?;
+        revision += 1;
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.event',$3)")
+            .bind(session_id).bind(revision).bind(payload).execute(&mut *tx).await.map_err(|_| unavailable())?;
+        last_sequence = event.sequence;
+    }
+    sqlx::query("UPDATE sessions SET revision=$2,last_sequence=$3,status=CASE WHEN status='admitted' THEN 'recording' ELSE status END,capture_status=CASE WHEN capture_status='pending' THEN 'recording' ELSE capture_status END,updated_at=now() WHERE id=$1")
+        .bind(session_id).bind(revision).bind(last_sequence).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    for state in coverage_states {
+        metrics::increment_capture_coverage_event(state);
+    }
+    Ok(Json(EventAck {
+        acknowledged_sequence: last_sequence,
+    }))
+}
+
+const MAX_EVIDENCE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const UPLOAD_URL_TTL_SECS: u64 = 900;
+const PLAYBACK_URL_TTL_SECS: u64 = 300;
+
+async fn register_evidence(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<EvidenceRegistration>,
+) -> Result<(StatusCode, Json<EvidenceUpload>), ApiError> {
+    authorize_evidence_write(&state, session_id, &headers).await?;
+    validate_evidence(&body)?;
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>, String)>(
+        "SELECT status,upload_deadline,storage_status FROM sessions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unauthorized)?;
+    if !matches!(
+        session.0.as_str(),
+        "admitted" | "recording" | "uploading" | "completed"
+    ) || session.1 <= chrono::Utc::now()
+        || session.2 == "complete"
+    {
+        return Err(forbidden());
+    }
+    let object_key = format!("sessions/{session_id}/{}", body.object_id);
+    let existing = sqlx::query_as::<_, (String,String,String,i64,i64,i64,String,i64)>("SELECT source_id,sha256,content_md5,size_bytes,started_at_ms,ended_at_ms,content_type,segment_index FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(body.object_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    let had_existing = existing.is_some();
+    let insert_lost = if let Some(row) = existing {
+        if row.0 != body.source_id
+            || row.1 != body.sha256
+            || row.2 != body.content_md5
+            || row.3 != body.size_bytes as i64
+            || row.4 != body.started_at_ms
+            || row.5 != body.ended_at_ms
+            || row.6 != body.content_type
+            || row.7 != body.segment_index as i64
+        {
+            return Err(conflict());
+        }
+        false
+    } else {
+        let result = sqlx::query("INSERT INTO evidence_objects(session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,content_type,sha256,content_md5,object_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+            .bind(session_id).bind(body.object_id).bind(&body.source_id).bind(body.segment_index as i64).bind(body.started_at_ms).bind(body.ended_at_ms).bind(body.size_bytes as i64).bind(&body.content_type).bind(&body.sha256).bind(&body.content_md5).bind(&object_key).execute(&mut *tx).await.map_err(|_| unavailable())?;
+        result.rows_affected() == 0
+    };
+    if insert_lost {
+        let identical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM evidence_objects WHERE session_id=$1 AND object_id=$2 AND source_id=$3 AND segment_index=$4 AND started_at_ms=$5 AND ended_at_ms=$6 AND size_bytes=$7 AND content_type=$8 AND sha256=$9 AND content_md5=$10)")
+            .bind(session_id).bind(body.object_id).bind(&body.source_id).bind(body.segment_index as i64).bind(body.started_at_ms).bind(body.ended_at_ms).bind(body.size_bytes as i64).bind(&body.content_type).bind(&body.sha256).bind(&body.content_md5)
+            .fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+        if !identical {
+            return Err(conflict());
+        }
+    }
+    if !had_existing && !insert_lost {
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.upload_registered',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'source_id',$4::text,'segment_index',$5::bigint,'started_at_ms',$6::bigint,'ended_at_ms',$7::bigint,'size_bytes',$8::bigint,'sha256',$9::text))")
+            .bind(session_id)
+            .bind(revision)
+            .bind(body.object_id)
+            .bind(&body.source_id)
+            .bind(body.segment_index as i64)
+            .bind(body.started_at_ms)
+            .bind(body.ended_at_ms)
+            .bind(body.size_bytes as i64)
+            .bind(&body.sha256)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+    }
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+        ),
+    >(
+        "SELECT state,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(body.object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(conflict)?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    if row.0 == "verified" {
+        let multipart = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+        )
+        .bind(session_id)
+        .bind(body.object_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| unavailable())?;
+        let integrity_verification = integrity_verification_for_verified_object(
+            &body.sha256,
+            row.2.as_deref(),
+            multipart
+                .as_ref()
+                .map(|(state, etag)| (state.as_str(), etag.as_deref())),
+        )?;
+        return Ok((
+            StatusCode::OK,
+            Json(EvidenceUpload {
+                object_id: body.object_id,
+                state: EvidenceState::Verified,
+                integrity_verification: Some(integrity_verification),
+                upload_url: None,
+                expires_at: None,
+                required_headers: Default::default(),
+            }),
+        ));
+    }
+    let sha = hex::decode(&body.sha256).map_err(|_| invalid_request())?;
+    let sha_b64 = STANDARD.encode(sha);
+    let ttl = UPLOAD_URL_TTL_SECS.min((session.1 - chrono::Utc::now()).num_seconds().max(1) as u64);
+    let signed = state
+        .storage
+        .client
+        .put_object()
+        .bucket(&state.storage.bucket)
+        .key(&object_key)
+        .content_type(&body.content_type)
+        .content_md5(&body.content_md5)
+        .checksum_sha256(sha_b64.clone())
+        .presigned(
+            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|_| unavailable())?,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    let expiry = chrono::Utc::now().timestamp() + ttl as i64;
+    let mut required_headers = std::collections::BTreeMap::new();
+    required_headers.insert("content-type".to_owned(), body.content_type);
+    required_headers.insert("content-md5".to_owned(), body.content_md5);
+    required_headers.insert("x-amz-checksum-sha256".to_owned(), sha_b64);
+    Ok((
+        StatusCode::CREATED,
+        Json(EvidenceUpload {
+            object_id: body.object_id,
+            state: EvidenceState::Uploading,
+            integrity_verification: None,
+            upload_url: Some(signed.uri().to_string()),
+            expires_at: Some(expiry),
+            required_headers,
+        }),
+    ))
+}
+
+async fn complete_evidence(
+    State(state): State<AppState>,
+    axum::extract::Path((session_id, object_id)): axum::extract::Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<EvidenceCompletionRequest>,
+) -> Result<Json<EvidenceReceipt>, ApiError> {
+    authorize_evidence_write(&state, session_id, &headers).await?;
+    if !valid_sha256(&body.sha256) {
+        return Err(invalid_request());
+    }
+    let row = sqlx::query_as::<_, (String,String,String,i64,Option<String>,Option<chrono::DateTime<chrono::Utc>>)>("SELECT object_key,sha256,content_md5,size_bytes,storage_etag,verified_at FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(object_id).fetch_optional(&state.db).await.map_err(|_| unavailable())?.ok_or_else(not_found)?;
+    if row.1 != body.sha256 {
+        return Err(conflict());
+    }
+    if let Some(verified_at) = row.5 {
+        let multipart = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+        )
+        .bind(session_id)
+        .bind(object_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| unavailable())?;
+        let integrity_verification = integrity_verification_for_verified_object(
+            &row.1,
+            row.4.as_deref(),
+            multipart
+                .as_ref()
+                .map(|(state, etag)| (state.as_str(), etag.as_deref())),
+        )?;
+        return Ok(Json(EvidenceReceipt {
+            object_id,
+            state: EvidenceState::Verified,
+            size_bytes: row.3 as u64,
+            integrity_verification,
+            sha256: row.1,
+            verified_at: Some(verified_at.timestamp()),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        }));
+    }
+    let storage_slot = acquire_storage_slot(&state).await?;
+    let head = state
+        .storage
+        .client
+        .head_object()
+        .bucket(&state.storage.bucket)
+        .key(&row.0)
+        .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    drop(storage_slot);
+    let actual_size = head.content_length().unwrap_or(-1);
+    let expected_checksum = STANDARD.encode(hex::decode(&row.1).map_err(|_| invalid_request())?);
+    // A matching ETag/Content-MD5 is not a substitute for the registered
+    // SHA-256: providers may use multipart or opaque ETags, and MD5 only
+    // confirms a weaker digest. Fail closed if the store cannot return the
+    // SHA-256 checksum that was attached to the signed PUT request.
+    if !direct_upload_integrity_matches(
+        actual_size,
+        row.3,
+        head.checksum_sha256(),
+        &expected_checksum,
+    ) {
+        return Err(integrity_error());
+    }
+    let etag = head.e_tag().unwrap_or_default().to_owned();
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>)>(
+        "SELECT status,upload_deadline FROM sessions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unauthorized)?;
+    if session.0 == "revoked" || session.1 <= chrono::Utc::now() {
+        return Err(forbidden());
+    }
+    let updated: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' RETURNING verified_at")
+        .bind(session_id).bind(object_id).bind(actual_size).bind(&etag).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    if let Some(at) = updated {
+        let revision: i64 = sqlx::query_scalar("UPDATE sessions SET revision=revision+1,status=CASE WHEN status='admitted' OR status='recording' THEN 'uploading' ELSE status END,updated_at=now() WHERE id=$1 RETURNING revision")
+            .bind(session_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.verified',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'size_bytes',$4::bigint,'sha256',$5::text,'integrity_verification',jsonb_build_object('object_size','provider_verified','storage_checksum',jsonb_build_object('method','provider_sha256_full_object','value',$5::text),'whole_object_sha256','provider_verified')))" )
+            .bind(session_id).bind(revision).bind(object_id).bind(actual_size).bind(&row.1).execute(&mut *tx).await.map_err(|_| unavailable())?;
+        tx.commit().await.map_err(|_| unavailable())?;
+        return Ok(Json(EvidenceReceipt {
+            object_id,
+            state: EvidenceState::Verified,
+            size_bytes: actual_size as u64,
+            integrity_verification: EvidenceIntegrityVerification::direct_provider_sha256(
+                row.1.clone(),
+            ),
+            sha256: row.1,
+            verified_at: Some(at.timestamp()),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        }));
+    }
+    tx.rollback().await.map_err(|_| unavailable())?;
+    let (verified, storage_etag): (chrono::DateTime<chrono::Utc>, Option<String>) = sqlx::query_as("SELECT verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2 AND state='verified'").bind(session_id).bind(object_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
+    let multipart = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let integrity_verification = integrity_verification_for_verified_object(
+        &row.1,
+        storage_etag.as_deref(),
+        multipart
+            .as_ref()
+            .map(|(state, etag)| (state.as_str(), etag.as_deref())),
+    )?;
+    Ok(Json(EvidenceReceipt {
+        object_id,
+        state: EvidenceState::Verified,
+        size_bytes: row.3 as u64,
+        integrity_verification,
+        sha256: row.1,
+        verified_at: Some(verified.timestamp()),
+        media_validation_status: "pending".into(),
+        review_status: "pending".into(),
+    }))
+}
+
+async fn authorize_evidence_write(
+    state: &AppState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    authorize_session(state, session_id, headers).await?;
+    let scopes: Vec<String> =
+        sqlx::query_scalar("SELECT scopes FROM sessions WHERE id=$1 AND status <> 'revoked'")
+            .bind(session_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unauthorized)?;
+    if scopes.iter().any(|scope| scope == "evidence:write") {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+async fn complete_manifest(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<SessionManifestRequest>,
+) -> Result<(StatusCode, Json<SessionManifestReceipt>), ApiError> {
+    authorize_evidence_write(&state, session_id, &headers).await?;
+    if body.expected_object_ids.len() > 100_000
+        || body.coverage.is_empty()
+        || body.coverage.len() > 100_000
+        || body.final_event_sequence < 0
+    {
+        return Err(invalid_request());
+    }
+    let mut expected_ids = body.expected_object_ids.clone();
+    expected_ids.sort_unstable();
+    if expected_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid_request());
+    }
+    let mut coverage = body.coverage.clone();
+    for range in &coverage {
+        if range.source_id.is_empty()
+            || range.source_id.len() > 128
+            || range.started_at_ms <= 0
+            || range.ended_at_ms <= range.started_at_ms
+        {
+            return Err(invalid_request());
+        }
+    }
+    coverage.sort_by_key(|range| {
+        (
+            range.source_id.clone(),
+            range.started_at_ms,
+            range.ended_at_ms,
+            format!("{:?}", range.state),
+        )
+    });
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "manifest_id": body.manifest_id,
+        "expected_object_ids": expected_ids,
+        "coverage": coverage,
+        "final_event_sequence": body.final_event_sequence
+    }))
+    .map_err(|_| invalid_request())?;
+    let digest = hex::encode(Sha256::digest(canonical));
+    let coverage_json = serde_json::to_value(&body.coverage).map_err(|_| invalid_request())?;
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let session = sqlx::query_as::<_, (String,i64,String,String,String,String)>("SELECT status,last_sequence,capture_status,storage_status,media_validation_status,review_status FROM sessions WHERE id=$1 FOR UPDATE")
+        .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(unauthorized)?;
+    let prior = sqlx::query_as::<_, (Uuid,i32,String,i64)>("SELECT manifest_id,cardinality(object_ids),sha256,extract(epoch from completed_at)::bigint FROM session_manifests WHERE session_id=$1")
+        .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    if let Some((manifest_id, object_count, old_digest, completed_at)) = prior {
+        if manifest_id != body.manifest_id || old_digest != digest {
+            return Err(conflict());
+        }
+        tx.commit().await.map_err(|_| unavailable())?;
+        return Ok((
+            StatusCode::OK,
+            Json(SessionManifestReceipt {
+                manifest_id,
+                object_count: object_count as u32,
+                manifest_sha256: digest,
+                capture_status: session.2,
+                storage_status: session.3,
+                media_validation_status: session.4,
+                review_status: session.5,
+                completed_at,
+            }),
+        ));
+    }
+    if session.0 == "revoked" || session.3 == "complete" || session.1 != body.final_event_sequence {
+        return Err(conflict());
+    }
+    let objects = sqlx::query_as::<_, (Uuid,String,String,i64,i64)>("SELECT object_id,state,source_id,started_at_ms,ended_at_ms FROM evidence_objects WHERE session_id=$1 ORDER BY object_id")
+        .bind(session_id).fetch_all(&mut *tx).await.map_err(|_| unavailable())?;
+    let actual_ids: Vec<Uuid> = objects.iter().map(|(id, _, _, _, _)| *id).collect();
+    if actual_ids != expected_ids {
+        return Err(conflict());
+    }
+    if objects
+        .iter()
+        .any(|(_, status, _, _, _)| status != "verified")
+    {
+        return Err(conflict());
+    }
+    for range in coverage
+        .iter()
+        .filter(|range| range.state == proctoring_contracts::CoverageState::Captured)
+    {
+        let segments = objects
+            .iter()
+            .filter(|(_, _, source_id, started_at_ms, ended_at_ms)| {
+                source_id == &range.source_id
+                    && *started_at_ms < range.ended_at_ms
+                    && *ended_at_ms > range.started_at_ms
+            })
+            .map(|(_, _, _, started_at_ms, ended_at_ms)| (*started_at_ms, *ended_at_ms))
+            .collect();
+        if !interval_is_covered(range.started_at_ms, range.ended_at_ms, segments) {
+            return Err(conflict());
+        }
+    }
+    for (_, _, source_id, started_at_ms, ended_at_ms) in &objects {
+        let captured = coverage
+            .iter()
+            .filter(|range| {
+                range.source_id.as_str() == source_id.as_str()
+                    && range.state == proctoring_contracts::CoverageState::Captured
+                    && range.started_at_ms < *ended_at_ms
+                    && range.ended_at_ms > *started_at_ms
+            })
+            .map(|range| (range.started_at_ms, range.ended_at_ms))
+            .collect();
+        if !interval_is_covered(*started_at_ms, *ended_at_ms, captured) {
+            return Err(conflict());
+        }
+    }
+    if coverage
+        .iter()
+        .filter(|range| range.state != proctoring_contracts::CoverageState::Captured)
+        .any(|range| {
+            objects
+                .iter()
+                .any(|(_, _, source_id, started_at_ms, ended_at_ms)| {
+                    source_id == &range.source_id
+                        && *started_at_ms < range.ended_at_ms
+                        && *ended_at_ms > range.started_at_ms
+                })
+        })
+    {
+        return Err(conflict());
+    }
+    let object_ids: Vec<Uuid> = expected_ids.clone();
+    sqlx::query("INSERT INTO session_manifests(session_id,manifest_id,object_ids,coverage,final_event_sequence,sha256) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(session_id).bind(body.manifest_id).bind(&object_ids).bind(&coverage_json).bind(body.final_event_sequence).bind(&digest).execute(&mut *tx).await.map_err(|_| conflict())?;
+    let revision: i64 = sqlx::query_scalar("UPDATE sessions SET status='completed',capture_status='complete',storage_status='complete',revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
+        .bind(session_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.storage_completed',jsonb_build_object('session_id',$1::text,'manifest_id',$3::text,'manifest_sha256',$4::text,'object_count',$5::integer,'final_event_sequence',$6::bigint,'coverage',$7::jsonb,'media_validation_status','pending','review_status','pending'))")
+        .bind(session_id).bind(revision).bind(body.manifest_id).bind(&digest).bind(object_ids.len() as i32).bind(body.final_event_sequence).bind(coverage_json).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionManifestReceipt {
+            manifest_id: body.manifest_id,
+            object_count: object_ids.len() as u32,
+            manifest_sha256: digest,
+            capture_status: "complete".into(),
+            storage_status: "complete".into(),
+            media_validation_status: session.4,
+            review_status: session.5,
+            completed_at: chrono::Utc::now().timestamp(),
+        }),
+    ))
+}
+
+fn interval_is_covered(
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    mut segments: Vec<(i64, i64)>,
+) -> bool {
+    segments.sort_unstable_by_key(|segment| segment.0);
+    let mut covered_until = started_at_ms;
+    for (start, end) in segments {
+        if end <= covered_until {
+            continue;
+        }
+        if start > covered_until {
+            return false;
+        }
+        covered_until = covered_until.max(end);
+        if covered_until >= ended_at_ms {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_evidence(body: &EvidenceRegistration) -> Result<(), ApiError> {
+    if body.source_id.is_empty()
+        || body.source_id.len() > 128
+        || body.segment_index > i64::MAX as u64
+        || body.started_at_ms <= 0
+        || body.ended_at_ms <= body.started_at_ms
+        || body.size_bytes == 0
+        || body.size_bytes > MAX_EVIDENCE_BYTES
+        || !valid_sha256(&body.sha256)
+        || body.content_type.len() > 128
+    {
+        return Err(invalid_request());
+    }
+    let md5 = STANDARD
+        .decode(&body.content_md5)
+        .map_err(|_| invalid_request())?;
+    if md5.len() != 16
+        || !matches!(
+            body.content_type.as_str(),
+            "video/mp4" | "audio/mp4" | "application/json" | "application/octet-stream"
+        )
+    {
+        return Err(invalid_request());
+    }
+    Ok(())
+}
+
+fn direct_upload_integrity_matches(
+    actual_size: i64,
+    expected_size: i64,
+    actual_sha256: Option<&str>,
+    expected_sha256: &str,
+) -> bool {
+    actual_size == expected_size && actual_sha256 == Some(expected_sha256)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+async fn revoke_session(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeRequest>,
+) -> Result<StatusCode, ApiError> {
+    if body.reason.trim().is_empty() || body.reason.len() > 256 {
+        return Err(invalid_request());
+    }
+    let claims = request_claims(&state, &headers).await?;
+    let grants = state.oidc.proctoring_entitlements(&claims)?;
+    let allowed = grants.iter().any(|grant| {
+        grant.session_id == Some(session_id)
+            && grant.scopes.iter().any(|scope| scope == "session:revoke")
+    });
+    if !allowed {
+        return Err(forbidden());
+    }
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let revision: Option<i64> = sqlx::query_scalar("UPDATE sessions SET status='revoked',revision=revision+1,updated_at=now() WHERE id=$1 AND status <> 'revoked' RETURNING revision")
+        .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    if let Some(revision) = revision {
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.revoked',jsonb_build_object('session_id',$1::text,'reason',$3::text,'actor',$4::text))")
+            .bind(session_id).bind(revision).bind(body.reason.trim()).bind(&claims.sub).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    }
+    tx.commit().await.map_err(|_| unavailable())?;
+    if let Err(error) = state.live_view.revoke_session(session_id).await {
+        tracing::warn!(%session_id, %error, "live-view revocation deferred to the lease reaper");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveLeaseRequest {
+    lease_id: Uuid,
+}
+
+fn live_view_api_error(error: LiveViewError) -> ApiError {
+    match error {
+        LiveViewError::Forbidden => forbidden(),
+        LiveViewError::SessionUnavailable
+        | LiveViewError::PublisherAlreadyActive
+        | LiveViewError::NoActiveViewers
+        | LiveViewError::LeaseIdConflict
+        | LiveViewError::LeaseInactive => conflict(),
+        LiveViewError::ViewerLimitReached => ApiError {
+            code: "too_many_requests",
+            message: "The session already has the maximum number of live viewers",
+        },
+        LiveViewError::LiveKitUnavailable
+        | LiveViewError::Database
+        | LiveViewError::InvalidConfiguration => unavailable(),
+    }
+}
+
+async fn live_viewer_authorization(
+    state: &AppState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+) -> Result<ViewerAuthorization, ApiError> {
+    let claims = request_claims(state, headers).await?;
+    let grants = state.oidc.proctoring_entitlements(&claims)?;
+    let grant = grants
+        .iter()
+        .find(|grant| {
+            grant.kind == "reviewer"
+                && grant.scopes.iter().any(|scope| scope == "live:view")
+                && (grant.session_id == Some(session_id) || grant.session_id.is_none())
+        })
+        .ok_or_else(forbidden)?;
+    let authorized_session_id = grant.session_id;
+    let authorized_collection_id = grant.collection_id;
+    Ok(ViewerAuthorization {
+        subject: claims.sub,
+        authorized_session_id,
+        authorized_collection_id,
+        token_expires_at: claims.exp as i64,
+    })
+}
+
+async fn acquire_live_viewer(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<LiveLeaseRequest>,
+) -> Result<Json<LiveLeaseGrant>, ApiError> {
+    let authorization = live_viewer_authorization(&state, session_id, &headers).await?;
+    let started = std::time::Instant::now();
+    let result = state
+        .live_view
+        .acquire_viewer(session_id, body.lease_id, &authorization)
+        .await;
+    metrics::observe_live_lease_grant(
+        "viewer",
+        if result.is_ok() { "success" } else { "error" },
+        started.elapsed().as_secs_f64(),
+    );
+    result.map(Json).map_err(live_view_api_error)
+}
+
+async fn renew_live_viewer(
+    State(state): State<AppState>,
+    axum::extract::Path((session_id, lease_id)): axum::extract::Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<LiveLeaseGrant>, ApiError> {
+    let authorization = live_viewer_authorization(&state, session_id, &headers).await?;
+    state
+        .live_view
+        .renew_viewer(session_id, lease_id, &authorization)
+        .await
+        .map(Json)
+        .map_err(live_view_api_error)
+}
+
+async fn acquire_live_publisher(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<LiveLeaseRequest>,
+) -> Result<Json<LiveLeaseGrant>, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    let (subject, scopes): (String, Vec<String>) =
+        sqlx::query_as("SELECT subject,scopes FROM sessions WHERE id=$1")
+            .bind(session_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unauthorized)?;
+    if !scopes.iter().any(|scope| scope == "live:publish") {
+        return Err(forbidden());
+    }
+    let started = std::time::Instant::now();
+    let result = state
+        .live_view
+        .acquire_publisher(session_id, body.lease_id, &subject)
+        .await;
+    metrics::increment_live_publisher_grant(if result.is_ok() { "success" } else { "error" });
+    metrics::observe_live_lease_grant(
+        "publisher",
+        if result.is_ok() { "success" } else { "error" },
+        started.elapsed().as_secs_f64(),
+    );
+    result.map(Json).map_err(live_view_api_error)
+}
+
+async fn renew_live_publisher(
+    State(state): State<AppState>,
+    axum::extract::Path((session_id, lease_id)): axum::extract::Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<LiveLeaseGrant>, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    let (subject, scopes): (String, Vec<String>) =
+        sqlx::query_as("SELECT subject,scopes FROM sessions WHERE id=$1")
+            .bind(session_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unauthorized)?;
+    if !scopes.iter().any(|scope| scope == "live:publish") {
+        return Err(forbidden());
+    }
+    state
+        .live_view
+        .renew_publisher(session_id, lease_id, &subject)
+        .await
+        .map(Json)
+        .map_err(live_view_api_error)
+}
+
+async fn release_live_publisher(
+    State(state): State<AppState>,
+    axum::extract::Path((session_id, lease_id)): axum::extract::Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    let scopes: Vec<String> = sqlx::query_scalar("SELECT scopes FROM sessions WHERE id=$1")
+        .bind(session_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(unauthorized)?;
+    if !scopes.iter().any(|scope| scope == "live:publish") {
+        return Err(forbidden());
+    }
+    let belongs_to_session: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM live_view_leases WHERE session_id=$1 AND lease_id=$2 AND role='publisher')",
+    )
+    .bind(session_id)
+    .bind(lease_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    if !belongs_to_session {
+        return Err(forbidden());
+    }
+    state
+        .live_view
+        .release_lease(lease_id)
+        .await
+        .map_err(live_view_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn release_live_viewer(
+    State(state): State<AppState>,
+    axum::extract::Path((session_id, lease_id)): axum::extract::Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    live_viewer_authorization(&state, session_id, &headers).await?;
+    let is_viewer: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM live_view_leases WHERE session_id=$1 AND lease_id=$2 AND role='viewer')",
+    )
+    .bind(session_id)
+    .bind(lease_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    if !is_viewer {
+        return Err(forbidden());
+    }
+    state
+        .live_view
+        .release_lease(lease_id)
+        .await
+        .map_err(live_view_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn authorized_review_session(
+    state: &AppState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+    required_scope: &str,
+) -> Result<(String, Uuid, i64, i64, i64), ApiError> {
+    let claims = request_claims(state, headers).await?;
+    let grants = state.oidc.proctoring_entitlements(&claims)?;
+    let session = sqlx::query_as::<_, (Uuid, String, String, i64, i64)>(
+        "SELECT s.collection_id,s.status,s.storage_status,COALESCE((SELECT max((coverage.coverage_range->>'ended_at_ms')::bigint) FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) AS coverage(coverage_range) WHERE m.session_id=s.id),0),extract(epoch from s.retention_deadline)::bigint FROM sessions s WHERE s.id=$1",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(session_not_found)?;
+    let allowed = grants.iter().any(|grant| {
+        grant.kind == "reviewer"
+            && grant.collection_id == session.0
+            && (grant.session_id == Some(session_id) || grant.session_id.is_none())
+            && grant.scopes.iter().any(|scope| scope == required_scope)
+    });
+    if !allowed {
+        return Err(forbidden());
+    }
+    if session.1 != "completed" || session.2 != "complete" || session.3 <= 0 {
+        return Err(conflict());
+    }
+    if session.4 <= chrono::Utc::now().timestamp() {
+        return Err(forbidden());
+    }
+    Ok((
+        claims.sub,
+        session.0,
+        session.3,
+        claims.exp as i64,
+        session.4,
+    ))
+}
+
+#[derive(Deserialize)]
+struct PlaybackQuery {
+    after_object_id: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+async fn playback_page(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<PlaybackQuery>,
+) -> Result<Json<PlaybackPage>, ApiError> {
+    let (actor, _, _, token_expiry, retention_deadline) =
+        authorized_review_session(&state, session_id, &headers, "review:read").await?;
+    let after = query.after_object_id.unwrap_or(Uuid::nil());
+    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let rows = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT e.object_id,e.source_id,e.segment_index,e.started_at_ms,e.ended_at_ms,e.stored_size_bytes,e.content_type,e.sha256,e.media_validation_status,e.object_key,e.storage_etag,m.state,m.completed_etag FROM evidence_objects e LEFT JOIN evidence_multipart_uploads m ON m.session_id=e.session_id AND m.object_id=e.object_id WHERE e.session_id=$1 AND e.state='verified' AND e.object_id>$2 ORDER BY e.object_id LIMIT $3",
+    )
+    .bind(session_id)
+    .bind(after)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let has_more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let next_object_id = if has_more {
+        rows.last().map(|row| row.0)
+    } else {
+        None
+    };
+    let now = chrono::Utc::now().timestamp();
+    let (expires_at, ttl) =
+        playback_url_expiry(now, token_expiry, retention_deadline).ok_or_else(forbidden)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (
+        object_id,
+        source_id,
+        segment_index,
+        started_at_ms,
+        ended_at_ms,
+        size_bytes,
+        content_type,
+        sha256,
+        media_validation_status,
+        object_key,
+        storage_etag,
+        multipart_state,
+        multipart_etag,
+    ) in rows
+    {
+        let multipart = match (multipart_state.as_deref(), multipart_etag.as_deref()) {
+            (None, None) => None,
+            (Some(state), etag) => Some((state, etag)),
+            (None, Some(etag)) => Some(("invalid", Some(etag))),
+        };
+        let integrity_verification = integrity_verification_for_verified_object(
+            &sha256,
+            storage_etag.as_deref(),
+            multipart,
+        )?;
+        let signed = state
+            .storage
+            .client
+            .get_object()
+            .bucket(&state.storage.bucket)
+            .key(object_key)
+            .presigned(
+                PresigningConfig::expires_in(Duration::from_secs(ttl))
+                    .map_err(|_| unavailable())?,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        items.push(PlaybackItem {
+            object_id,
+            source_id,
+            segment_index,
+            started_at_ms,
+            ended_at_ms,
+            size_bytes,
+            content_type,
+            sha256,
+            integrity_verification,
+            media_validation_status,
+            url: signed.uri().to_string(),
+            expires_at,
+        });
+    }
+    let object_ids: Vec<Uuid> = items.iter().map(|item| item.object_id).collect();
+    record_audit(
+        &state.db,
+        session_id,
+        &actor,
+        "review.playback_urls_issued",
+        serde_json::json!({ "object_ids": object_ids }),
+    )
+    .await?;
+    Ok(Json(PlaybackPage {
+        items,
+        next_object_id,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CoverageQuery {
+    after_index: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn coverage_page(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<CoverageQuery>,
+) -> Result<Json<CoveragePage>, ApiError> {
+    let (actor, _, _, _, _) =
+        authorized_review_session(&state, session_id, &headers, "review:read").await?;
+    let after = query.after_index.unwrap_or(0);
+    if after < 0 {
+        return Err(invalid_request());
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let rows = sqlx::query_as::<_, (i64, serde_json::Value)>(
+        "SELECT entry.ordinality-1,entry.value FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) WITH ORDINALITY AS entry(value,ordinality) WHERE m.session_id=$1 AND entry.ordinality>$2 ORDER BY entry.ordinality LIMIT $3",
+    )
+    .bind(session_id)
+    .bind(after)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let has_more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let next_index = if has_more {
+        rows.last().map(|(index, _)| index + 1)
+    } else {
+        None
+    };
+    let items: Vec<_> = rows
+        .into_iter()
+        .map(|(_, value)| serde_json::from_value(value).map_err(|_| unavailable()))
+        .collect::<Result<_, _>>()?;
+    record_audit(
+        &state.db,
+        session_id,
+        &actor,
+        "review.coverage_read",
+        serde_json::json!({ "after_index": after, "count": items.len() }),
+    )
+    .await?;
+    Ok(Json(CoveragePage { items, next_index }))
+}
+
+async fn record_audit(
+    db: &PgPool,
+    session_id: Uuid,
+    actor: &str,
+    action: &str,
+    details: serde_json::Value,
+) -> Result<(), ApiError> {
+    sqlx::query("INSERT INTO audit_events(session_id,collection_id,actor_subject,action,details) SELECT id,collection_id,$2,$3,$4 FROM sessions WHERE id=$1")
+        .bind(session_id)
+        .bind(actor)
+        .bind(action)
+        .bind(details)
+        .execute(db)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(())
+}
+
+async fn get_retention_status(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<RetentionStatus>, ApiError> {
+    let claims = request_claims(&state, &headers).await?;
+    let entitlements = state.oidc.proctoring_entitlements(&claims)?;
+    let session = sqlx::query_as::<_, (Uuid, i64, Option<i64>, i64)>(
+        "SELECT s.collection_id,extract(epoch from s.retention_deadline)::bigint,extract(epoch from s.retained_deleted_at)::bigint,(SELECT count(*) FROM evidence_objects e WHERE e.session_id=s.id AND e.state<>'deleted') FROM sessions s WHERE s.id=$1",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(session_not_found)?;
+    let allowed = entitlements.iter().any(|grant| {
+        grant.collection_id == session.0
+            && (grant.session_id == Some(session_id) || grant.session_id.is_none())
+            && grant.scopes.iter().any(|scope| scope == "retention:read")
+    });
+    if !allowed {
+        return Err(forbidden());
+    }
+    Ok(Json(RetentionStatus {
+        session_id,
+        retention_deadline: session.1,
+        retained_deleted_at: session.2,
+        objects_remaining: session.3,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    session_id: Uuid,
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn audit_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<AuditQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let after = query.after.unwrap_or(0);
+    if after < 0 {
+        return Err(invalid_request());
+    }
+    let claims = request_claims(&state, &headers).await?;
+    let entitlements = state.oidc.proctoring_entitlements(&claims)?;
+    let collection_id: Uuid = sqlx::query_scalar("SELECT collection_id FROM sessions WHERE id=$1")
+        .bind(query.session_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(session_not_found)?;
+    let allowed = entitlements.iter().any(|grant| {
+        grant.collection_id == collection_id
+            && (grant.session_id == Some(query.session_id) || grant.session_id.is_none())
+            && grant.scopes.iter().any(|scope| scope == "audit:read")
+    });
+    if !allowed {
+        return Err(forbidden());
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let rows = sqlx::query_as::<_, (i64, Uuid, String, String, serde_json::Value, i64)>(
+        "SELECT id,session_id,actor_subject,action,details,extract(epoch from created_at)::bigint FROM audit_events WHERE session_id=$1 AND id>$2 ORDER BY id LIMIT $3",
+    )
+    .bind(query.session_id)
+    .bind(after)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let items: Vec<AuditEvent> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(
+            |(cursor, session_id, actor_subject, action, details, created_at)| AuditEvent {
+                cursor,
+                session_id,
+                actor_subject,
+                action,
+                details,
+                created_at,
+            },
+        )
+        .collect();
+    let next_cursor = items.last().map(|item| item.cursor).unwrap_or(after);
+    Ok(Json(AuditPage { items, next_cursor }))
+}
+
+async fn retention_worker(state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Err(error) = retention_tick(&state).await {
+            tracing::error!(%error, "retention scan failed; it will retry on the next interval");
+        }
+    }
+}
+
+async fn live_view_worker(service: LiveViewService) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Err(error) = service.terminate_inactive_publishers(100).await {
+            tracing::warn!(%error, "live-view lease reconciliation failed; it will retry");
+        }
+    }
+}
+
+async fn retention_tick(state: &AppState) -> Result<(), sqlx::Error> {
+    let claimed: Vec<Uuid> = sqlx::query_scalar(
+        "WITH due AS (SELECT id FROM sessions WHERE retained_deleted_at IS NULL AND retention_deadline<=now() AND (retention_purge_lock_at IS NULL OR retention_purge_lock_at<now()-interval '10 minutes') ORDER BY retention_deadline LIMIT 8 FOR UPDATE SKIP LOCKED) UPDATE sessions s SET retention_purge_lock_at=now() FROM due WHERE s.id=due.id RETURNING s.id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    for session_id in claimed {
+        if let Err(error) = purge_session_evidence(state, session_id).await {
+            tracing::warn!(%session_id, %error, "retention purge incomplete; it will retry");
+            if let Err(release_error) = sqlx::query(
+                "UPDATE sessions SET retention_purge_lock_at=NULL WHERE id=$1 AND retained_deleted_at IS NULL",
+            )
+            .bind(session_id)
+            .execute(&state.db)
+            .await
+            {
+                tracing::error!(%session_id, error=%release_error, "failed to release retention claim");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn purge_session_evidence(state: &AppState, session_id: Uuid) -> Result<(), String> {
+    let multipart_state = multipart::MultipartState::new(
+        state.db.clone(),
+        state.storage.client.clone(),
+        state.storage.bucket.clone(),
+        state.credential_key.clone(),
+        state.storage_slots.clone(),
+    );
+    multipart::abort_incomplete_for_session(&multipart_state, session_id).await?;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM evidence_objects WHERE session_id=$1 AND state<>'deleted' ORDER BY object_id",
+    )
+    .bind(session_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| "could not load retained evidence objects")?;
+    for key in keys {
+        let _storage_slot = acquire_storage_slot(state)
+            .await
+            .map_err(|_| "object-store concurrency limit timed out")?;
+        state
+            .storage
+            .client
+            .delete_object()
+            .bucket(&state.storage.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|_| "object-store deletion failed")?;
+    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| "could not begin retention transaction")?;
+    sqlx::query("UPDATE evidence_objects SET state='deleted',retention_deleted_at=COALESCE(retention_deleted_at,now()),updated_at=now() WHERE session_id=$1 AND state<>'deleted'")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "could not record deleted evidence state")?;
+    let revision: Option<i64> = sqlx::query_scalar(
+        "UPDATE sessions SET retained_deleted_at=COALESCE(retained_deleted_at,now()),retention_purge_lock_at=NULL,revision=revision+1,updated_at=now() WHERE id=$1 AND retained_deleted_at IS NULL RETURNING revision",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| "could not record completed retention purge")?;
+    if let Some(revision) = revision {
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.retention_purged',jsonb_build_object('session_id',$1::text,'actor','system:retention'))")
+            .bind(session_id)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "could not append retention change event")?;
+    }
+    tx.commit()
+        .await
+        .map_err(|_| "could not commit retention state")?;
+    tracing::info!(%session_id, "session evidence purged at retention deadline");
+    Ok(())
+}
+
+fn playback_url_expiry(
+    now: i64,
+    parent_expiry: i64,
+    retention_deadline: i64,
+) -> Option<(i64, u64)> {
+    let expires_at = (now + PLAYBACK_URL_TTL_SECS as i64)
+        .min(parent_expiry)
+        .min(retention_deadline);
+    (expires_at > now).then_some((expires_at, (expires_at - now) as u64))
+}
+
+async fn create_review_annotation(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<ReviewAnnotationCreate>,
+) -> Result<(StatusCode, Json<ReviewAnnotation>), ApiError> {
+    if body.at_ms < 0 || body.text.trim().is_empty() || body.text.chars().count() > 2000 {
+        return Err(invalid_request());
+    }
+    let (actor, authorized_collection, timeline_end_ms, _, _) =
+        authorized_review_session(&state, session_id, &headers, "review:annotate").await?;
+    if body.at_ms > timeline_end_ms {
+        return Err(invalid_request());
+    }
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let session = sqlx::query_as::<_, (Uuid, String, String, String, i64, i64)>(
+        "SELECT collection_id,status,storage_status,review_status,review_revision,revision FROM sessions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(session_not_found)?;
+    if session.0 != authorized_collection
+        || session.1 != "completed"
+        || session.2 != "complete"
+        || session.3 == "complete"
+    {
+        return Err(conflict());
+    }
+    let prior = sqlx::query_as::<_, (String, i64, i64, String, i64)>(
+        "SELECT actor_subject,sequence,at_ms,text,extract(epoch from created_at)::bigint FROM review_annotations WHERE session_id=$1 AND annotation_id=$2",
+    )
+    .bind(session_id)
+    .bind(body.annotation_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    if let Some((prior_actor, prior_sequence, prior_at_ms, prior_text, created_at)) = prior {
+        if prior_actor != actor || prior_at_ms != body.at_ms || prior_text != body.text {
+            return Err(conflict());
+        }
+        tx.commit().await.map_err(|_| unavailable())?;
+        return Ok((
+            StatusCode::OK,
+            Json(ReviewAnnotation {
+                annotation_id: body.annotation_id,
+                session_id,
+                sequence: prior_sequence,
+                at_ms: prior_at_ms,
+                text: prior_text,
+                created_at,
+            }),
+        ));
+    }
+    let sequence = session.4 + 1;
+    let created_at: i64 = sqlx::query_scalar(
+        "INSERT INTO review_annotations(session_id,annotation_id,sequence,actor_subject,at_ms,text) VALUES($1,$2,$3,$4,$5,$6) RETURNING extract(epoch from created_at)::bigint",
+    )
+    .bind(session_id)
+    .bind(body.annotation_id)
+    .bind(sequence)
+    .bind(&actor)
+    .bind(body.at_ms)
+    .bind(&body.text)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| conflict())?;
+    let revision = session.5 + 1;
+    sqlx::query("UPDATE sessions SET review_revision=$2,review_status=CASE WHEN review_status='pending' THEN 'in_review' ELSE review_status END,revision=$3,updated_at=now() WHERE id=$1")
+        .bind(session_id).bind(sequence).bind(revision).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'review.annotation.created',jsonb_build_object('session_id',$1::text,'annotation_id',$3::text,'annotation_sequence',$4::bigint,'at_ms',$5::bigint,'actor',$6::text))")
+        .bind(session_id).bind(revision).bind(body.annotation_id).bind(sequence).bind(body.at_ms).bind(&actor).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ReviewAnnotation {
+            annotation_id: body.annotation_id,
+            session_id,
+            sequence,
+            at_ms: body.at_ms,
+            text: body.text,
+            created_at,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ReviewAnnotationQuery {
+    after_sequence: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn list_review_annotations(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ReviewAnnotationQuery>,
+) -> Result<Json<ReviewAnnotationPage>, ApiError> {
+    let (actor, _, _, _, _) =
+        authorized_review_session(&state, session_id, &headers, "review:read").await?;
+    let after_sequence = query.after_sequence.unwrap_or(0);
+    if after_sequence < 0 {
+        return Err(invalid_request());
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, i64, i64, String, i64)>(
+        "SELECT annotation_id,session_id,sequence,at_ms,text,extract(epoch from created_at)::bigint FROM review_annotations WHERE session_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3",
+    )
+    .bind(session_id)
+    .bind(after_sequence)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    let has_more = rows.len() as i64 > limit;
+    let items: Vec<ReviewAnnotation> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(
+            |(annotation_id, session_id, sequence, at_ms, text, created_at)| ReviewAnnotation {
+                annotation_id,
+                session_id,
+                sequence,
+                at_ms,
+                text,
+                created_at,
+            },
+        )
+        .collect();
+    record_audit(
+        &state.db,
+        session_id,
+        &actor,
+        "review.annotations_read",
+        serde_json::json!({ "after_sequence": after_sequence, "count": items.len() }),
+    )
+    .await?;
+    Ok(Json(ReviewAnnotationPage {
+        next_sequence: if has_more {
+            items.last().map(|item| item.sequence)
+        } else {
+            None
+        },
+        items,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ChangeQuery {
+    collection_id: Uuid,
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+async fn changes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ChangeQuery>,
+) -> Result<Json<ChangePage>, ApiError> {
+    let claims = request_claims(&state, &headers).await?;
+    authorize_change_collection(&state, &claims, query.collection_id)?;
+    let (after, limit) = change_page_params(query.after, query.limit, 500)?;
+    Ok(Json(
+        fetch_changes(&state, query.collection_id, after, limit).await?,
+    ))
+}
+
+fn change_page_params(
+    after: Option<i64>,
+    limit: Option<i64>,
+    max_limit: i64,
+) -> Result<(i64, i64), ApiError> {
+    let after = after.unwrap_or(0);
+    let limit = limit.unwrap_or(100);
+    if after < 0 || !(1..=max_limit).contains(&limit) {
+        return Err(ApiError {
+            code: "invalid_request",
+            message: "Change cursor or page limit is outside the allowed range",
+        });
+    }
+    Ok((after, limit))
+}
+
+fn authorize_change_collection(
+    state: &AppState,
+    claims: &HostClaims,
+    collection_id: Uuid,
+) -> Result<(), ApiError> {
+    let grants = state.oidc.proctoring_entitlements(claims)?;
+    if grants.iter().any(|grant| {
+        grant.collection_id == collection_id
+            && grant.scopes.iter().any(|scope| scope == "projection:read")
+    }) {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+async fn fetch_changes(
+    state: &AppState,
+    collection_id: Uuid,
+    after: i64,
+    limit: i64,
+) -> Result<ChangePage, ApiError> {
+    let after = after.max(0);
+    let limit = limit.clamp(1, 500);
+    let scan_limit = limit;
+    let high_water = sqlx::query_scalar::<_, Option<i64>>("SELECT max(cursor) FROM (SELECT cursor FROM outbox WHERE collection_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3) scanned")
+        .bind(collection_id).bind(after).bind(scan_limit).fetch_one(&state.db).await.map_err(|_| unavailable())?.unwrap_or(after);
+    let rows = sqlx::query_as::<_, (i64, Uuid, i64, String, serde_json::Value, f64)>("SELECT cursor,aggregate_id,revision,event_type,payload,EXTRACT(EPOCH FROM (now()-created_at))::float8 FROM outbox WHERE collection_id=$1 AND cursor>$2 AND cursor<=$3 ORDER BY cursor LIMIT $4")
+        .bind(collection_id).bind(after).bind(high_water).bind(scan_limit).fetch_all(&state.db).await.map_err(|_| unavailable())?;
+    let mut oldest_page_age = 0.0f64;
+    let items: Vec<ChangeEvent> = rows
+        .into_iter()
+        .map(
+            |(cursor, session_id, revision, event_type, payload, age_seconds)| {
+                oldest_page_age = oldest_page_age.max(age_seconds);
+                ChangeEvent {
+                    cursor,
+                    session_id,
+                    revision,
+                    event_type,
+                    payload,
+                }
+            },
+        )
+        .collect();
+    if !items.is_empty() {
+        metrics::observe_outbox_delivery_age(oldest_page_age);
+    }
+    Ok(ChangePage {
+        collection_id,
+        items,
+        next_cursor: high_water,
+    })
+}
+
+#[derive(Deserialize)]
+struct ChangeWebSocketQuery {
+    collection_id: Uuid,
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn changes_websocket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ChangeWebSocketQuery>,
+    websocket: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let claims = request_claims(&state, &headers).await?;
+    authorize_change_collection(&state, &claims, query.collection_id)?;
+    let permit = state
+        .change_ws_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError {
+            code: "too_many_requests",
+            message: "Change notification capacity is full; use cursor polling and retry shortly",
+        })?;
+    let (after, limit) = change_page_params(query.after, query.limit, 100)?;
+    let token_expiry = claims.exp as i64;
+    Ok(websocket
+        .on_upgrade(move |socket| {
+            serve_change_notifications(
+                socket,
+                state,
+                query.collection_id,
+                after,
+                limit,
+                token_expiry,
+                permit,
+            )
+        })
+        .into_response())
+}
+
+async fn serve_change_notifications(
+    socket: WebSocket,
+    state: AppState,
+    collection_id: Uuid,
+    mut after: i64,
+    limit: i64,
+    token_expiry: i64,
+    _permit: OwnedSemaphorePermit,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = poll.tick() => {
+                if chrono::Utc::now().timestamp() >= token_expiry { break; }
+                match fetch_changes(&state, collection_id, after, limit).await {
+                    Ok(page) if !page.items.is_empty() => {
+                        after = page.next_cursor;
+                        let Ok(json) = serde_json::to_string(&page) else { break; };
+                        if !send_change_ws_message(&mut sender, Message::Text(json.into())).await { break; }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = sender.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_change_ws_message(&mut sender, Message::Pong(payload)).await { break; }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !send_change_ws_message(&mut sender, Message::Ping(Vec::new().into())).await { break; }
+            }
+        }
+    }
+}
+
+async fn send_change_ws_message(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), sender.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+fn unauthorized() -> ApiError {
+    ApiError {
+        code: "unauthorized",
+        message: "Valid host access token required",
+    }
+}
+fn forbidden() -> ApiError {
+    ApiError {
+        code: "forbidden",
+        message: "Entitlement does not grant this operation",
+    }
+}
+fn unavailable() -> ApiError {
+    ApiError {
+        code: "unavailable",
+        message: "Admission service unavailable",
+    }
+}
+async fn acquire_storage_slot(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.storage_slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())
+}
+fn conflict() -> ApiError {
+    ApiError {
+        code: "conflict",
+        message: "Request conflicts with existing session or evidence state",
+    }
+}
+fn invalid_request() -> ApiError {
+    ApiError {
+        code: "invalid_request",
+        message: "Request is invalid or exceeds limits",
+    }
+}
+fn not_found() -> ApiError {
+    ApiError {
+        code: "not_found",
+        message: "Evidence object was not registered",
+    }
+}
+fn session_not_found() -> ApiError {
+    ApiError {
+        code: "not_found",
+        message: "Session was not found",
+    }
+}
+fn integrity_error() -> ApiError {
+    ApiError {
+        code: "integrity_error",
+        message: "Stored evidence does not match its declared size or checksum",
+    }
+}
+
+fn integrity_verification_for_verified_object(
+    sha256: &str,
+    storage_etag: Option<&str>,
+    multipart: Option<(&str, Option<&str>)>,
+) -> Result<EvidenceIntegrityVerification, ApiError> {
+    match multipart {
+        None => Ok(EvidenceIntegrityVerification::direct_provider_sha256(
+            sha256.to_owned(),
+        )),
+        Some(("completed", Some(etag)))
+            if !etag.trim().is_empty() && storage_etag == Some(etag) =>
+        {
+            Ok(EvidenceIntegrityVerification::multipart_part_md5_etag(
+                etag.to_owned(),
+            ))
+        }
+        Some(_) => Err(integrity_error()),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL is required");
+    let pepper =
+        env::var("SESSION_CREDENTIAL_PEPPER").expect("SESSION_CREDENTIAL_PEPPER is required");
+    assert!(
+        pepper.len() >= 32,
+        "SESSION_CREDENTIAL_PEPPER must be at least 32 bytes"
+    );
+    let _metrics_enabled = metrics::enabled();
+    let db = PgPoolOptions::new()
+        .max_connections(
+            configured_bounded_usize("DATABASE_MAX_CONNECTIONS", 20, 500)
+                .try_into()
+                .expect("DATABASE_MAX_CONNECTIONS exceeds u32"),
+        )
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&database_url)
+        .await
+        .expect("connect PostgreSQL");
+    sqlx::migrate!().run(&db).await.expect("apply migrations");
+    metrics::start_database_sampler(db.clone());
+    let live_view = LiveViewService::new(
+        db.clone(),
+        env::var("LIVEKIT_URL").expect("LIVEKIT_URL required"),
+        env::var("LIVEKIT_API_KEY").expect("LIVEKIT_API_KEY required"),
+        env::var("LIVEKIT_API_SECRET").expect("LIVEKIT_API_SECRET required"),
+    )
+    .expect("valid LiveKit configuration");
+    let oidc = OidcVerifier {
+        issuer: env::var("OIDC_ISSUER").expect("OIDC_ISSUER required"),
+        audience: env::var("OIDC_AUDIENCE").expect("OIDC_AUDIENCE required"),
+        jwks_url: env::var("OIDC_JWKS_URL").expect("OIDC_JWKS_URL required"),
+        proctoring_claim_path: configured_proctoring_claim_path(),
+        allowed_algorithms: configured_algorithms(),
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap(),
+        keys: Arc::new(RwLock::new(None)),
+    };
+    let s3_endpoint =
+        env::var("S3_ENDPOINT").expect("S3_ENDPOINT is required (R2 S3-compatible endpoint)");
+    let s3_region = env::var("S3_REGION").unwrap_or_else(|_| "auto".into());
+    let s3_access_key = env::var("S3_ACCESS_KEY_ID").expect("S3_ACCESS_KEY_ID is required");
+    let s3_secret_key = env::var("S3_SECRET_ACCESS_KEY").expect("S3_SECRET_ACCESS_KEY is required");
+    let s3_bucket = env::var("S3_BUCKET").expect("S3_BUCKET is required");
+    let s3_config = aws_sdk_s3::config::Builder::new()
+        .region(Region::new(s3_region))
+        .endpoint_url(s3_endpoint)
+        .force_path_style(true)
+        .timeout_config(
+            aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                .operation_timeout(Duration::from_secs(20))
+                .operation_attempt_timeout(Duration::from_secs(8))
+                .build(),
+        )
+        .credentials_provider(Credentials::new(
+            s3_access_key,
+            s3_secret_key,
+            None,
+            None,
+            "proctoring-server",
+        ))
+        .behavior_version_latest()
+        .build();
+    let storage = Arc::new(ObjectStorage {
+        client: S3Client::from_conf(s3_config),
+        bucket: s3_bucket,
+    });
+    let state = AppState {
+        db,
+        oidc: Arc::new(oidc),
+        credential_key: Arc::new(pepper.into_bytes()),
+        storage,
+        storage_slots: Arc::new(Semaphore::new(24)),
+        live_view: live_view.clone(),
+        change_ws_slots: Arc::new(Semaphore::new(configured_bounded_usize(
+            "CHANGE_WS_MAX_CONNECTIONS",
+            64,
+            4096,
+        ))),
+    };
+    media_validation::spawn(
+        state.db.clone(),
+        state.storage.clone(),
+        state.storage_slots.clone(),
+    );
+    let multipart_api = multipart::router(multipart::MultipartState::new(
+        state.db.clone(),
+        state.storage.client.clone(),
+        state.storage.bucket.clone(),
+        state.credential_key.clone(),
+        state.storage_slots.clone(),
+    ));
+    let analysis_api = analysis::router(AnalysisState::new(
+        state.db.clone(),
+        Arc::new(OidcAnalysisAuthorizer {
+            oidc: state.oidc.clone(),
+        }),
+    ));
+    tokio::spawn(retention_worker(state.clone()));
+    tokio::spawn(live_view_worker(live_view));
+    let readiness_db = state.db.clone();
+    let api = Router::new()
+        .route("/sessions/admit", post(admit))
+        .route("/sessions/{session_id}", get(session_status))
+        .route(
+            "/sessions/{session_id}/capabilities",
+            get(session_capabilities),
+        )
+        .route("/sessions/{session_id}/events", post(submit_events))
+        .route("/sessions/{session_id}/evidence", post(register_evidence))
+        .route(
+            "/sessions/{session_id}/evidence/{object_id}/complete",
+            post(complete_evidence),
+        )
+        .route(
+            "/sessions/{session_id}/manifest/complete",
+            post(complete_manifest),
+        )
+        .route(
+            "/sessions/{session_id}/annotations",
+            get(list_review_annotations).post(create_review_annotation),
+        )
+        .route("/sessions/{session_id}/playback", get(playback_page))
+        .route("/sessions/{session_id}/coverage", get(coverage_page))
+        .route(
+            "/sessions/{session_id}/retention",
+            get(get_retention_status),
+        )
+        .route("/audit", get(audit_events))
+        .route("/sessions/{session_id}/revoke", post(revoke_session))
+        .route(
+            "/sessions/{session_id}/live-view/leases",
+            post(acquire_live_viewer),
+        )
+        .route(
+            "/sessions/{session_id}/live-view/leases/{lease_id}/renew",
+            post(renew_live_viewer),
+        )
+        .route(
+            "/sessions/{session_id}/live-view/leases/{lease_id}",
+            axum::routing::delete(release_live_viewer),
+        )
+        .route(
+            "/sessions/{session_id}/live-view/publisher",
+            post(acquire_live_publisher),
+        )
+        .route(
+            "/sessions/{session_id}/live-view/publisher/{lease_id}/renew",
+            post(renew_live_publisher),
+        )
+        .route(
+            "/sessions/{session_id}/live-view/publisher/{lease_id}",
+            axum::routing::delete(release_live_publisher),
+        )
+        .route("/changes", get(changes))
+        .route("/changes/ws", get(changes_websocket))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(Semaphore::new(configured_bounded_usize(
+                "API_MAX_IN_FLIGHT",
+                512,
+                100_000,
+            ))),
+            limit_api_work,
+        ))
+        .with_state(state);
+    let api = api.merge(multipart_api).merge(analysis_api);
+    let app = Router::new()
+        .route("/healthz", get(health))
+        .route("/readyz", get(ready))
+        .route("/metrics", get(metrics::endpoint))
+        .nest("/v1", api)
+        .layer(Extension(readiness_db));
+    let app = app.layer(middleware::from_fn(metrics::http_middleware));
+    let port = env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8080);
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind server");
+    tracing::info!(?addr, "proctoring server listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("serve HTTP");
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "failed to listen for Ctrl-C; waiting for SIGTERM");
+                    let _ = terminate.recv().await;
+                }
+            }
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::warn!(%error, "failed to listen for shutdown signal");
+    }
+    tracing::info!("shutdown signal received; draining active HTTP requests");
+}
+
+fn configured_bounded_usize(name: &str, default: usize, maximum: usize) -> usize {
+    let value = match env::var(name) {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(value) if value > 0 => value,
+            _ => panic!("{name} must be a positive integer"),
+        },
+        Err(env::VarError::NotPresent) => default,
+        Err(error) => panic!("cannot read {name}: {error}"),
+    };
+    assert!(value <= maximum, "{name} must not exceed {maximum}");
+    value
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+
+    #[test]
+    fn direct_upload_requires_the_registered_sha256_from_storage() {
+        let expected = "AQID";
+        assert!(direct_upload_integrity_matches(
+            42,
+            42,
+            Some(expected),
+            expected
+        ));
+        assert!(!direct_upload_integrity_matches(
+            41,
+            42,
+            Some(expected),
+            expected
+        ));
+        assert!(!direct_upload_integrity_matches(42, 42, None, expected));
+        assert!(!direct_upload_integrity_matches(
+            42,
+            42,
+            Some("BAUG"),
+            expected
+        ));
+    }
+
+    #[test]
+    fn integrity_resolution_rejects_incomplete_or_inconsistent_multipart_metadata() {
+        let sha256 = "ab".repeat(32);
+        let direct = integrity_verification_for_verified_object(&sha256, None, None).unwrap();
+        assert!(matches!(
+            direct.whole_object_sha256,
+            proctoring_contracts::IntegrityVerificationStatus::ProviderVerified
+        ));
+
+        for metadata in [
+            Some(("completed", None)),
+            Some(("completed", Some(""))),
+            Some(("active", Some("etag-2"))),
+            Some(("aborted", Some("etag-2"))),
+        ] {
+            assert!(
+                integrity_verification_for_verified_object(
+                    &sha256,
+                    metadata.and_then(|(_, etag)| etag),
+                    metadata
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            integrity_verification_for_verified_object(
+                &sha256,
+                Some("different-etag"),
+                Some(("completed", Some("provider-etag-2")))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn integrity_resolution_requires_matching_completed_provider_etag() {
+        let sha256 = "cd".repeat(32);
+        let resolved = integrity_verification_for_verified_object(
+            &sha256,
+            Some("provider-etag-3"),
+            Some(("completed", Some("provider-etag-3"))),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolved.whole_object_sha256,
+            proctoring_contracts::IntegrityVerificationStatus::ClientDeclared
+        ));
+        assert_eq!(resolved.storage_checksum.value, "provider-etag-3");
+    }
+
+    fn verifier(path: &[&str]) -> OidcVerifier {
+        OidcVerifier {
+            issuer: "https://issuer.example".into(),
+            audience: "proctoring".into(),
+            jwks_url: "https://issuer.example/jwks".into(),
+            proctoring_claim_path: path.iter().map(|part| (*part).to_owned()).collect(),
+            allowed_algorithms: vec![Algorithm::RS256],
+            client: reqwest::Client::new(),
+            keys: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn signed_claims(
+        issuer: &str,
+        audience: &str,
+        exp: i64,
+        nbf: Option<i64>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "iss": issuer,
+            "sub": "participant-subject",
+            "aud": audience,
+            "exp": exp,
+            "nbf": nbf,
+            "ext": {
+                "proctoring": {
+                    "schema_version": 1,
+                    "entitlements": [{
+                        "id": "participant-1",
+                        "kind": "participant",
+                        "session_id": null,
+                        "collection_id": "94bf5865-a762-42e4-bebb-5a8adf48fc67",
+                        "scopes": ["session:create", "session:write"],
+                        "capture_policy_version": 1,
+                        "recording_deadline": 1790000000_i64,
+                        "upload_deadline": 1790604800_i64,
+                        "retention_deadline": 1795000000_i64
+                    }]
+                }
+            }
+        })
+    }
+
+    fn sign_test_claims(claims: &serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("oidc-test-key".into());
+        encode(
+            &header,
+            claims,
+            &EncodingKey::from_rsa_pem(include_bytes!("testdata/oidc-test-private.pem"))
+                .expect("test-only RSA key is valid"),
+        )
+        .expect("test JWT signs")
+    }
+
+    fn test_oidc_verifier(jwks_url: String) -> OidcVerifier {
+        OidcVerifier {
+            issuer: "https://issuer.example".into(),
+            audience: "proctoring".into(),
+            jwks_url,
+            proctoring_claim_path: vec!["ext".into(), "proctoring".into()],
+            allowed_algorithms: vec![Algorithm::RS256],
+            client: reqwest::Client::new(),
+            keys: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_verifier_accepts_only_signed_current_tokens_for_configured_identity() {
+        const JWK_N: &str = "jkebpqyiZwkxeNqEhjlL5ene5CYQF2kuMqqTwTg-3v2aSUW3VKAqlBMwhds1zJV3cDJAr8jRtB-EBXBxMSmnXeBSiAZD44MNGTxNqsqK1ta6B8mlT0pYp9Rx3Cc30rS9jB1P-CMykQUS_ajEO5vmcKxxVlhwQlvOQIZyu1stYprQRJfkg19Z8yHcjt4-tl-0MIL2Ohjp98aUV0SbqRvL4ViV-yXvfkuNUV4LG5EoS_6RmxULnfQb_ssIVPodPM98G3CmRxzTgasITUPZo_sMHE392uglxQ_az-4wrGUlMPZ3uszRwj5ftYOpKWCm9WCcCA3J_rjw9rj5rMV_H8Tybw";
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kid": "oidc-test-key",
+                "kty": "RSA",
+                "n": JWK_N,
+                "e": "AQAB",
+                "alg": "RS256",
+                "use": "sig"
+            }]
+        });
+        let app = Router::new().route(
+            "/jwks",
+            get(move || {
+                let jwks = jwks.clone();
+                async move { Json(jwks) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let jwks_server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let verifier = test_oidc_verifier(format!("http://{address}/jwks"));
+        let now = chrono::Utc::now().timestamp();
+
+        let valid = sign_test_claims(&signed_claims(
+            "https://issuer.example",
+            "proctoring",
+            now + 300,
+            None,
+        ));
+        let claims = verifier.validate(&valid).await.unwrap();
+        assert_eq!(claims.sub, "participant-subject");
+        assert_eq!(verifier.proctoring_entitlements(&claims).unwrap().len(), 1);
+
+        let mut unknown_entitlement_field =
+            signed_claims("https://issuer.example", "proctoring", now + 300, None);
+        unknown_entitlement_field["ext"]["proctoring"]["entitlements"][0]["unexpected"] =
+            serde_json::json!(true);
+        let unknown_field_token = sign_test_claims(&unknown_entitlement_field);
+        let unknown_field_claims = verifier.validate(&unknown_field_token).await.unwrap();
+        assert_eq!(
+            verifier
+                .proctoring_entitlements(&unknown_field_claims)
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+
+        let wrong_issuer = sign_test_claims(&signed_claims(
+            "https://attacker.example",
+            "proctoring",
+            now + 300,
+            None,
+        ));
+        assert_eq!(
+            verifier.validate(&wrong_issuer).await.unwrap_err().code,
+            "unauthorized"
+        );
+
+        let wrong_audience = sign_test_claims(&signed_claims(
+            "https://issuer.example",
+            "another-service",
+            now + 300,
+            None,
+        ));
+        assert_eq!(
+            verifier.validate(&wrong_audience).await.unwrap_err().code,
+            "unauthorized"
+        );
+
+        let expired = sign_test_claims(&signed_claims(
+            "https://issuer.example",
+            "proctoring",
+            now - 600,
+            None,
+        ));
+        assert_eq!(
+            verifier.validate(&expired).await.unwrap_err().code,
+            "unauthorized"
+        );
+
+        let not_yet_valid = sign_test_claims(&signed_claims(
+            "https://issuer.example",
+            "proctoring",
+            now + 300,
+            Some(now + 600),
+        ));
+        assert_eq!(
+            verifier.validate(&not_yet_valid).await.unwrap_err().code,
+            "unauthorized"
+        );
+
+        let mut forged_parts: Vec<String> = valid.split('.').map(str::to_owned).collect();
+        let first = forged_parts[2].chars().next().unwrap();
+        forged_parts[2].replace_range(0..1, &if first == 'A' { 'B' } else { 'A' }.to_string());
+        let forged = forged_parts.join(".");
+        assert_eq!(
+            verifier.validate(&forged).await.unwrap_err().code,
+            "unauthorized"
+        );
+
+        let mut hs_header = Header::new(Algorithm::HS256);
+        hs_header.kid = Some("oidc-test-key".into());
+        let disallowed_algorithm = encode(
+            &hs_header,
+            &signed_claims("https://issuer.example", "proctoring", now + 300, None),
+            &EncodingKey::from_secret(b"not-an-rsa-key"),
+        )
+        .unwrap();
+        assert_eq!(
+            verifier
+                .validate(&disallowed_algorithm)
+                .await
+                .unwrap_err()
+                .code,
+            "unauthorized"
+        );
+        jwks_server.abort();
+    }
+
+    fn host_claims(claim_path: &[&str]) -> HostClaims {
+        let claim = serde_json::json!({
+            "schema_version": 1,
+            "entitlements": [{
+                "id": "participant-1",
+                "kind": "participant",
+                "host_reference": "contest-stage-opaque-reference",
+                "session_id": null,
+                "collection_id": "94bf5865-a762-42e4-bebb-5a8adf48fc67",
+                "scopes": ["session:create", "session:write"],
+                "capture_policy_version": 1,
+                "recording_deadline": 1790000000_i64,
+                "upload_deadline": 1790604800_i64,
+                "retention_deadline": 1795000000_i64
+            }]
+        });
+        let mut root = serde_json::Map::new();
+        let mut cursor = &mut root;
+        for segment in &claim_path[..claim_path.len() - 1] {
+            cursor.insert(
+                segment.to_string(),
+                serde_json::Value::Object(Default::default()),
+            );
+            cursor = cursor
+                .get_mut(*segment)
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap();
+        }
+        cursor.insert(claim_path.last().unwrap().to_string(), claim);
+        HostClaims {
+            iss: "https://issuer.example".into(),
+            sub: "participant-subject".into(),
+            aud: Audiences::One("proctoring".into()),
+            exp: 1_800_000_000,
+            nbf: None,
+            additional: root,
+        }
+    }
+
+    #[test]
+    fn playback_url_is_capped_by_short_ttl_and_both_parents() {
+        let now = 1_000;
+        assert_eq!(playback_url_expiry(now, 9_000, 9_000), Some((1_300, 300)));
+        assert_eq!(playback_url_expiry(now, 1_120, 9_000), Some((1_120, 120)));
+        assert_eq!(playback_url_expiry(now, 9_000, 1_080), Some((1_080, 80)));
+    }
+
+    #[test]
+    fn playback_url_is_not_issued_after_either_parent_expires() {
+        let now = 1_000;
+        assert_eq!(playback_url_expiry(now, now, 9_000), None);
+        assert_eq!(playback_url_expiry(now, 9_000, now - 1), None);
+    }
+
+    #[test]
+    fn entitlement_location_is_configurable_and_versioned() {
+        let default_entitlements = verifier(&["ext", "proctoring"])
+            .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
+            .unwrap();
+        assert_eq!(default_entitlements[0].id, "participant-1");
+        assert_eq!(
+            default_entitlements[0].host_reference.as_deref(),
+            Some("contest-stage-opaque-reference")
+        );
+        assert_eq!(
+            verifier(&["https://beloai.example/claims", "proctoring"])
+                .proctoring_entitlements(&host_claims(&[
+                    "https://beloai.example/claims",
+                    "proctoring"
+                ]))
+                .unwrap()[0]
+                .kind,
+            "participant"
+        );
+    }
+
+    #[test]
+    fn change_feed_rejects_invalid_cursors_and_out_of_range_page_limits() {
+        assert_eq!(change_page_params(None, None, 500).unwrap(), (0, 100));
+        assert_eq!(
+            change_page_params(Some(7), Some(500), 500).unwrap(),
+            (7, 500)
+        );
+        assert_eq!(
+            change_page_params(Some(0), Some(100), 100).unwrap(),
+            (0, 100)
+        );
+        assert_eq!(
+            change_page_params(Some(-1), None, 500).unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            change_page_params(None, Some(0), 500).unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            change_page_params(None, Some(501), 500).unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            change_page_params(None, Some(101), 100).unwrap_err().code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn admission_rejects_invalid_participant_scope_deadlines_and_db_overflow() {
+        let verifier = verifier(&["ext", "proctoring"]);
+        let entitlements = verifier
+            .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
+            .unwrap();
+        let original = &entitlements[0];
+        assert!(participant_entitlement_is_admissible(
+            original,
+            1_700_000_000
+        ));
+
+        let mut changed = Entitlement { ..original.clone() };
+        changed.upload_deadline += 1;
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.recording_deadline = i64::MAX - 100;
+        changed.upload_deadline = i64::MAX;
+        changed.retention_deadline = i64::MAX;
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = Entitlement { ..original.clone() };
+        changed.kind = "reviewer".into();
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.scopes.retain(|scope| scope != "session:write");
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.upload_deadline = changed.recording_deadline - 1;
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.retention_deadline = changed.upload_deadline - 1;
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.capture_policy_version = i32::MAX as u32 + 1;
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.scopes.push("   ".into());
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed.scopes.push("x".repeat(129));
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        for elevated_scope in ["session:revoke", "review:read", "custom:unknown"] {
+            changed = original.clone();
+            changed.scopes.push(elevated_scope.into());
+            assert!(
+                !participant_entitlement_is_admissible(&changed, 1_700_000_000),
+                "participant entitlements must reject {elevated_scope}"
+            );
+        }
+
+        changed = original.clone();
+        changed.scopes.push("session:write".into());
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+
+        changed = original.clone();
+        changed
+            .scopes
+            .extend((0..63).map(|index| format!("custom:{index}")));
+        assert!(!participant_entitlement_is_admissible(
+            &changed,
+            1_700_000_000
+        ));
+    }
+
+    #[test]
+    fn process_risk_policy_requires_scope_and_valid_bounded_basename_rules() {
+        let mut entitlement = verifier(&["ext", "proctoring"])
+            .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
+            .unwrap()
+            .remove(0);
+        entitlement.process_risk_policy = Some(ProcessRiskPolicySpec {
+            version: "host-policy-2026-01".into(),
+            snapshot_interval_secs: 60,
+            rules: vec![proctoring_contracts::ProcessRiskRule {
+                id: "rule-1".into(),
+                executable_names: vec!["example-tool.exe".into()],
+            }],
+        });
+        assert!(!participant_entitlement_is_admissible(
+            &entitlement,
+            1_700_000_000
+        ));
+
+        entitlement.scopes.push("analysis:process-risk".into());
+        assert!(participant_entitlement_is_admissible(
+            &entitlement,
+            1_700_000_000
+        ));
+        entitlement.process_risk_policy.as_mut().unwrap().rules[0].executable_names[0] =
+            "C:\\private\\example-tool.exe".into();
+        assert!(!participant_entitlement_is_admissible(
+            &entitlement,
+            1_700_000_000
+        ));
+
+        entitlement.process_risk_policy.as_mut().unwrap().rules[0].executable_names[0] =
+            "example-tool.exe".into();
+        entitlement
+            .process_risk_policy
+            .as_mut()
+            .unwrap()
+            .snapshot_interval_secs = 2;
+        assert!(!participant_entitlement_is_admissible(
+            &entitlement,
+            1_700_000_000
+        ));
+
+        entitlement
+            .process_risk_policy
+            .as_mut()
+            .unwrap()
+            .snapshot_interval_secs = 60;
+        entitlement.process_risk_policy.as_mut().unwrap().rules[0].executable_names = (0..18)
+            .map(|index| format!("tool-{index}-{}.exe", "x".repeat(108)))
+            .collect();
+        assert!(
+            entitlement
+                .process_risk_policy
+                .as_ref()
+                .unwrap()
+                .serialized_size_bytes()
+                .unwrap()
+                > MAX_PROCESS_RISK_POLICY_JSON_BYTES
+        );
+        assert!(!participant_entitlement_is_admissible(
+            &entitlement,
+            1_700_000_000
+        ));
+    }
+
+    #[test]
+    fn admission_retry_requires_the_original_entitlement_binding() {
+        let entitlements = verifier(&["ext", "proctoring"])
+            .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
+            .unwrap();
+        let entitlement = &entitlements[0];
+        let persisted = PersistedAdmissionBinding {
+            entitlement_id: entitlement.id.clone(),
+            capture_policy_version: entitlement.capture_policy_version as i32,
+            recording_deadline: chrono::DateTime::from_timestamp(entitlement.recording_deadline, 0)
+                .unwrap(),
+            upload_deadline: chrono::DateTime::from_timestamp(entitlement.upload_deadline, 0)
+                .unwrap(),
+            retention_deadline: chrono::DateTime::from_timestamp(entitlement.retention_deadline, 0)
+                .unwrap(),
+            subject: "participant-subject".into(),
+            host_reference: entitlement.host_reference.clone(),
+            collection_id: entitlement.collection_id,
+            scopes: entitlement.scopes.clone(),
+            process_risk_policy: None,
+        };
+        assert!(admission_binding_matches(entitlement, &persisted));
+
+        let mut policy_entitlement = entitlement.clone();
+        policy_entitlement
+            .scopes
+            .push("analysis:process-risk".into());
+        policy_entitlement.process_risk_policy = Some(ProcessRiskPolicySpec {
+            version: "policy-2026-01".into(),
+            snapshot_interval_secs: 60,
+            rules: vec![proctoring_contracts::ProcessRiskRule {
+                id: "rule-1".into(),
+                executable_names: vec!["example-tool.exe".into()],
+            }],
+        });
+        let mut policy_persisted = PersistedAdmissionBinding {
+            entitlement_id: policy_entitlement.id.clone(),
+            capture_policy_version: policy_entitlement.capture_policy_version as i32,
+            recording_deadline: persisted.recording_deadline,
+            upload_deadline: persisted.upload_deadline,
+            retention_deadline: persisted.retention_deadline,
+            subject: persisted.subject.clone(),
+            host_reference: policy_entitlement.host_reference.clone(),
+            collection_id: policy_entitlement.collection_id,
+            scopes: policy_entitlement.scopes.clone(),
+            process_risk_policy: policy_entitlement
+                .process_risk_policy
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .unwrap(),
+        };
+        assert!(admission_binding_matches(
+            &policy_entitlement,
+            &policy_persisted
+        ));
+        policy_entitlement
+            .process_risk_policy
+            .as_mut()
+            .unwrap()
+            .version = "policy-2026-02".into();
+        assert!(!admission_binding_matches(
+            &policy_entitlement,
+            &policy_persisted
+        ));
+        policy_persisted.process_risk_policy = policy_entitlement
+            .process_risk_policy
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .unwrap();
+        assert!(admission_binding_matches(
+            &policy_entitlement,
+            &policy_persisted
+        ));
+
+        let mut changed = Entitlement {
+            scopes: vec!["session:write".into(), "session:create".into()],
+            ..entitlement.clone()
+        };
+        assert!(admission_binding_matches(&changed, &persisted));
+
+        changed.collection_id = Uuid::new_v4();
+        assert!(!admission_binding_matches(&changed, &persisted));
+        changed.collection_id = entitlement.collection_id;
+        changed.upload_deadline += 1;
+        assert!(!admission_binding_matches(&changed, &persisted));
+        changed.upload_deadline = entitlement.upload_deadline;
+        changed.scopes.push("session:revoke".into());
+        assert!(!admission_binding_matches(&changed, &persisted));
+    }
+}

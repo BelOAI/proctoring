@@ -1,0 +1,261 @@
+name: Publish immutable release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      attestations: write
+      artifact-metadata: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.8.17"
+
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Validate release tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check server and contract
+        run: |
+          cargo test --locked --workspace
+          cargo build --locked --release -p proctoring-server
+
+      - name: Validate Helm chart
+        run: |
+          helm lint deploy/chart
+          helm template proctoring deploy/chart --set image.repository=example/proctoring-server --set image.tag=release-check >/dev/null
+
+      - name: Package SDKs, contract, and native sources
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp docs/openapi.yaml dist/openapi.yaml
+          cp docs/model-manifest.json dist/model-manifest.json
+          python scripts/models/verify_manifest.py docs/model-manifest.json
+          npm version "$VERSION" --no-git-tag-version --allow-same-version --prefix sdks/typescript
+          npm ci --prefix sdks/typescript
+          npm pack ./sdks/typescript --pack-destination dist
+          npm version "$VERSION" --no-git-tag-version --allow-same-version --prefix sdks/react-review
+          npm ci --prefix sdks/react-review
+          npm pack ./sdks/react-review --pack-destination dist
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          path = Path("sdks/python/pyproject.toml")
+          source = path.read_text()
+          updated, count = re.subn(
+              r'(?ms)(^\[project\]\s+.*?^version\s*=\s*)"[^"]+"',
+              lambda match: match.group(1) + '"' + os.environ["VERSION"] + '"',
+              source,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not set Python package release version")
+          path.write_text(updated)
+          lock_path = Path("sdks/python/uv.lock")
+          lock_source = lock_path.read_text()
+          lock_updated, lock_count = re.subn(
+              r'(?m)(^name = "beloai-proctoring-sdk"\nversion = ")[^"]+("$)',
+              lambda match: match.group(1) + os.environ["VERSION"] + match.group(2),
+              lock_source,
+              count=1,
+          )
+          if lock_count != 1:
+              raise SystemExit("Could not set Python lockfile release version")
+          lock_path.write_text(lock_updated)
+          PY
+          uv build --directory sdks/python --out-dir dist
+          tar -czf "dist/proctoring-native-sources-$VERSION.tar.gz" \
+            --exclude='*/target' --exclude='*/.build' --exclude='*/node_modules' \
+            --exclude='*/dist' --exclude='*/.venv' --exclude='*/__pycache__' \
+            desktop/native desktop/src-tauri desktop/src desktop/package.json desktop/package-lock.json
+          tar -czf "dist/proctoring-rust-sources-$VERSION.tar.gz" \
+            Cargo.toml Cargo.lock crates services
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish server image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/proctoring-server:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/proctoring-server:${{ github.sha }}
+          provenance: true
+          sbom: true
+
+      - name: Attest server image digest
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-server
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      - name: Package chart pinned to the published image digest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          OWNER: ${{ github.repository_owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          chart_dir="$RUNNER_TEMP/proctoring-chart"
+          cp -R deploy/chart "$chart_dir"
+          python3 scripts/pin-release-chart.py "$chart_dir" "$OWNER" "$IMAGE_DIGEST"
+          CHART_DIR="$chart_dir" helm lint "$chart_dir"
+          CHART_DIR="$chart_dir" helm package "$chart_dir" --version "$VERSION" --app-version "$VERSION" --destination dist
+          helm template proctoring "dist/proctoring-$VERSION.tgz" | grep -F "image: ghcr.io/${OWNER,,}/proctoring-server@$IMAGE_DIGEST"
+
+      - name: Publish OCI chart
+        id: chart
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          output="$(helm push "dist/proctoring-$VERSION.tgz" "oci://ghcr.io/$OWNER/charts" 2>&1)"
+          printf '%s\n' "$output"
+          digest="$(printf '%s\n' "$output" | sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Write compatibility and build manifests
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          owner = os.environ["GITHUB_REPOSITORY"].split("/", 1)[0].lower()
+          digest = os.environ["IMAGE_DIGEST"]
+          chart_digest = os.environ["CHART_DIGEST"]
+          image = f"ghcr.io/{owner}/proctoring-server"
+          compatibility = {
+              "version": version,
+              "api": "/v1",
+              "openapi": "openapi.yaml",
+              "server": {"version": version, "image": image, "digest": digest},
+              "chart": {
+                  "version": version,
+                  "oci": f"oci://ghcr.io/{owner}/charts/proctoring",
+                  "digest": chart_digest,
+              },
+              "sdks": {
+                  "typescript": f"@beloai/proctoring-sdk@{version}",
+                  "python": f"beloai-proctoring-sdk=={version}",
+                  "react-review": f"@beloai/proctoring-review@{version}",
+              },
+              "desktop": {
+                  "status": "source-only",
+                  "packaged_client": False,
+                  "native_sources": "proctoring-native-sources-" + version + ".tar.gz",
+                  "reason": "Native capture source is integrated on selected platforms, but packaged client and OS parity qualification have not passed.",
+              },
+              "models": {
+                  "status": "not-published",
+                  "manifest": "model-manifest.json",
+                  "reason": "Manifest records legacy SHA-256 pins only; licenses, export provenance, redistribution, and target qualification are not approved. No model bytes are bundled.",
+              },
+              "analysis_worker": {
+                  "status": "source-only",
+                  "reason": "Requires an externally issued analyzer/reviewer/retention token and approved local FFmpeg, ffprobe, whisper.cpp runtime, and model; end-to-end analysis is not qualified.",
+              },
+          }
+          Path("dist/compatibility.json").write_text(json.dumps(compatibility, indent=2) + "\n")
+          build = {
+              "version": version,
+              "source_commit": os.environ["GITHUB_SHA"],
+              "container_image": image,
+              "container_digest": digest,
+              "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
+              "chart_digest": chart_digest,
+          }
+          Path("dist/build-manifest.json").write_text(json.dumps(build, indent=2) + "\n")
+          PY
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+      - name: Attest release files
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag

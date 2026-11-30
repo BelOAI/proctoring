@@ -1,0 +1,1042 @@
+import Darwin
+import Foundation
+import CoreMedia
+import CoreGraphics
+import AppKit
+
+/// C ABI bridge used by the Rust Tauri adapter. Strings returned through the
+/// ABI are strdup-owned and must be released with
+/// `proctoring_macos_capture_free_string`.
+final class CaptureEventQueue: @unchecked Sendable {
+    private enum Entry {
+        case json(String)
+        case overflow(UInt64)
+    }
+
+    private let condition = NSCondition()
+    private let capacity: Int
+    private var entries: [Entry] = []
+    private var closed = false
+
+    init(capacity: Int = 256) {
+        self.capacity = max(4, capacity)
+    }
+
+    func push(_ json: String) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed else { return }
+        if entries.count < capacity {
+            entries.append(.json(json))
+        } else if let overflowIndex = entries.firstIndex(where: {
+            if case .overflow = $0 { return true }
+            return false
+        }), case .overflow(let count) = entries[overflowIndex] {
+            entries[overflowIndex] = .overflow(count + 1)
+        } else {
+            // Keep the queue bounded and make loss explicit. The file itself
+            // remains on disk; a later recovery scan can reconcile it.
+            entries.removeLast()
+            entries.append(.overflow(1))
+        }
+        condition.signal()
+    }
+
+    func next(timeoutMilliseconds: UInt32) -> String? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1_000)
+        while entries.isEmpty && !closed {
+            if !condition.wait(until: deadline) { break }
+        }
+        guard !entries.isEmpty else { return nil }
+        switch entries.removeFirst() {
+        case .json(let json):
+            return json
+        case .overflow(let count):
+            return Self.overflowEventJSON(count: count)
+        }
+    }
+
+    func close() {
+        condition.lock()
+        closed = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private static func overflowEventJSON(count: UInt64) -> String {
+        let event: [String: Any] = [
+            "type": "sourceFailure",
+            "sourceId": "native:event-queue",
+            "reason": "native event queue overflow dropped \(count) event(s); finalized files remain on disk and require reconciliation",
+            "preservedTemporaryFile": NSNull(),
+        ]
+        return jsonString(event) ?? "{\"type\":\"sourceFailure\",\"sourceId\":\"native:event-queue\",\"reason\":\"native event queue overflow\",\"preservedTemporaryFile\":null}"
+    }
+}
+
+private struct LiveVideoFrame {
+    let sourceID: String
+    let timestampNanoseconds: UInt64
+    let width: UInt32
+    let height: UInt32
+    let bytesPerRow: UInt32
+    let droppedBefore: UInt64
+    let pixels: Data
+}
+
+/// Latest-frame-wins queue used only while an authorized live publisher is
+/// attached. It is separate from the recorder queue and bounded by both frame
+/// count and bytes; the capture callback never waits for a network consumer.
+private final class LiveVideoFrameQueue: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let capacity = 2
+    private let maximumQueuedBytes = 64 * 1024 * 1024
+    private var enabled = false
+    private var displaySourceID: String?
+    private var frames: [LiveVideoFrame] = []
+    private var queuedBytes = 0
+    private var droppedSinceLastFrame: UInt64 = 0
+
+    func setEnabled(_ value: Bool) {
+        condition.lock()
+        enabled = value
+        if !value {
+            frames.removeAll(keepingCapacity: false)
+            queuedBytes = 0
+            droppedSinceLastFrame = 0
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func selectDisplay(sourceID: String) {
+        condition.lock()
+        displaySourceID = sourceID
+        frames.removeAll(keepingCapacity: false)
+        queuedBytes = 0
+        condition.unlock()
+    }
+
+    func push(_ sample: CaptureSample) {
+        guard sample.source == .display,
+              sample.width > 0, sample.height > 0,
+              sample.width <= 16_384, sample.height <= 16_384,
+              sample.bytesPerRow > 0,
+              sample.payloadByteCount > 0,
+              sample.payloadByteCount <= maximumQueuedBytes else { return }
+        condition.lock()
+        guard enabled, displaySourceID == sample.sourceID else {
+            condition.unlock()
+            return
+        }
+        condition.unlock()
+
+        let pixels = sample.payload
+        guard pixels.count == sample.payloadByteCount else { return }
+        condition.lock()
+        defer { condition.unlock() }
+        guard enabled else { return }
+        while !frames.isEmpty && (frames.count >= capacity || queuedBytes + pixels.count > maximumQueuedBytes) {
+            queuedBytes -= frames.removeFirst().pixels.count
+            if droppedSinceLastFrame < UInt64.max { droppedSinceLastFrame += 1 }
+        }
+        guard pixels.count <= maximumQueuedBytes else { return }
+        let frame = LiveVideoFrame(
+            sourceID: sample.sourceID,
+            timestampNanoseconds: sample.timestampNanoseconds,
+            width: UInt32(sample.width),
+            height: UInt32(sample.height),
+            bytesPerRow: UInt32(sample.bytesPerRow),
+            droppedBefore: droppedSinceLastFrame,
+            pixels: pixels
+        )
+        droppedSinceLastFrame = 0
+        frames.append(frame)
+        queuedBytes += pixels.count
+        condition.signal()
+    }
+
+    func next(timeoutMilliseconds: UInt32) -> LiveVideoFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1_000)
+        while frames.isEmpty && enabled && timeoutMilliseconds > 0 {
+            if !condition.wait(until: deadline) { break }
+        }
+        guard !frames.isEmpty else { return nil }
+        let frame = frames.removeFirst()
+        queuedBytes -= frame.pixels.count
+        return frame
+    }
+}
+
+/// Latest-camera-frame queue used only by the native gaze worker. It samples
+/// at a bounded cadence before copying pixel bytes, so capture callbacks do not
+/// copy every camera frame while analysis is enabled.
+private final class GazeVideoFrameQueue: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let maximumQueuedBytes = 64 * 1024 * 1024
+    private var enabled = false
+    private var intervalNanoseconds: UInt64 = 5_000_000_000
+    private var nextSampleNanoseconds: UInt64 = 0
+    private var frame: LiveVideoFrame?
+    private var droppedSinceLastFrame: UInt64 = 0
+
+    func configure(enabled: Bool, intervalNanoseconds: UInt64) {
+        condition.lock()
+        self.enabled = enabled
+        self.intervalNanoseconds = min(max(intervalNanoseconds, 1_000_000_000), 5_000_000_000)
+        nextSampleNanoseconds = 0
+        frame = nil
+        droppedSinceLastFrame = 0
+        if !enabled {
+            condition.broadcast()
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func push(_ sample: CaptureSample) {
+        guard sample.source == .camera,
+              sample.width > 0, sample.height > 0,
+              sample.width <= 8_192, sample.height <= 8_192,
+              sample.bytesPerRow > 0,
+              sample.payloadByteCount > 0,
+              sample.payloadByteCount <= maximumQueuedBytes else { return }
+        condition.lock()
+        guard enabled, sample.timestampNanoseconds >= nextSampleNanoseconds else {
+            condition.unlock()
+            return
+        }
+        nextSampleNanoseconds = sample.timestampNanoseconds &+ intervalNanoseconds
+        condition.unlock()
+
+        let pixels = sample.payload
+        guard pixels.count == sample.payloadByteCount else { return }
+        condition.lock()
+        defer { condition.unlock() }
+        guard enabled else { return }
+        if frame != nil && droppedSinceLastFrame < UInt64.max { droppedSinceLastFrame += 1 }
+        frame = LiveVideoFrame(
+            sourceID: sample.sourceID,
+            timestampNanoseconds: sample.timestampNanoseconds,
+            width: UInt32(sample.width),
+            height: UInt32(sample.height),
+            bytesPerRow: UInt32(sample.bytesPerRow),
+            droppedBefore: droppedSinceLastFrame,
+            pixels: pixels
+        )
+        droppedSinceLastFrame = 0
+        condition.signal()
+    }
+
+    func next(timeoutMilliseconds: UInt32) -> LiveVideoFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1_000)
+        while frame == nil && enabled && timeoutMilliseconds > 0 {
+            if !condition.wait(until: deadline) { break }
+        }
+        guard enabled, let current = frame else { return nil }
+        frame = nil
+        return current
+    }
+}
+
+/// Bounded display-only OCR sampling. Samples are downscaled while the native
+/// pixel buffer is locked, before any full-resolution pixels are copied.
+private final class OCRVideoFrameQueue: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let maximumSources = 4
+    private let maximumPixels: UInt64 = 2_100_000
+    private var enabled = false
+    private var nextSampleBySource: [String: UInt64] = [:]
+    private var frames: [String: LiveVideoFrame] = [:]
+    private var droppedBySource: [String: UInt64] = [:]
+    private var order: [String] = []
+
+    func configure(enabled: Bool) {
+        condition.lock()
+        self.enabled = enabled
+        if !enabled { condition.broadcast() }
+        condition.unlock()
+    }
+
+    func push(_ sample: CaptureSample) {
+        guard sample.source == .display,
+              sample.width > 0, sample.height > 0,
+              sample.width <= 16_384, sample.height <= 16_384,
+              sample.bytesPerRow > 0 else { return }
+        condition.lock()
+        let allowed = enabled && sample.timestampNanoseconds >= nextSampleBySource[sample.sourceID, default: 0]
+        if allowed {
+            nextSampleBySource[sample.sourceID] = sample.timestampNanoseconds &+ 10_000_000_000
+        }
+        condition.unlock()
+        guard allowed else { return }
+        let bounded = boundedOCRPixels(sample, maximumPixels: maximumPixels)
+
+        condition.lock()
+        defer { condition.unlock() }
+        guard enabled else { return }
+        if frames[sample.sourceID] != nil {
+            droppedBySource[sample.sourceID, default: 0] &+= 1
+        } else {
+            guard frames.count < maximumSources else { return }
+            order.append(sample.sourceID)
+        }
+        frames[sample.sourceID] = LiveVideoFrame(
+            sourceID: sample.sourceID,
+            timestampNanoseconds: sample.timestampNanoseconds,
+            width: bounded?.width ?? UInt32(sample.width),
+            height: bounded?.height ?? UInt32(sample.height),
+            bytesPerRow: bounded?.bytesPerRow ?? 0,
+            droppedBefore: droppedBySource.removeValue(forKey: sample.sourceID) ?? 0,
+            pixels: bounded?.pixels ?? Data()
+        )
+        condition.signal()
+    }
+
+    func next(timeoutMilliseconds: UInt32) -> LiveVideoFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1_000)
+        while frames.isEmpty && enabled && timeoutMilliseconds > 0 {
+            if !condition.wait(until: deadline) { break }
+        }
+        guard let sourceID = order.first, let frame = frames.removeValue(forKey: sourceID) else { return nil }
+        order.removeFirst()
+        return frame
+    }
+}
+
+private func boundedOCRPixels(
+    _ sample: CaptureSample,
+    maximumPixels: UInt64
+) -> (width: UInt32, height: UInt32, bytesPerRow: UInt32, pixels: Data)? {
+    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample.nativeSampleBuffer),
+          CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
+    let width = sample.width
+    let height = sample.height
+    let sourceStride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+    guard width > 0, height > 0, sourceStride >= width * 4,
+          UInt64(width) * UInt64(height) <= 268_435_456 else { return nil }
+    let pixels = UInt64(width) * UInt64(height)
+    let scale = min(1.0, sqrt(Double(maximumPixels) / Double(pixels)))
+    let outputWidth = max(1, Int(Double(width) * scale))
+    let outputHeight = max(1, Int(Double(height) * scale))
+    let outputStride = outputWidth * 4
+    guard outputWidth * outputHeight <= Int(maximumPixels),
+          outputStride * outputHeight <= 16 * 1024 * 1024 else { return nil }
+    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+    var output = Data(count: outputStride * outputHeight)
+    output.withUnsafeMutableBytes { destination in
+        guard let destination = destination.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for y in 0..<outputHeight {
+            let sourceY = min(height - 1, y * height / outputHeight)
+            let sourceRow = base.advanced(by: sourceY * sourceStride)
+            let outputRow = destination.advanced(by: y * outputStride)
+            for x in 0..<outputWidth {
+                let sourceX = min(width - 1, x * width / outputWidth)
+                let sourcePixel = sourceRow.advanced(by: sourceX * 4)
+                let outputPixel = outputRow.advanced(by: x * 4)
+                outputPixel[0] = sourcePixel[0]
+                outputPixel[1] = sourcePixel[1]
+                outputPixel[2] = sourcePixel[2]
+                outputPixel[3] = sourcePixel[3]
+            }
+        }
+    }
+    return (UInt32(outputWidth), UInt32(outputHeight), UInt32(outputStride), output)
+}
+
+private final class OperationCompletion: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var storedError: String?
+
+    func finish(error: String? = nil) {
+        lock.lock()
+        storedError = error
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    func error() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedError
+    }
+}
+
+private final class MacCaptureHandle: @unchecked Sendable {
+    let coordinator: CaptureCoordinator
+    let recorder: SegmentRecorder
+    let eventQueue: CaptureEventQueue
+    let liveFrameQueue: LiveVideoFrameQueue
+    let gazeFrameQueue: GazeVideoFrameQueue
+    let ocrFrameQueue: OCRVideoFrameQueue
+    private let originNanoseconds: UInt64
+    private var inputActivityMonitor: InputActivityMonitor?
+
+    private let lifecycleLock = NSLock()
+    private let stateLock = NSLock()
+    private let workerFinished = DispatchSemaphore(value: 0)
+    private var started = false
+    private var captureStopped = false
+    private var stopped = false
+
+    init(sessionID: UUID, outputDirectory: URL, originNanoseconds: UInt64) throws {
+        eventQueue = CaptureEventQueue()
+        liveFrameQueue = LiveVideoFrameQueue()
+        gazeFrameQueue = GazeVideoFrameQueue()
+        ocrFrameQueue = OCRVideoFrameQueue()
+        self.originNanoseconds = originNanoseconds
+        coordinator = CaptureCoordinator()
+        let outputEvents = eventQueue
+        recorder = try SegmentRecorder(
+            sessionID: sessionID,
+            originNanoseconds: originNanoseconds,
+            outputDirectory: outputDirectory,
+            onEvent: { event in
+                if let json = captureEventJSON(event) { outputEvents.push(json) }
+            }
+        )
+    }
+
+    func start(sourceIDs: [String]) throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard !started, !stopped else { throw CaptureFFIError.lifecycle("capture can only be started once") }
+        let selection = try CaptureSelection(sourceIDs: sourceIDs)
+        let completion = OperationCompletion()
+        let coordinator = self.coordinator
+        liveFrameQueue.selectDisplay(sourceID: "display:\(selection.displayIDs[0])")
+        Task.detached {
+            do {
+                try await coordinator.start(
+                    displayIDs: selection.displayIDs,
+                    cameraUniqueID: selection.cameraUniqueID,
+                    microphoneUniqueID: selection.microphoneUniqueID
+                )
+                completion.finish()
+            } catch {
+                await coordinator.stop()
+                completion.finish(error: error.localizedDescription)
+            }
+        }
+        completion.semaphore.wait()
+        if let error = completion.error() { throw CaptureFFIError.native(error) }
+        ocrFrameQueue.configure(enabled: true)
+        stateLock.lock()
+        started = true
+        stateLock.unlock()
+        let outputEvents = eventQueue
+        let monitor = InputActivityMonitor(originNanoseconds: originNanoseconds) { json in
+            outputEvents.push(json)
+        }
+        inputActivityMonitor = monitor
+        monitor.start()
+        DispatchQueue(label: "by.beloai.proctoring.capture-segment-consumer", qos: .userInitiated)
+            .async { [self] in consumeCaptureEvents() }
+    }
+
+    func nextEvent(timeoutMilliseconds: UInt32) -> String? {
+        eventQueue.next(timeoutMilliseconds: timeoutMilliseconds)
+    }
+
+    func stop() throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            return
+        }
+        let wasStarted = started
+        stateLock.unlock()
+        guard wasStarted else {
+            stateLock.lock()
+            stopped = true
+            stateLock.unlock()
+            eventQueue.close()
+            return
+        }
+
+        let completion = OperationCompletion()
+        let coordinator = self.coordinator
+        inputActivityMonitor?.stop()
+        inputActivityMonitor = nil
+        Task.detached {
+            await coordinator.stop()
+            completion.finish()
+        }
+        completion.semaphore.wait()
+        stateLock.lock()
+        captureStopped = true
+        stateLock.unlock()
+        workerFinished.wait()
+        ocrFrameQueue.configure(enabled: false)
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
+    }
+
+    private func consumeCaptureEvents() {
+        while true {
+            if let event = coordinator.nextEvent(timeout: 0.25) {
+                if case .sample(let sample) = event {
+                    liveFrameQueue.push(sample)
+                    gazeFrameQueue.push(sample)
+                    ocrFrameQueue.push(sample)
+                }
+                recorder.consume(event)
+                continue
+            }
+            stateLock.lock()
+            let shouldFinish = captureStopped
+            stateLock.unlock()
+            if shouldFinish { break }
+        }
+        recorder.stop()
+        eventQueue.close()
+        workerFinished.signal()
+    }
+}
+
+private struct CaptureSelection {
+    let displayIDs: [UInt32]
+    let cameraUniqueID: String
+    let microphoneUniqueID: String
+
+    init(sourceIDs: [String]) throws {
+        var displays: [UInt32] = []
+        var cameras: [String] = []
+        var microphones: [String] = []
+        for sourceID in Set(sourceIDs) {
+            if sourceID.hasPrefix("display:"),
+               let displayID = UInt32(sourceID.dropFirst("display:".count)) {
+                displays.append(displayID)
+            } else if sourceID.hasPrefix("camera:") {
+                cameras.append(String(sourceID.dropFirst("camera:".count)))
+            } else if sourceID.hasPrefix("microphone:") {
+                microphones.append(String(sourceID.dropFirst("microphone:".count)))
+            } else if sourceID == "systemAudio:auto" {
+                // ScreenCaptureKit captures system audio from the lowest
+                // selected display; it does not accept a separate device ID.
+            } else {
+                throw CaptureFFIError.selection("unsupported source identifier: \(sourceID)")
+            }
+        }
+        guard !displays.isEmpty else { throw CaptureFFIError.selection("at least one display source is required") }
+        guard cameras.count == 1 else { throw CaptureFFIError.selection("select exactly one camera source") }
+        guard microphones.count == 1 else { throw CaptureFFIError.selection("select exactly one microphone source") }
+        displayIDs = displays.sorted()
+        cameraUniqueID = cameras[0]
+        microphoneUniqueID = microphones[0]
+    }
+}
+
+private enum CaptureFFIError: Error, LocalizedError {
+    case invalidArgument(String)
+    case selection(String)
+    case lifecycle(String)
+    case native(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidArgument(let message), .selection(let message), .lifecycle(let message), .native(let message):
+            return message
+        }
+    }
+}
+
+func captureEventJSON(_ event: SegmentRecorderEvent) -> String? {
+    switch event {
+    case .finalized(let segment):
+        return jsonString([
+            "type": "segmentFinalized",
+            "objectId": segment.objectID.uuidString.lowercased(),
+            "sourceId": segment.sourceID,
+            "segmentIndex": segment.segmentIndex,
+            "startedAtMs": segment.startedAtMs,
+            "endedAtMs": segment.endedAtMs,
+            "contentType": segment.contentType,
+            "path": segment.url.path,
+            "sizeBytes": segment.sizeBytes,
+        ])
+    case .coverageGap(let gap):
+        return jsonString([
+            "type": "coverageGap",
+            "sourceId": gap.sourceID,
+            "startedAtMs": gap.startedAtMs,
+            "endedAtMs": gap.endedAtMs,
+            "reason": gap.reason,
+        ])
+    case .sourceFailure(let sourceID, let reason, let temporaryFile):
+        return jsonString([
+            "type": "sourceFailure",
+            "sourceId": sourceID,
+            "reason": reason,
+            "preservedTemporaryFile": temporaryFile?.path as Any? ?? NSNull(),
+        ])
+    }
+}
+
+private func jsonString(_ object: Any) -> String? {
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+          let string = String(data: data, encoding: .utf8) else { return nil }
+    return string
+}
+
+private func strdupUTF8(_ string: String) -> UnsafeMutablePointer<CChar>? {
+    string.withCString { strdup($0) }
+}
+
+private func setError(_ message: String, output: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) {
+    output?.pointee = strdupUTF8(message)
+}
+
+private func withCStringArgument<T>(
+    _ pointer: UnsafePointer<CChar>?,
+    name: String,
+    body: (String) throws -> T
+) throws -> T {
+    guard let pointer else { throw CaptureFFIError.invalidArgument("\(name) is null") }
+    return try body(String(cString: pointer))
+}
+
+@_cdecl("proctoring_macos_capture_enumerate")
+public func proctoring_macos_capture_enumerate(
+    _ resultJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let resultJSON else {
+        setError("result output pointer is null", output: errorMessage)
+        return -1
+    }
+    resultJSON.pointee = nil
+    errorMessage?.pointee = nil
+    let completion = OperationCompletion()
+    let result = NativeResultBox()
+    Task.detached {
+        do {
+            let identifiers = try await CaptureCoordinator.enumerateSources()
+            let sources: [[String: String]] = identifiers.compactMap { identifier in
+                let kind: String
+                if identifier.hasPrefix("display:") { kind = "display" }
+                else if identifier.hasPrefix("camera:") { kind = "camera" }
+                else if identifier.hasPrefix("microphone:") { kind = "microphone" }
+                else { return nil }
+                return ["id": identifier, "label": identifier, "kind": kind]
+            }
+            let includesDisplay = sources.contains { $0["kind"] == "display" }
+            var completeSources = sources
+            if includesDisplay {
+                completeSources.append([
+                    "id": "systemAudio:auto",
+                    "label": "System audio (captured from the lowest selected display)",
+                    "kind": "systemAudio",
+                ])
+            }
+            result.set(jsonString(completeSources), error: nil)
+        } catch {
+            result.set(nil, error: error.localizedDescription)
+        }
+        completion.finish()
+    }
+    completion.semaphore.wait()
+    if let error = result.error {
+        setError(error, output: errorMessage)
+        return -1
+    }
+    guard let json = result.value, let duplicated = strdupUTF8(json) else {
+        setError("could not encode native source inventory", output: errorMessage)
+        return -1
+    }
+    resultJSON.pointee = duplicated
+    return 0
+}
+
+@_cdecl("proctoring_macos_capture_create")
+public func proctoring_macos_capture_create(
+    _ sessionID: UnsafePointer<CChar>?,
+    _ outputDirectory: UnsafePointer<CChar>?,
+    _ originNanoseconds: UInt64,
+    _ handleOutput: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let handleOutput else {
+        setError("handle output pointer is null", output: errorMessage)
+        return -1
+    }
+    handleOutput.pointee = nil
+    errorMessage?.pointee = nil
+    do {
+        let sessionText = try withCStringArgument(sessionID, name: "session ID") { $0 }
+        let directoryText = try withCStringArgument(outputDirectory, name: "output directory") { $0 }
+        guard let uuid = UUID(uuidString: sessionText) else {
+            throw CaptureFFIError.invalidArgument("session ID is not a UUID")
+        }
+        let handle = try MacCaptureHandle(
+            sessionID: uuid,
+            outputDirectory: URL(fileURLWithPath: directoryText, isDirectory: true),
+            originNanoseconds: originNanoseconds
+        )
+        handleOutput.pointee = Unmanaged.passRetained(handle).toOpaque()
+        return 0
+    } catch {
+        setError(error.localizedDescription, output: errorMessage)
+        return -1
+    }
+}
+
+@_cdecl("proctoring_macos_capture_start")
+public func proctoring_macos_capture_start(
+    _ handlePointer: UnsafeMutableRawPointer?,
+    _ sourceIDsJSON: UnsafePointer<CChar>?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    errorMessage?.pointee = nil
+    do {
+        guard let handlePointer else { throw CaptureFFIError.invalidArgument("capture handle is null") }
+        let json = try withCStringArgument(sourceIDsJSON, name: "source selection") { $0 }
+        let sourceIDs = try JSONDecoder().decode([String].self, from: Data(json.utf8))
+        try Unmanaged<MacCaptureHandle>.fromOpaque(handlePointer).takeUnretainedValue().start(sourceIDs: sourceIDs)
+        return 0
+    } catch {
+        setError(error.localizedDescription, output: errorMessage)
+        return -1
+    }
+}
+
+@_cdecl("proctoring_macos_capture_next_event")
+public func proctoring_macos_capture_next_event(
+    _ handlePointer: UnsafeMutableRawPointer?,
+    _ timeoutMilliseconds: UInt32,
+    _ eventJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let eventJSON else {
+        setError("event output pointer is null", output: errorMessage)
+        return -1
+    }
+    eventJSON.pointee = nil
+    errorMessage?.pointee = nil
+    guard let handlePointer else {
+        setError("capture handle is null", output: errorMessage)
+        return -1
+    }
+    let handle = Unmanaged<MacCaptureHandle>.fromOpaque(handlePointer).takeUnretainedValue()
+    guard let event = handle.nextEvent(timeoutMilliseconds: timeoutMilliseconds) else { return 0 }
+    guard let duplicated = strdupUTF8(event) else {
+        setError("could not allocate event JSON", output: errorMessage)
+        return -1
+    }
+    eventJSON.pointee = duplicated
+    return 1
+}
+
+@_cdecl("proctoring_macos_capture_set_live_frames")
+public func proctoring_macos_capture_set_live_frames(
+    _ handle: UnsafeMutableRawPointer?,
+    _ enabled: Int32
+) -> Int32 {
+    guard let handle else { return -1 }
+    Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+        .liveFrameQueue.setEnabled(enabled != 0)
+    return 0
+}
+
+@_cdecl("proctoring_macos_capture_next_live_frame")
+public func proctoring_macos_capture_next_live_frame(
+    _ handle: UnsafeMutableRawPointer?,
+    _ timeoutMilliseconds: UInt32,
+    _ sourceID: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ timestampNanoseconds: UnsafeMutablePointer<UInt64>?,
+    _ width: UnsafeMutablePointer<UInt32>?,
+    _ height: UnsafeMutablePointer<UInt32>?,
+    _ bytesPerRow: UnsafeMutablePointer<UInt32>?,
+    _ droppedBefore: UnsafeMutablePointer<UInt64>?,
+    _ pixels: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ pixelCount: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let handle, let sourceID, let timestampNanoseconds, let width, let height,
+          let bytesPerRow, let droppedBefore, let pixels, let pixelCount else { return -1 }
+    sourceID.pointee = nil
+    pixels.pointee = nil
+    pixelCount.pointee = 0
+    let capture = Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+    guard let frame = capture.liveFrameQueue.next(timeoutMilliseconds: timeoutMilliseconds) else {
+        return 0
+    }
+    guard frame.pixels.count <= 64 * 1024 * 1024,
+          let source = strdupUTF8(frame.sourceID) else { return -1 }
+    guard let storage = malloc(frame.pixels.count)?.assumingMemoryBound(to: UInt8.self) else {
+        free(source)
+        return -1
+    }
+    frame.pixels.copyBytes(to: storage, count: frame.pixels.count)
+    sourceID.pointee = source
+    timestampNanoseconds.pointee = frame.timestampNanoseconds
+    width.pointee = frame.width
+    height.pointee = frame.height
+    bytesPerRow.pointee = frame.bytesPerRow
+    droppedBefore.pointee = frame.droppedBefore
+    pixels.pointee = storage
+    pixelCount.pointee = frame.pixels.count
+    return 1
+}
+
+@_cdecl("proctoring_macos_capture_free_live_pixels")
+public func proctoring_macos_capture_free_live_pixels(_ pixels: UnsafeMutablePointer<UInt8>?) {
+    if let pixels { free(pixels) }
+}
+
+@_cdecl("proctoring_macos_capture_set_gaze_analysis")
+public func proctoring_macos_capture_set_gaze_analysis(
+    _ handle: UnsafeMutableRawPointer?,
+    _ enabled: Int32,
+    _ sampleIntervalMilliseconds: UInt32
+) -> Int32 {
+    guard let handle else { return -1 }
+    Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+        .gazeFrameQueue.configure(
+            enabled: enabled != 0,
+            intervalNanoseconds: UInt64(sampleIntervalMilliseconds) * 1_000_000
+        )
+    return 0
+}
+
+@_cdecl("proctoring_macos_capture_next_gaze_frame")
+public func proctoring_macos_capture_next_gaze_frame(
+    _ handle: UnsafeMutableRawPointer?,
+    _ timeoutMilliseconds: UInt32,
+    _ sourceID: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ timestampNanoseconds: UnsafeMutablePointer<UInt64>?,
+    _ width: UnsafeMutablePointer<UInt32>?,
+    _ height: UnsafeMutablePointer<UInt32>?,
+    _ bytesPerRow: UnsafeMutablePointer<UInt32>?,
+    _ droppedBefore: UnsafeMutablePointer<UInt64>?,
+    _ pixels: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ pixelCount: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let handle, let sourceID, let timestampNanoseconds, let width, let height,
+          let bytesPerRow, let droppedBefore, let pixels, let pixelCount else { return -1 }
+    sourceID.pointee = nil
+    pixels.pointee = nil
+    pixelCount.pointee = 0
+    let capture = Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+    guard let frame = capture.gazeFrameQueue.next(timeoutMilliseconds: timeoutMilliseconds) else {
+        return 0
+    }
+    guard frame.pixels.count <= 64 * 1024 * 1024,
+          let source = strdupUTF8(frame.sourceID) else { return -1 }
+    guard let storage = malloc(frame.pixels.count)?.assumingMemoryBound(to: UInt8.self) else {
+        free(source)
+        return -1
+    }
+    frame.pixels.copyBytes(to: storage, count: frame.pixels.count)
+    sourceID.pointee = source
+    timestampNanoseconds.pointee = frame.timestampNanoseconds
+    width.pointee = frame.width
+    height.pointee = frame.height
+    bytesPerRow.pointee = frame.bytesPerRow
+    droppedBefore.pointee = frame.droppedBefore
+    pixels.pointee = storage
+    pixelCount.pointee = frame.pixels.count
+    return 1
+}
+
+@_cdecl("proctoring_macos_capture_free_gaze_pixels")
+public func proctoring_macos_capture_free_gaze_pixels(_ pixels: UnsafeMutablePointer<UInt8>?) {
+    if let pixels { free(pixels) }
+}
+
+@_cdecl("proctoring_macos_capture_next_ocr_frame")
+public func proctoring_macos_capture_next_ocr_frame(
+    _ handle: UnsafeMutableRawPointer?,
+    _ timeoutMilliseconds: UInt32,
+    _ sourceID: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ timestampNanoseconds: UnsafeMutablePointer<UInt64>?,
+    _ width: UnsafeMutablePointer<UInt32>?,
+    _ height: UnsafeMutablePointer<UInt32>?,
+    _ bytesPerRow: UnsafeMutablePointer<UInt32>?,
+    _ droppedBefore: UnsafeMutablePointer<UInt64>?,
+    _ pixels: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ pixelCount: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    guard let handle, let sourceID, let timestampNanoseconds, let width, let height,
+          let bytesPerRow, let droppedBefore, let pixels, let pixelCount else { return -1 }
+    sourceID.pointee = nil
+    pixels.pointee = nil
+    pixelCount.pointee = 0
+    let capture = Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+    guard let frame = capture.ocrFrameQueue.next(timeoutMilliseconds: timeoutMilliseconds) else { return 0 }
+    guard frame.pixels.count <= 16 * 1024 * 1024,
+          let source = strdupUTF8(frame.sourceID) else { return -1 }
+    let storage: UnsafeMutablePointer<UInt8>?
+    if frame.pixels.isEmpty {
+        storage = nil
+    } else {
+        guard let allocated = malloc(frame.pixels.count)?.assumingMemoryBound(to: UInt8.self) else {
+            free(source)
+            return -1
+        }
+        frame.pixels.copyBytes(to: allocated, count: frame.pixels.count)
+        storage = allocated
+    }
+    sourceID.pointee = source
+    timestampNanoseconds.pointee = frame.timestampNanoseconds
+    width.pointee = frame.width
+    height.pointee = frame.height
+    bytesPerRow.pointee = frame.bytesPerRow
+    droppedBefore.pointee = frame.droppedBefore
+    pixels.pointee = storage
+    pixelCount.pointee = frame.pixels.count
+    return 1
+}
+
+@_cdecl("proctoring_macos_capture_free_ocr_pixels")
+public func proctoring_macos_capture_free_ocr_pixels(_ pixels: UnsafeMutablePointer<UInt8>?) {
+    if let pixels { free(pixels) }
+}
+
+@_cdecl("proctoring_macos_capture_display_bounds")
+public func proctoring_macos_capture_display_bounds(
+    _ displayID: UInt32,
+    _ x: UnsafeMutablePointer<Int32>?,
+    _ y: UnsafeMutablePointer<Int32>?,
+    _ width: UnsafeMutablePointer<UInt32>?,
+    _ height: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard let x, let y, let width, let height,
+          CGDisplayIsOnline(displayID) != 0 else { return -1 }
+    let bounds = CGDisplayBounds(displayID)
+    guard bounds.width > 0, bounds.height > 0,
+          bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+          bounds.width.isFinite, bounds.height.isFinite else { return -1 }
+    x.pointee = Int32(bounds.origin.x.rounded(.down))
+    y.pointee = Int32(bounds.origin.y.rounded(.down))
+    width.pointee = UInt32(bounds.width.rounded(.up))
+    height.pointee = UInt32(bounds.height.rounded(.up))
+    return 0
+}
+
+@_cdecl("proctoring_macos_capture_stop")
+public func proctoring_macos_capture_stop(
+    _ handlePointer: UnsafeMutableRawPointer?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    errorMessage?.pointee = nil
+    guard let handlePointer else {
+        setError("capture handle is null", output: errorMessage)
+        return -1
+    }
+    do {
+        try Unmanaged<MacCaptureHandle>.fromOpaque(handlePointer).takeUnretainedValue().stop()
+        return 0
+    } catch {
+        setError(error.localizedDescription, output: errorMessage)
+        return -1
+    }
+}
+
+@_cdecl("proctoring_macos_capture_destroy")
+public func proctoring_macos_capture_destroy(_ handlePointer: UnsafeMutableRawPointer?) {
+    guard let handlePointer else { return }
+    let handle = Unmanaged<MacCaptureHandle>.fromOpaque(handlePointer).takeRetainedValue()
+    try? handle.stop()
+}
+
+@_cdecl("proctoring_macos_capture_free_string")
+public func proctoring_macos_capture_free_string(_ value: UnsafeMutablePointer<CChar>?) {
+    guard let value else { return }
+    free(value)
+}
+
+/// Returns the CoreMedia host clock used by ScreenCaptureKit and
+/// AVFoundation sample timestamps. Rust must take this once per session and
+/// pass the same origin to create().
+@_cdecl("proctoring_macos_capture_host_time_nanoseconds")
+public func proctoring_macos_capture_host_time_nanoseconds() -> UInt64 {
+    let time = CMClockGetTime(CMClockGetHostTimeClock())
+    guard time.isValid, time.isNumeric else { return 0 }
+    let nanoseconds = CMTimeConvertScale(time, timescale: 1_000_000_000, method: .default).value
+    return nanoseconds > 0 ? UInt64(nanoseconds) : 0
+}
+
+private final class NativeResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedValue: String?
+    private var storedError: String?
+
+    var value: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedValue
+    }
+
+    var error: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedError
+    }
+
+    func set(_ value: String?, error: String?) {
+        lock.lock()
+        storedValue = value
+        storedError = error
+        lock.unlock()
+    }
+}
+
+
+/// Best-effort public-API snapshot of Launch Services applications. This omits
+/// background and non-GUI processes by design, so `partial` is always true.
+@_cdecl("proctoring_macos_process_snapshot")
+public func proctoring_macos_process_snapshot(
+    _ resultJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ errorMessage: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    resultJSON?.pointee = nil
+    errorMessage?.pointee = nil
+    guard let resultJSON else {
+        setError("process snapshot output pointer is null", output: errorMessage)
+        return -1
+    }
+    let applications = NSWorkspace.shared.runningApplications
+    var names: [String] = []
+    var incomplete = applications.count > 512
+    for application in applications.prefix(512) {
+        guard let name = application.executableURL?.lastPathComponent,
+              !name.isEmpty,
+              !name.contains("/") else {
+            incomplete = true
+            continue
+        }
+        names.append(name)
+    }
+    let payload: [String: Any] = [
+        "names": Array(Set(names)).sorted(),
+        "partial": true, // Launch Services omits background/non-GUI processes.
+        "incomplete": incomplete,
+    ]
+    do {
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        guard let json = String(data: data, encoding: .utf8),
+              let allocated = strdup(json) else {
+            setError("could not allocate process snapshot JSON", output: errorMessage)
+            return -1
+        }
+        resultJSON.pointee = allocated
+        return 0
+    } catch {
+        setError("could not encode process snapshot JSON", output: errorMessage)
+        return -1
+    }
+}
