@@ -241,24 +241,6 @@ impl VideoInfoRaw {
         VideoFormat::from_raw(self.0.format)
     }
 
-    pub fn set_flags(&mut self, flags: VideoFlags) {
-        #[cfg(spa_video_raw_has_flags)]
-        self.0.flags = flags.bits();
-        #[cfg(not(spa_video_raw_has_flags))]
-        let _ = flags;
-    }
-
-    pub fn flags(self) -> VideoFlags {
-        #[cfg(spa_video_raw_has_flags)]
-        {
-            VideoFlags::from_bits_retain(self.0.flags)
-        }
-        #[cfg(not(spa_video_raw_has_flags))]
-        {
-            VideoFlags::empty()
-        }
-    }
-
     pub fn set_modifier(&mut self, modifier: u64) {
         self.0.modifier = modifier as _;
     }
@@ -385,6 +367,26 @@ impl VideoInfoRaw {
     /// Get the raw [`spa_sys::spa_video_info_raw`] representing this `VideoInfoRaw`.
     pub fn as_raw(&self) -> spa_sys::spa_video_info_raw {
         self.0
+    }
+}
+
+#[cfg(spa_video_raw_has_flags)]
+impl VideoInfoRaw {
+    pub fn set_flags(&mut self, flags: VideoFlags) {
+        self.0.flags = flags.bits();
+    }
+
+    pub fn flags(self) -> VideoFlags {
+        VideoFlags::from_bits_retain(self.0.flags)
+    }
+}
+
+#[cfg(not(spa_video_raw_has_flags))]
+impl VideoInfoRaw {
+    pub fn set_flags(&mut self, _flags: VideoFlags) {}
+
+    pub fn flags(self) -> VideoFlags {
+        VideoFlags::empty()
     }
 }
 

@@ -12,12 +12,18 @@ fn main() {
     // `spa_video_info_raw.flags` was added after the SPA version shipped by
     // Ubuntu 22.04. Probe the actual headers instead of inferring the C struct
     // layout from the distro release or PipeWire runtime version.
-    if cc::Build::new()
+    let mut probe = cc::Build::new();
+    probe
         .file("compat/video_raw_flags.c")
-        .includes(libs.all_include_paths())
-        .try_compile("spa-video-raw-flags-probe")
-        .is_ok()
-    {
+        .includes(libs.all_include_paths());
+    let has_video_flags = probe
+        .get_compiler()
+        .to_command()
+        .arg("-fsyntax-only")
+        .arg("compat/video_raw_flags.c")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if has_video_flags {
         println!("cargo:rustc-cfg=spa_video_raw_has_flags");
     }
 
