@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import sys
@@ -42,7 +43,9 @@ def main() -> int:
                         print(f"Could not search {root}: {error}", file=sys.stderr)
         return 1
     try:
-        with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as connection:
+        with contextlib.closing(
+            sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+        ) as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
             tables = {
                 row[0]
