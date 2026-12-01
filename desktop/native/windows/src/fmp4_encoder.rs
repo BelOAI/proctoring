@@ -5,11 +5,11 @@
 use std::{fs::OpenOptions, marker::PhantomData, path::Path, ptr, rc::Rc};
 use thiserror::Error;
 use windows::{
-    core::{Interface, HSTRING},
     Win32::{
         Media::MediaFoundation::*,
-        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
     },
+    core::{HSTRING, Interface},
 };
 
 const HNS_PER_SECOND: i64 = 10_000_000;
@@ -158,12 +158,12 @@ impl Fmp4Encoder {
                 }
             }
 
-            let url = file_url(path)?;
+            let output_path = file_path(path)?;
             let byte_stream = MFCreateFile(
                 MF_ACCESSMODE_READWRITE,
                 MF_OPENMODE_RESET_IF_EXIST,
                 MF_FILEFLAGS_NONE,
-                &url,
+                &output_path,
             )?;
             let (video_type, audio_type) = match track {
                 Track::Video { .. } => (Some(&output_type), None),
@@ -299,41 +299,32 @@ fn pack_ratio(numerator: u32, denominator: u32) -> u64 {
     ((numerator as u64) << 32) | denominator as u64
 }
 
-fn file_url(path: &Path) -> Result<HSTRING, Fmp4EncoderError> {
-    let canonical = path.canonicalize()?.to_string_lossy().replace('\\', "/");
-    Ok(file_url_from_canonical(&canonical))
+fn file_path(path: &Path) -> Result<HSTRING, Fmp4EncoderError> {
+    let canonical = path.canonicalize()?.to_string_lossy().into_owned();
+    Ok(HSTRING::from(file_path_from_canonical(&canonical)))
 }
 
-fn file_url_from_canonical(canonical: &str) -> HSTRING {
+fn file_path_from_canonical(canonical: &str) -> String {
     // `canonicalize` on Windows may return an extended-length `\\?\` path,
-    // which is a filesystem namespace rather than a valid file URL path.
+    // which Media Foundation's file byte stream does not accept as a path.
     let canonical = if let Some(unc) = canonical.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
+        format!(r"\\{unc}")
+    } else if let Some(unc) = canonical.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
     } else if let Some(local) = canonical.strip_prefix("//?/") {
+        local.to_owned()
+    } else if let Some(local) = canonical.strip_prefix(r"\\?\") {
         local.to_owned()
     } else {
         canonical.to_owned()
     };
-    let mut url = if canonical.starts_with("//") {
-        String::from("file:")
-    } else {
-        String::from("file:///")
-    };
-    for byte in canonical.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
-            url.push(byte as char);
-        } else {
-            use std::fmt::Write as _;
-            write!(&mut url, "%{byte:02X}").expect("writing to String cannot fail");
-        }
-    }
-    HSTRING::from(url)
+    canonical
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proctoring_contracts::fmp4::{validate, TrackKind};
+    use proctoring_contracts::fmp4::{TrackKind, validate};
     use std::{
         fs,
         io::Read,
@@ -361,18 +352,22 @@ mod tests {
     }
 
     #[test]
-    fn canonical_windows_paths_become_valid_file_urls() {
+    fn canonical_windows_paths_become_media_foundation_file_paths() {
         assert_eq!(
-            file_url_from_canonical("C:/Users/Exam User/capture.mp4").to_string_lossy(),
-            "file:///C:/Users/Exam%20User/capture.mp4"
+            file_path_from_canonical(r"C:\Users\Exam User\capture.mp4"),
+            r"C:\Users\Exam User\capture.mp4"
         );
         assert_eq!(
-            file_url_from_canonical("//?/C:/capture.mp4").to_string_lossy(),
-            "file:///C:/capture.mp4"
+            file_path_from_canonical(r"\\?\C:\capture.mp4"),
+            r"C:\capture.mp4"
         );
         assert_eq!(
-            file_url_from_canonical("//?/UNC/server/share/capture.mp4").to_string_lossy(),
-            "file://server/share/capture.mp4"
+            file_path_from_canonical(r"\\?\UNC\server\share\capture.mp4"),
+            r"\\server\share\capture.mp4"
+        );
+        assert_eq!(
+            file_path_from_canonical(r"\\server\share\capture.mp4"),
+            r"\\server\share\capture.mp4"
         );
     }
 
