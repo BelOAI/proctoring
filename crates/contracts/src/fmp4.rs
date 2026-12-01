@@ -547,11 +547,27 @@ fn scan(data: &[u8], kind: TrackKind, recover: bool) -> Result<ScanResult> {
     if ftyp.kind != b"ftyp" || ftyp.body.len() < 8 {
         return Err("invalid file type box");
     }
+    let mut saw_pdin = false;
     let moov = loop {
         let item = top.next().ok_or("missing initialization box")??;
         match item.kind {
             b"moov" => break item,
             b"free" | b"skip" | b"wide" => continue,
+            b"pdin" => {
+                if saw_pdin {
+                    return Err("duplicate progressive-download box");
+                }
+                validate_pdin(item.body)?;
+                saw_pdin = true;
+            }
+            b"uuid" => {
+                // Extended-type boxes carry a 16-byte user type after the
+                // ordinary (or extended-size) box header. Their payload is
+                // opaque to this media profile, but the type must be present.
+                if item.body.len() < 16 {
+                    return Err("truncated extended-type box");
+                }
+            }
             _ => return Err("unexpected data before initialization"),
         }
     };
@@ -627,6 +643,14 @@ fn scan(data: &[u8], kind: TrackKind, recover: bool) -> Result<ScanResult> {
             aac_sample_rate: track.aac_sample_rate,
         },
     })
+}
+
+fn validate_pdin(body: &[u8]) -> Result<()> {
+    let header = word(body, 0)?;
+    if header >> 24 != 0 || header & 0x00ff_ffff != 0 || (body.len() - 4) % 8 != 0 {
+        return Err("invalid progressive-download box");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -707,6 +731,50 @@ mod tests {
         assert_eq!(
             inspect(&bytes, TrackKind::Video),
             Err("decode-time box has unsupported flags")
+        );
+    }
+
+    fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [size.to_be_bytes().as_slice(), kind, body].concat()
+    }
+
+    fn insert_after_file_type(data: &[u8], inserted: &[u8]) -> Vec<u8> {
+        let ftyp = boxes(data, 0).next().unwrap().unwrap();
+        let insertion_point = ftyp.offset + ftyp.header + ftyp.body.len();
+        let mut output = Vec::with_capacity(data.len() + inserted.len());
+        output.extend_from_slice(&data[..insertion_point]);
+        output.extend_from_slice(inserted);
+        output.extend_from_slice(&data[insertion_point..]);
+        output
+    }
+
+    #[test]
+    fn accepts_pdin_and_extended_type_boxes_before_movie_metadata() {
+        let pdin = box_bytes(b"pdin", &[0, 0, 0, 0, 0, 0, 0x13, 0x88, 0, 0, 0, 0x64]);
+        let mut uuid_body = [0xA5; 20];
+        uuid_body[..16].copy_from_slice(b"fmp4-test-uuid!!");
+        let uuid = box_bytes(b"uuid", &uuid_body);
+        let mut prefix = pdin;
+        prefix.extend_from_slice(&uuid);
+        let bytes = insert_after_file_type(VIDEO, &prefix);
+        assert_eq!(validate(&bytes, TrackKind::Video), Ok(()));
+    }
+
+    #[test]
+    fn rejects_malformed_optional_boxes_before_movie_metadata() {
+        let malformed_pdin = box_bytes(b"pdin", &[0, 0, 0, 0, 0, 0, 0, 1]);
+        let bytes = insert_after_file_type(VIDEO, &malformed_pdin);
+        assert_eq!(
+            validate(&bytes, TrackKind::Video),
+            Err("invalid progressive-download box")
+        );
+
+        let truncated_uuid = box_bytes(b"uuid", &[0; 15]);
+        let bytes = insert_after_file_type(VIDEO, &truncated_uuid);
+        assert_eq!(
+            validate(&bytes, TrackKind::Video),
+            Err("truncated extended-type box")
         );
     }
 
