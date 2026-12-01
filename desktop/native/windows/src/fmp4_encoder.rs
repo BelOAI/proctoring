@@ -180,7 +180,10 @@ impl Fmp4Encoder {
             attributes.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1)?;
 
             let writer = MFCreateSinkWriterFromMediaSink(&sink, None)?;
-            let stream = writer.AddStream(&output_type)?;
+            // MFCreateFMPEG4MediaSink already creates this fixed stream. The
+            // sink writer exposes it as stream 0; AddStream would create a
+            // second track in the same MP4.
+            let stream = 0;
             writer.SetInputMediaType(stream, &input_type, None)?;
             let mut codec_headers_set = update_sink_codec_headers(&writer, &sink, stream, track)?;
             writer.BeginWriting()?;
