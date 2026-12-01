@@ -8,7 +8,9 @@ COPY services/analysis-worker ./services/analysis-worker
 RUN cargo build --locked --release -p proctoring-server
 
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 proctoring
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 proctoring
 COPY --from=build /src/target/release/proctoring-server /usr/local/bin/proctoring-server
 USER 10001
 EXPOSE 8080
