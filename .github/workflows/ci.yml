@@ -161,6 +161,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          # ffmpeg-sys-next 6.1's bindgen output is opaque with libclang 22.
+          # Keep Clang 22 as CC/CXX for LiveKit, but use Ubuntu's distro
+          # libclang for FFmpeg bindings (18 on 24.04, 14 on 22.04).
+          if [[ -d /usr/lib/llvm-18/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          elif [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci
@@ -268,6 +279,13 @@ jobs:
           sudo apt-get install -y build-essential clang-22 libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
           echo "CC=clang-22" >> "$GITHUB_ENV"
           echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          # This extracted desktop build also compiles ffmpeg-sys-next 6.1.
+          if [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
       - name: Package and extract the versioned desktop toolkit
         id: package
         shell: bash
@@ -321,6 +339,10 @@ jobs:
           --health-retries 5
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/proctoring_test
+      # Use whisper-rs-sys's bundled bindings on Linux. bindgen 0.71 emits
+      # opaque layouts for _IO_FILE and whisper_full_params on Ubuntu clang,
+      # which fail its generated Rust layout assertions.
+      WHISPER_DONT_GENERATE_BINDINGS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

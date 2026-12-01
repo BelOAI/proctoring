@@ -668,9 +668,8 @@ fn run_publisher(
         &grant,
         &resolution,
         camera_resolution.as_ref(),
-        audio.is_some(),
-        camera.is_some(),
         publish_microphone,
+        camera.is_some(),
         publish_system_audio,
     )) {
         Ok(connected) => connected,
@@ -731,9 +730,8 @@ fn run_publisher(
                         &grant,
                         &resolution,
                         camera_resolution.as_ref(),
-                        audio.is_some(),
-                        camera.is_some(),
                         publish_microphone,
+                        camera.is_some(),
                         publish_system_audio,
                     )) {
                         Ok(next_room) => connected = next_room,
