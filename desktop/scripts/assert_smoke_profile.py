@@ -32,7 +32,7 @@ def main() -> int:
         print(f"Tauri smoke profile database is empty: {database}", file=sys.stderr)
         return 1
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
     except sqlite3.Error as error:
         print(f"Could not read Tauri smoke database: {error}", file=sys.stderr)
