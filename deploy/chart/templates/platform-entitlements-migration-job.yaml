@@ -2,6 +2,9 @@
 {{- if not .Values.platformEntitlements.migrations.enabled }}
 {{- fail "platformEntitlements.migrations.enabled must remain true; runtime credentials are not allowed to apply DDL" }}
 {{- end }}
+{{- if eq .Values.platformEntitlements.migrations.existingSecret .Values.platformEntitlements.existingSecret }}
+{{- fail "platformEntitlements.migrations.existingSecret must be separate from its runtime secret" }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:

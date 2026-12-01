@@ -2,6 +2,19 @@
 {{- if ne (int .Values.analysisWorker.concurrency) 1 }}
 {{- fail "analysisWorker.concurrency must be 1 until parallel task processing is supported" }}
 {{- end }}
+{{- if and (or .Values.analysisWorker.models.whisper.enabled .Values.analysisWorker.models.speechOverlap.enabled) (not .Values.analysisWorker.models.existingClaim) }}
+{{- fail "analysisWorker.models.existingClaim is required when a pinned model is enabled" }}
+{{- end }}
+{{- if .Values.analysisWorker.models.whisper.enabled }}
+{{- if or (not .Values.analysisWorker.models.whisper.id) (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.analysisWorker.models.whisper.fileName)) (not (regexMatch "^[0-9A-Fa-f]{64}$" .Values.analysisWorker.models.whisper.sha256)) }}
+{{- fail "enabled Whisper model requires id, a basename fileName, and a 64-character SHA-256 pin" }}
+{{- end }}
+{{- end }}
+{{- if .Values.analysisWorker.models.speechOverlap.enabled }}
+{{- if or (not .Values.analysisWorker.models.speechOverlap.id) (not .Values.analysisWorker.models.speechOverlap.version) (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.analysisWorker.models.speechOverlap.fileName)) (not (regexMatch "^[0-9A-Fa-f]{64}$" .Values.analysisWorker.models.speechOverlap.sha256)) }}
+{{- fail "enabled speech-overlap model requires id, version, a basename fileName, and a 64-character SHA-256 pin" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -80,6 +93,24 @@ spec:
             {{- with .Values.analysisWorker.models.existingClaim }}
             - name: PROCTORING_MODEL_DIR
               value: {{ $.Values.analysisWorker.models.mountPath | quote }}
+            {{- end }}
+            {{- if .Values.analysisWorker.models.whisper.enabled }}
+            - name: PROCTORING_WHISPER_MODEL_PATH
+              value: {{ printf "%s/%s" .Values.analysisWorker.models.mountPath .Values.analysisWorker.models.whisper.fileName | quote }}
+            - name: PROCTORING_WHISPER_MODEL_ID
+              value: {{ .Values.analysisWorker.models.whisper.id | quote }}
+            - name: PROCTORING_WHISPER_MODEL_SHA256
+              value: {{ .Values.analysisWorker.models.whisper.sha256 | quote }}
+            {{- end }}
+            {{- if .Values.analysisWorker.models.speechOverlap.enabled }}
+            - name: PROCTORING_SPEECH_OVERLAP_MODEL_PATH
+              value: {{ printf "%s/%s" .Values.analysisWorker.models.mountPath .Values.analysisWorker.models.speechOverlap.fileName | quote }}
+            - name: PROCTORING_SPEECH_OVERLAP_MODEL_ID
+              value: {{ .Values.analysisWorker.models.speechOverlap.id | quote }}
+            - name: PROCTORING_SPEECH_OVERLAP_MODEL_VERSION
+              value: {{ .Values.analysisWorker.models.speechOverlap.version | quote }}
+            - name: PROCTORING_SPEECH_OVERLAP_MODEL_SHA256
+              value: {{ .Values.analysisWorker.models.speechOverlap.sha256 | quote }}
             {{- end }}
             {{- with .Values.analysisWorker.extraEnv }}
             {{- toYaml . | nindent 12 }}

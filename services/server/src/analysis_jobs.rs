@@ -183,6 +183,7 @@ async fn claim(
 ) -> Result<Json<ClaimResponse>, JobError> {
     authorize_worker(&state, &headers)?;
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    expire_retained_jobs(&mut tx).await?;
     sqlx::query(
         "DELETE FROM analysis_task_credentials c USING analysis_jobs j
          WHERE c.job_id=j.id AND j.state='leased' AND j.lease_expires_at<=now()",
@@ -248,6 +249,37 @@ async fn claim(
             task_credential,
         }),
     }))
+}
+
+/// Retention is a terminal boundary for queued analysis. Marking the job
+/// dead-lettered and revoking its task credential in the same claim
+/// transaction keeps expired work from accumulating indefinitely and prevents
+/// a worker from renewing access after the parent evidence is gone.
+async fn expire_retained_jobs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), JobError> {
+    sqlx::query(
+        "DELETE FROM analysis_task_credentials c
+         USING analysis_jobs j, sessions s
+         WHERE c.job_id=j.id AND s.id=j.session_id
+           AND s.retention_deadline<=now()
+           AND j.state IN ('queued','retry','leased')",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| unavailable())?;
+    sqlx::query(
+        "UPDATE analysis_jobs j
+         SET state='dead_letter',worker_id=NULL,lease_expires_at=NULL,
+             next_attempt_at=now(),last_error_code='retention_expired',updated_at=now()
+         FROM sessions s
+         WHERE s.id=j.session_id AND s.retention_deadline<=now()
+           AND j.state IN ('queued','retry','leased')",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(())
 }
 
 async fn heartbeat(
@@ -410,5 +442,96 @@ fn unavailable() -> JobError {
     JobError {
         code: "unavailable",
         message: "Analysis job service is unavailable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_retention_dead_letters_jobs_and_revokes_task_credentials() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL is unset; skipping analysis-job PostgreSQL test");
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect test database");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("apply server migrations");
+
+        let session_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+        let worker_id = Uuid::new_v4();
+        let mut tx = pool.begin().await.expect("start fixture transaction");
+        sqlx::query(
+            "INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,
+                capture_policy_version,recording_deadline,upload_deadline,retention_deadline,
+                credential_hash,storage_status,media_validation_status)
+             VALUES($1,'analysis-retention-test','test-entitlement',$2,'completed',ARRAY['record'],
+                1,now()-interval '3 hours',now()-interval '2 hours',now()-interval '1 second',
+                'test-hash','complete','complete')",
+        )
+        .bind(session_id)
+        .bind(collection_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert expired session");
+        sqlx::query(
+            "INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version,state,
+                attempt_count,worker_id,lease_expires_at)
+             VALUES($1,$2,$3,1,'leased',1,$4,now()+interval '1 minute')",
+        )
+        .bind(job_id)
+        .bind(session_id)
+        .bind(collection_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert leased analysis job");
+        sqlx::query(
+            "INSERT INTO analysis_task_credentials(token_hash,job_id,worker_id,expires_at)
+             VALUES('retention-test-token-hash',$1,$2,now()+interval '1 minute')",
+        )
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert scoped worker credential");
+
+        expire_retained_jobs(&mut tx)
+            .await
+            .expect("expire queue work at retention deadline");
+        let (state, error_code, recorded_worker, lease): (
+            String,
+            Option<String>,
+            Option<Uuid>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT state,last_error_code,worker_id,lease_expires_at
+             FROM analysis_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read expired job state");
+        assert_eq!(state, "dead_letter");
+        assert_eq!(error_code.as_deref(), Some("retention_expired"));
+        assert!(recorded_worker.is_none());
+        assert!(lease.is_none());
+        let credentials: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM analysis_task_credentials WHERE job_id=$1")
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("count remaining task credentials");
+        assert_eq!(credentials, 0, "retention must revoke task access");
+        tx.rollback().await.expect("rollback test fixture");
     }
 }

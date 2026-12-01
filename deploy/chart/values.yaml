@@ -51,6 +51,17 @@ analysisWorker:
   models:
     existingClaim: ""
     mountPath: /models
+    whisper:
+      enabled: false
+      fileName: ""
+      id: ""
+      sha256: ""
+    speechOverlap:
+      enabled: false
+      fileName: ""
+      id: ""
+      version: ""
+      sha256: ""
   serviceAccount:
     create: true
     annotations: {}

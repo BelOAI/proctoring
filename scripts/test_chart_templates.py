@@ -36,6 +36,7 @@ class ChartTemplateTests(unittest.TestCase):
     def test_optional_worker_entitlements_ingress_monitor_and_network_policy_render(self):
         result = helm_template(
             "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.models.existingClaim=proctoring-models",
             "--set", "platformEntitlements.enabled=true",
             "--set", "ingress.enabled=true",
             "--set", 'ingress.hosts[0].host=proctoring.example.test',
@@ -58,6 +59,9 @@ class ChartTemplateTests(unittest.TestCase):
         self.assertIn("proctoring-platform-entitlements-migrate", result.stdout)
         self.assertIn("proctoring-platform-entitlements-migration-secrets", result.stdout)
         self.assertIn("volumeClaimTemplates:", result.stdout)
+        self.assertIn("claimName: proctoring-models", result.stdout)
+        self.assertIn("mountPath: \"/models\"", result.stdout)
+        self.assertIn("readOnly: true", result.stdout)
 
     def test_worker_concurrency_is_bounded_to_verified_serial_mode(self):
         result = helm_template(
@@ -81,6 +85,55 @@ class ChartTemplateTests(unittest.TestCase):
         result = helm_template("--set", "migrations.enabled=false")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("migrations.enabled must remain true", result.stderr)
+
+    def test_migration_credentials_must_be_separate_from_runtime_credentials(self):
+        result = helm_template(
+            "--set", "migrations.existingSecret=proctoring-server-secrets",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("migrations.existingSecret must be separate", result.stderr)
+
+    def test_platform_migration_credentials_must_be_separate_from_runtime(self):
+        result = helm_template(
+            "--set", "platformEntitlements.enabled=true",
+            "--set", "platformEntitlements.migrations.existingSecret=proctoring-platform-entitlements-secrets",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("platformEntitlements.migrations.existingSecret must be separate", result.stderr)
+
+    def test_enabled_model_requires_external_readonly_volume_and_sha_pin(self):
+        missing_claim = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.models.whisper.enabled=true",
+            "--set", "analysisWorker.models.whisper.id=approved-whisper",
+            "--set", "analysisWorker.models.whisper.fileName=model.bin",
+            "--set", "analysisWorker.models.whisper.sha256=" + "a" * 64,
+        )
+        self.assertNotEqual(missing_claim.returncode, 0)
+        self.assertIn("existingClaim is required", missing_claim.stderr)
+
+        missing_pin = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.models.existingClaim=proctoring-models",
+            "--set", "analysisWorker.models.whisper.enabled=true",
+            "--set", "analysisWorker.models.whisper.id=approved-whisper",
+            "--set", "analysisWorker.models.whisper.fileName=../model.bin",
+        )
+        self.assertNotEqual(missing_pin.returncode, 0)
+        self.assertIn("64-character SHA-256 pin", missing_pin.stderr)
+
+        valid = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.models.existingClaim=proctoring-models",
+            "--set", "analysisWorker.models.whisper.enabled=true",
+            "--set", "analysisWorker.models.whisper.id=approved-whisper",
+            "--set", "analysisWorker.models.whisper.fileName=model.bin",
+            "--set", "analysisWorker.models.whisper.sha256=" + "a" * 64,
+        )
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertIn("PROCTORING_WHISPER_MODEL_SHA256", valid.stdout)
+        self.assertIn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", valid.stdout)
+        self.assertIn("claimName: proctoring-models", valid.stdout)
 
     def test_release_pinner_pins_all_three_image_digests_and_rejects_mutable_fallbacks(self):
         with tempfile.TemporaryDirectory() as temp:

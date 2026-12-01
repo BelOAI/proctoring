@@ -1,6 +1,9 @@
 {{- if not .Values.migrations.enabled }}
 {{- fail "migrations.enabled must remain true; runtime server credentials are not allowed to apply DDL" }}
 {{- end }}
+{{- if eq .Values.migrations.existingSecret .Values.existingSecret }}
+{{- fail "migrations.existingSecret must be separate from existingSecret so DDL credentials are not available to the server" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
