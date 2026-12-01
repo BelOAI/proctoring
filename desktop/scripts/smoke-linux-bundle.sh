@@ -5,6 +5,7 @@ format="${1:?usage: smoke-linux-bundle.sh deb|rpm|appimage PATH [profile|cold-st
 package="${2:?usage: smoke-linux-bundle.sh deb|rpm|appimage PATH [profile|cold-start]}"
 check_profile="${3:-profile}"
 test -f "$package"
+package="$(cd "$(dirname "$package")" && pwd -P)/$(basename "$package")"
 log_path="${RUNNER_TEMP:-/tmp}/proctoring-linux-${format}-smoke.log"
 
 case "$format" in
