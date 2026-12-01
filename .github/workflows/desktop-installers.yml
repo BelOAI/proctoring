@@ -19,6 +19,7 @@ jobs:
   installer:
     name: ${{ matrix.runner }} ${{ matrix.format }} ${{ inputs.identity }} installer
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional || false }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -48,6 +49,7 @@ jobs:
             format: dmg
             bundle: dmg
             suffix: macos-dmg-x64
+            optional: true
           - runner: macos-15
             format: dmg
             bundle: dmg

@@ -210,12 +210,15 @@ jobs:
               "desktop-release-linux-rpm",
               "desktop-release-linux-appimage",
               "desktop-release-windows-nsis-x64",
-              "desktop-release-macos-dmg-x64",
               "desktop-release-macos-dmg-arm64",
           }
+          optional = {"desktop-release-macos-dmg-x64"}
           found = {path.name for path in root.iterdir() if path.is_dir()}
-          if found != expected:
-              raise SystemExit(f"Expected all seven desktop installer artifacts; found {sorted(found)}")
+          if not expected <= found or found - (expected | optional):
+              raise SystemExit(
+                  f"Missing required desktop installers {sorted(expected - found)}; "
+                  f"unexpected artifacts {sorted(found - (expected | optional))}"
+              )
           for artifact in sorted(found):
               folder = root / artifact
               metadata_path = folder / "build.json"

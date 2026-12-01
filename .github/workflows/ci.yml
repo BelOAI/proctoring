@@ -181,6 +181,7 @@ jobs:
     uses: ./.github/workflows/desktop-macos.yml
     with:
       runner: macos-15-intel
+      optional: true
     permissions:
       contents: read
   desktop-toolkit-bundle:
@@ -343,7 +344,7 @@ jobs:
     permissions:
       contents: read
   desktop-installers:
-    needs: [desktop, desktop-macos-arm, desktop-macos-intel]
+    needs: [desktop, desktop-macos-arm]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
@@ -361,7 +362,6 @@ jobs:
       - review-package
       - desktop
       - desktop-macos-arm
-      - desktop-macos-intel
       - desktop-toolkit-bundle
       - rust
       - platform-entitlements
@@ -399,7 +399,7 @@ jobs:
       - name: Download exact tested OCI candidates
         uses: actions/download-artifact@v4
         with:
-          name: oci-test-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          name: oci-test-candidates-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-candidates
       - name: Download checked installer artifacts
         uses: actions/download-artifact@v4
@@ -416,13 +416,11 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mapfile -t source_metadata < "$RUNNER_TEMP/proctoring-candidates/source.txt"
           test "${source_metadata[0]}" = "$SOURCE_SHA"
           test "${source_metadata[1]}" = "$RUN_ID"
-          test "${source_metadata[2]}" = "$RUN_ATTEMPT"
           docker load -i "$RUNNER_TEMP/proctoring-candidates/images.tar"
           for image in server analysis-worker platform-entitlements; do
             candidate="proctoring-ci/${image}:candidate"

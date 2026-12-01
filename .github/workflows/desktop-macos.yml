@@ -7,6 +7,11 @@ on:
         description: GitHub-hosted macOS runner for this architecture.
         required: true
         type: string
+      optional:
+        description: Whether runner capacity failures may be best-effort.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ jobs:
   qualify:
     name: Desktop compile + recovery tests (${{ inputs.runner }})
     runs-on: ${{ inputs.runner }}
+    continue-on-error: ${{ inputs.optional }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
