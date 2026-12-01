@@ -41,17 +41,28 @@ def main() -> int:
                     except OSError as error:
                         print(f"Could not search {root}: {error}", file=sys.stderr)
         return 1
-    if database.stat().st_size == 0:
-        print(f"Tauri smoke profile database is empty: {database}", file=sys.stderr)
-        return 1
     try:
         with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
     except sqlite3.Error as error:
         print(f"Could not read Tauri smoke database: {error}", file=sys.stderr)
         return 1
     if result != ("ok",):
         print(f"Tauri smoke database integrity check failed: {result}", file=sys.stderr)
+        return 1
+    required_tables = {"sessions", "outbox", "local_segments"}
+    missing_tables = required_tables - tables
+    if missing_tables:
+        print(
+            f"Tauri smoke profile is missing schema tables {sorted(missing_tables)}: {database}",
+            file=sys.stderr,
+        )
         return 1
     print(f"Verified isolated Tauri profile and SQLite database: {database}")
     return 0
