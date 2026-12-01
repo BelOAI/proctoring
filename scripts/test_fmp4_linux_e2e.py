@@ -14,14 +14,14 @@ SPEC.loader.exec_module(MODULE)
 class Fmp4LinuxE2eTests(unittest.TestCase):
     def test_only_compose_internal_minio_signed_urls_are_accepted(self):
         accepted = MODULE.validate_compose_storage_url(
-            "http://minio:9000/proctoring-e2e/object?X-Amz-Signature=synthetic"
+            "http://s3:9090/proctoring-e2e/object?X-Amz-Signature=synthetic"
         )
-        self.assertEqual(accepted.hostname, "minio")
+        self.assertEqual(accepted.hostname, "s3")
         for url in (
-            "http://127.0.0.1:9000/object?signature=x",
-            "https://minio:9000/object?signature=x",
-            "http://example.test:9000/object?signature=x",
-            "http://user:secret@minio:9000/object?signature=x",
+            "http://127.0.0.1:9090/object?signature=x",
+            "https://s3:9090/object?signature=x",
+            "http://example.test:9090/object?signature=x",
+            "http://user:secret@s3:9090/object?signature=x",
         ):
             with self.subTest(url=url), self.assertRaises(RuntimeError):
                 MODULE.validate_compose_storage_url(url)

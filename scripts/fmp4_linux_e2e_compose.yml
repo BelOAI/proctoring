@@ -12,26 +12,11 @@ services:
       retries: 30
     tmpfs: [/var/lib/postgresql/data]
 
-  minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
-    command: server /data --console-address :9001
+  s3:
+    image: adobe/s3mock:5.0.0
     environment:
-      MINIO_ROOT_USER: e2e-access-key
-      MINIO_ROOT_PASSWORD: e2e-only-secret-key
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 2s
-      timeout: 2s
-      retries: 30
-    tmpfs: [/data]
-
-  minio-init:
-    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-ec"]
-    command: ["mc alias set e2e http://minio:9000 e2e-access-key e2e-only-secret-key && mc mb --ignore-existing e2e/proctoring-e2e"]
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: proctoring-e2e
+      COM_ADOBE_TESTING_S3MOCK_STORE_REGION: us-east-1
 
   oidc:
     image: python:3.12-alpine
@@ -52,8 +37,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+      s3:
+        condition: service_started
       oidc:
         condition: service_healthy
     environment:
@@ -63,7 +48,7 @@ services:
       OIDC_JWKS_URL: http://oidc:8765/jwks
       OIDC_AUDIENCE: proctoring-synthetic
       OIDC_ALLOWED_ALGORITHMS: RS256
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: http://s3:9090
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: e2e-access-key
       S3_SECRET_ACCESS_KEY: e2e-only-secret-key

@@ -129,7 +129,7 @@ they are added to a qualification record.
 # Linux fMP4 API, storage, and validation E2E
 
 `fmp4_linux_e2e.py` starts the repository server with disposable PostgreSQL,
-MinIO, and a synthetic OIDC JWKS endpoint using
+Adobe S3Mock, and a synthetic OIDC JWKS endpoint using
 `fmp4_linux_e2e_compose.yml`. It admits one synthetic session, uploads the
 repository's real video and audio fMP4 parser fixtures twice each through the
 server-issued S3 URLs, confirms provider checksums, completes the manifest,

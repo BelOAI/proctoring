@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a disposable Linux API/storage/media-validation fMP4 integration check.
 
-The Compose wrapper starts PostgreSQL, MinIO, a synthetic OIDC JWKS endpoint,
+The Compose wrapper starts PostgreSQL, S3Mock, a synthetic OIDC JWKS endpoint,
 and the repository server. The runner submits actual repository fMP4 fixtures.
 It does not launch the desktop client or claim live capture qualification.
 """
@@ -82,9 +82,9 @@ def expect(status: int, expected: tuple[int, ...], body: bytes, phase: str) -> d
 
 def validate_compose_storage_url(url: str) -> urllib.parse.ParseResult:
     parsed = urllib.parse.urlparse(url)
-    if (parsed.scheme != "http" or parsed.hostname != "minio" or parsed.port != 9000
+    if (parsed.scheme != "http" or parsed.hostname != "s3" or parsed.port != 9090
             or parsed.username or parsed.password):
-        raise RuntimeError("signed storage URL did not target the isolated Compose MinIO service")
+        raise RuntimeError("signed storage URL did not target the isolated Compose S3Mock service")
     return parsed
 
 
@@ -264,7 +264,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         run = {
             "schema_version": 1, "run_id": run_id,
             "artifact_version": os.environ.get("GITHUB_SHA", "local-source-tree"),
-            "environment": "Linux Compose API/storage integration using prebuilt repository fMP4 fixtures; no live capture",
+            "environment": "Linux Compose API/S3Mock integration using prebuilt repository fMP4 fixtures; no live capture",
             "capture_started_at_ms": started_wall_ms,
             "capture_stopped_at_ms": finished_wall_ms,
             "queue_initially_empty": False,
@@ -284,7 +284,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         )
         e2e = {
             "schema_version": 1, "result": "pass", "qualification_claimed": False,
-            "environment": "Linux Compose PostgreSQL + MinIO + OIDC + repository server",
+            "environment": "Linux Compose PostgreSQL + S3Mock + OIDC + repository server",
             "checks": {
                 "session_admitted": True, "registered_objects": 4,
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
