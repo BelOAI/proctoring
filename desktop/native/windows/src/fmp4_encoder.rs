@@ -183,6 +183,7 @@ impl Fmp4Encoder {
             let stream = writer.AddStream(&output_type)?;
             writer.SetInputMediaType(stream, &input_type, None)?;
             writer.BeginWriting()?;
+            let codec_headers_set = update_sink_codec_headers(&writer, &sink, stream, track)?;
             startup_guard.0 = false;
             Ok(Self {
                 writer: Some(writer),
@@ -190,7 +191,7 @@ impl Fmp4Encoder {
                 stream,
                 track,
                 audio_frames_written: 0,
-                codec_headers_set: false,
+                codec_headers_set,
                 mf_started: true,
                 _apartment: apartment,
             })
@@ -272,8 +273,11 @@ impl Fmp4Encoder {
             sample.SetSampleDuration(duration)?;
             writer.WriteSample(self.stream, &sample)?;
             if !self.codec_headers_set {
-                update_sink_codec_headers(writer, &self.sink, self.stream, self.track)?;
-                self.codec_headers_set = true;
+                self.codec_headers_set =
+                    update_sink_codec_headers(writer, &self.sink, self.stream, self.track)?;
+                if !self.codec_headers_set {
+                    return Err(Fmp4EncoderError::CodecHeadersUnavailable);
+                }
             }
             Ok(())
         }
@@ -301,7 +305,7 @@ fn update_sink_codec_headers(
     sink: &IMFMediaSink,
     stream: u32,
     track: Track,
-) -> Result<(), Fmp4EncoderError> {
+) -> Result<bool, Fmp4EncoderError> {
     unsafe {
         let (subtype, header_attribute, required) = match track {
             Track::Video { .. } => (MFVideoFormat_H264, MF_MT_MPEG_SEQUENCE_HEADER, true),
@@ -329,31 +333,39 @@ fn update_sink_codec_headers(
             }
         }
         let Some(encoder_type) = encoder_type else {
-            return Err(Fmp4EncoderError::CodecHeadersUnavailable);
+            return Ok(!required);
         };
         let Ok(blob_size) = encoder_type.GetBlobSize(&header_attribute) else {
-            return if required {
-                Err(Fmp4EncoderError::CodecHeadersUnavailable)
-            } else {
-                Ok(())
-            };
+            return if required { Ok(false) } else { Ok(true) };
         };
         if blob_size == 0 {
-            return if required {
-                Err(Fmp4EncoderError::CodecHeadersUnavailable)
-            } else {
-                Ok(())
-            };
+            return if required { Ok(false) } else { Ok(true) };
         }
         let mut header = vec![0; blob_size as usize];
         encoder_type.GetBlob(&header_attribute, &mut header, None)?;
 
+        #[cfg(test)]
+        eprintln!(
+            "Media Foundation negotiated {:?} headers: stream={stream}, attribute={header_attribute:?}, len={}, hex={:02x?}",
+            match track {
+                Track::Video { .. } => "H.264",
+                Track::Audio { .. } => "AAC",
+            },
+            header.len(),
+            header
+        );
+
         let sink_stream = sink.GetStreamSinkByIndex(stream)?;
         let handler = sink_stream.GetMediaTypeHandler()?;
-        let current_type = handler.GetCurrentMediaType()?;
-        current_type.SetBlob(&header_attribute, &header)?;
-        handler.SetCurrentMediaType(&current_type)?;
-        Ok(())
+        handler.SetCurrentMediaType(&encoder_type)?;
+        let stored_type = handler.GetCurrentMediaType()?;
+        let stored_size = stored_type.GetBlobSize(&header_attribute)? as usize;
+        let mut stored_header = vec![0; stored_size];
+        stored_type.GetBlob(&header_attribute, &mut stored_header, None)?;
+        if stored_header != header {
+            return Err(Fmp4EncoderError::CodecHeadersUnavailable);
+        }
+        Ok(true)
     }
 }
 
@@ -411,7 +423,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after Unix epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!(
+        let root = std::env::var_os("PROCTORING_FMP4_TEST_ARTIFACT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&root).expect("create test artifact directory");
+        root.join(format!(
             "proctoring-{label}-{}-{nonce}.mp4",
             std::process::id()
         ))
@@ -422,7 +438,31 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .expect("read Media Foundation output");
-        validate(&bytes, kind).expect("Media Foundation output matches fmp4-v1 parser");
+        if let Err(error) = validate(&bytes, kind) {
+            let mut offset = 0;
+            let mut top_level = Vec::new();
+            while offset + 8 <= bytes.len() {
+                let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                if size < 8 || offset + size as usize > bytes.len() {
+                    top_level.push(format!(
+                        "invalid@{offset}: size={size}, type={:?}",
+                        &bytes[offset + 4..offset + 8]
+                    ));
+                    break;
+                }
+                top_level.push(format!(
+                    "{}@{offset}:{}",
+                    String::from_utf8_lossy(&bytes[offset + 4..offset + 8]),
+                    size
+                ));
+                offset += size as usize;
+            }
+            panic!(
+                "Media Foundation output failed fmp4-v1 parser at {}: {error}; boxes={top_level:?}; first128={:02x?}",
+                path.display(),
+                &bytes[..bytes.len().min(128)]
+            );
+        }
         fs::remove_file(path).expect("remove test output");
     }
 
