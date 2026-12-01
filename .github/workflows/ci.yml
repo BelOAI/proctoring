@@ -6,6 +6,9 @@ on:
   workflow_call:
 permissions:
   contents: read
+concurrency:
+  group: proctoring-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   native-capture:
     name: Native capture source compile (${{ matrix.target }})

@@ -13,10 +13,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-smoke-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   installer-smoke:
     name: ${{ matrix.os }} installed app cold start
