@@ -58,9 +58,12 @@ impl Fmp4Encoder {
             .map_err(Clone::clone)?;
         let mut output = format::output_as(&path, "mp4").map_err(err)?;
         let mut options = Dictionary::new();
-        // Every packet can end a fragment so audio-only streams are finalized
-        // without waiting for video keyframes that do not exist.
-        options.set("movflags", "empty_moov+default_base_moof+frag_every_frame");
+        // Fragment on elapsed media time so audio-only tracks need no video
+        // keyframes and each packet does not force a tiny fragment of its own.
+        // The index written by av_write_trailer is optional for this sequential
+        // fMP4 contract; omitting it avoids a trailer-only MOV index error.
+        options.set("movflags", "empty_moov+default_base_moof+skip_trailer");
+        options.set("frag_duration", "1000000");
         let encoder = match source {
             SourceFormat::Video {
                 width,
