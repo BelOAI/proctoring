@@ -59,11 +59,36 @@ jobs:
         run: npm ci --prefix desktop
       - name: Configure isolated CI app identity
         shell: bash
+        working-directory: desktop
         run: |
-          cat > desktop/src-tauri/tauri.ci.conf.json <<'EOF'
-          {"identifier":"com.beloai.proctoring.smoke","plugins":{"deep-link":{"desktop":{"schemes":["proctoring-smoke"]}}}}
-          EOF
+          set -euo pipefail
+          key_path="$RUNNER_TEMP/proctoring-smoke-updater-key"
+          config_path="$GITHUB_WORKSPACE/desktop/src-tauri/tauri.ci.conf.json"
+          npx tauri signer generate --ci --write-keys "$key_path" >/dev/null
+          python3 - "$key_path.pub" "$config_path" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          public_key = Path(sys.argv[1]).read_text().strip()
+          if not public_key:
+              raise SystemExit("Tauri signer did not write its public key")
+          config = {
+              "identifier": "com.beloai.proctoring.smoke",
+              "plugins": {
+                  "deep-link": {"desktop": {"schemes": ["proctoring-smoke"]}},
+                  "updater": {
+                      "pubkey": public_key,
+                      "endpoints": ["https://updates.invalid/{{target}}/{{arch}}/{{current_version}}"],
+                  },
+              },
+          }
+          Path(sys.argv[2]).write_text(json.dumps(config), encoding="utf-8")
+          PY
+          echo "TAURI_SIGNING_PRIVATE_KEY=$key_path" >> "$GITHUB_ENV"
+          echo 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD=' >> "$GITHUB_ENV"
       - name: Build installer
+        shell: bash
         working-directory: desktop
         env:
           PROCTORING_KEYRING_SERVICE: by.beloai.proctoring.smoke
@@ -114,3 +139,7 @@ jobs:
           pgrep -f 'com.beloai.proctoring.smoke' >/dev/null || pgrep -f 'Proctoring Smoke' >/dev/null
           python3 desktop/scripts/assert_smoke_profile.py
           pkill -f 'Proctoring Smoke' || true
+      - name: Remove ephemeral updater signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proctoring-smoke-updater-key" "$RUNNER_TEMP/proctoring-smoke-updater-key.pub" desktop/src-tauri/tauri.ci.conf.json
