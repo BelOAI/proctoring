@@ -94,7 +94,7 @@ jobs:
           PROCTORING_CI_DATA_DIR: ${{ runner.temp }}/proctoring-smoke-profile
         run: |
           set -euo pipefail
-          appimage=$(find desktop/src-tauri/target/release/bundle/appimage -name '*.AppImage' -print -quit)
+          appimage=$(find desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)
           test -n "$appimage"
           chmod +x "$appimage"
           mkdir -p "$PROCTORING_CI_DATA_DIR"
