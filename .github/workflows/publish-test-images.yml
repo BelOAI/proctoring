@@ -6,12 +6,14 @@ on:
     branches: [main]
 permissions:
   contents: read
+  actions: read
 jobs:
   publish:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       packages: write
     strategy:
       matrix:
@@ -21,9 +23,12 @@ jobs:
           - image: analysis-worker
             dockerfile: services/analysis-worker/Dockerfile
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          name: oci-test-candidates-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/proctoring-candidates
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Set image coordinates
         id: image
         env:
@@ -40,20 +45,35 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        id: build
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.image.outputs.tags }}
-      - name: Pull and smoke inspect published digest
+      - name: Load and verify tested candidate
         env:
-          IMAGE: ${{ steps.image.outputs.name }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_NAME: ${{ matrix.image }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          docker pull "${IMAGE}@${DIGEST}"
-          docker image inspect "${IMAGE}@${DIGEST}" --format '{{.Os}}/{{.Architecture}} {{.Id}}' | grep -E '^linux/amd64 sha256:'
+          test "$(sed -n '1p' "$RUNNER_TEMP/proctoring-candidates/source.txt")" = "$SOURCE_SHA"
+          docker load -i "$RUNNER_TEMP/proctoring-candidates/images.tar"
+          image="proctoring-ci/${IMAGE_NAME}:candidate"
+          test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+      - name: Tag and publish the tested image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          TAGS: ${{ steps.image.outputs.tags }}
+          CANDIDATE: proctoring-ci/${{ matrix.image }}:candidate
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra image_tags <<< "$TAGS"
+          for tag in "${image_tags[@]}"; do
+            docker tag "$CANDIDATE" "$tag"
+            docker push "$tag"
+          done
+      - name: Pull and verify the published digest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "${IMAGE}:sha-${SOURCE_SHA}" > "$RUNNER_TEMP/manifest.json"
+          digest="sha256:$(sha256sum "$RUNNER_TEMP/manifest.json" | cut -d' ' -f1)"
+          docker pull "${IMAGE}@${digest}"
+          docker image inspect "${IMAGE}@${digest}" --format '{{.Os}}/{{.Architecture}} {{ index .Config.Labels "org.opencontainers.image.revision" }}' | grep -Fx "linux/amd64 ${SOURCE_SHA}"

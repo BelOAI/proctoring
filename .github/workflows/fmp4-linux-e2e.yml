@@ -15,6 +15,26 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Build the test image candidates once
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${SOURCE_SHA}" --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t proctoring-ci/server:candidate --file services/server/Dockerfile .
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${SOURCE_SHA}" --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
+          mkdir -p "$RUNNER_TEMP/proctoring-candidates"
+          docker save proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate -o "$RUNNER_TEMP/proctoring-candidates/images.tar"
+          docker image inspect proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate > "$RUNNER_TEMP/proctoring-candidates/inspect.json"
+          printf '%s\n' "${SOURCE_SHA}" "${RUN_ID}" "${RUN_ATTEMPT}" > "$RUNNER_TEMP/proctoring-candidates/source.txt"
+      - name: Retain OCI candidates for publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: oci-test-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proctoring-candidates/*
+          if-no-files-found: error
+          retention-days: 3
       - name: Run isolated Linux E2E
         run: python3 scripts/fmp4_linux_e2e.py --output-dir artifacts/fmp4-linux-e2e
       - name: Retain E2E and qualification reports

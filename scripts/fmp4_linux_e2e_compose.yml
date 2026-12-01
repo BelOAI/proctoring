@@ -31,9 +31,7 @@ services:
       retries: 30
 
   server:
-    build:
-      context: ${FMP4_E2E_REPO}
-      dockerfile: services/server/Dockerfile
+    image: proctoring-ci/server:candidate
     depends_on:
       postgres:
         condition: service_healthy
