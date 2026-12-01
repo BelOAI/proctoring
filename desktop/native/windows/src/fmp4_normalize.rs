@@ -90,6 +90,11 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
 }
 
+fn mark_default_sample_flags_present(data: &mut [u8], fullbox_offset: usize) -> Result<()> {
+    let full = read_u32(data, fullbox_offset)?;
+    write_u32(data, fullbox_offset, full | 0x20)
+}
+
 fn write_u32(data: &mut [u8], offset: usize, value: u32) -> Result<()> {
     let out = data
         .get_mut(offset..offset.checked_add(4).ok_or("MP4 offset overflow")?)
@@ -145,6 +150,8 @@ struct Fragment {
     traf: BoxRef,
     tfhd_base_field: Option<usize>,
     tfhd_base: usize,
+    tfhd_flags_field: usize,
+    add_default_sample_flags: bool,
     insertion_at: usize,
     tfdt_ticks: u64,
     tfdt_len: usize,
@@ -189,7 +196,7 @@ fn parse_tfhd(
     data: &[u8],
     tfhd: BoxRef,
     track_id: u32,
-) -> Result<(u32, u32, Option<usize>, Option<u64>)> {
+) -> Result<(u32, u32, Option<usize>, Option<u64>, bool)> {
     let body = tfhd.body();
     let full = read_u32(data, body.start)?;
     let flags = full & 0x00ff_ffff;
@@ -222,8 +229,16 @@ fn parse_tfhd(
     } else {
         0
     };
+    let mut add_default_sample_flags = false;
     if flags & 32 != 0 {
         cursor += 4;
+    } else if body.end.saturating_sub(cursor) == 4 && read_u32(data, cursor)? == 0 {
+        // Some Media Foundation audio fragments append a zero-valued default
+        // sample-flags word without setting the corresponding tfhd flag. It is
+        // unambiguous only in this exact zero-word form; canonicalize by
+        // advertising the already-present field in the rewritten header.
+        cursor += 4;
+        add_default_sample_flags = true;
     }
     if cursor != body.end {
         return Err("unexpected track fragment header bytes".into());
@@ -237,7 +252,13 @@ fn parse_tfhd(
         // the redundant flag keeps the rewritten addressing unambiguous.
         return Err("conflicting fragment base-address flags".into());
     }
-    Ok((default_duration, default_size, base_field, base))
+    Ok((
+        default_duration,
+        default_size,
+        base_field,
+        base,
+        add_default_sample_flags,
+    ))
 }
 
 fn parse_runs(
@@ -248,8 +269,9 @@ fn parse_runs(
     track_id: u32,
     trex_duration: u32,
     trex_size: u32,
-) -> Result<(Vec<Run>, u64, Option<usize>, Option<u64>)> {
-    let (tfhd_duration, tfhd_size, base_field, explicit_base) = parse_tfhd(data, tfhd, track_id)?;
+) -> Result<(Vec<Run>, u64, Option<usize>, Option<u64>, bool)> {
+    let (tfhd_duration, tfhd_size, base_field, explicit_base, add_default_sample_flags) =
+        parse_tfhd(data, tfhd, track_id)?;
     let base = match explicit_base {
         Some(value) => usize::try_from(value).map_err(|_| "fragment base is out of range")?,
         None => moof.start,
@@ -350,7 +372,13 @@ fn parse_runs(
     if runs.is_empty() {
         return Err("fragment has no sample runs".into());
     }
-    Ok((runs, total_duration, base_field, explicit_base))
+    Ok((
+        runs,
+        total_duration,
+        base_field,
+        explicit_base,
+        add_default_sample_flags,
+    ))
 }
 
 fn decode_tick(value: u64) -> (u8, usize) {
@@ -483,7 +511,7 @@ fn normalize_bytes(input: &[u8], kind: TrackKind) -> Result<Vec<u8>> {
         {
             return Err("partially timed fragments are unsupported".into());
         }
-        let (runs, duration, base_field, explicit_base) =
+        let (runs, duration, base_field, explicit_base, add_default_sample_flags) =
             parse_runs(input, traf, tfhd, moof, track_id, trex_duration, trex_size)?;
         // The profile and this patcher support one traf, so the implicit base
         // for a first track fragment is the enclosing moof start.
@@ -513,6 +541,8 @@ fn normalize_bytes(input: &[u8], kind: TrackKind) -> Result<Vec<u8>> {
                 .map(|value| usize::try_from(value).map_err(|_| "fragment base out of range"))
                 .transpose()?
                 .unwrap_or(moof.start),
+            tfhd_flags_field: tfhd.body_start(),
+            add_default_sample_flags,
             insertion_at: tfhd.end(),
             tfdt_ticks: next_ticks,
             tfdt_len,
@@ -578,6 +608,10 @@ fn normalize_bytes(input: &[u8], kind: TrackKind) -> Result<Vec<u8>> {
             let new_field = map_offset(field, &insertions, &removed)?;
             let mapped_base = map_offset(fragment.tfhd_base, &insertions, &removed)?;
             write_u64(&mut output, new_field, mapped_base as u64)?;
+        }
+        if fragment.add_default_sample_flags {
+            let flags_field = map_offset(fragment.tfhd_flags_field, &insertions, &removed)?;
+            mark_default_sample_flags_present(&mut output, flags_field)?;
         }
         let old_base = fragment.tfhd_base;
         let new_base = map_offset(old_base, &insertions, &removed)?;
@@ -876,6 +910,31 @@ mod tests {
             out.push(ticks);
         }
         out
+    }
+
+    #[test]
+    fn canonicalizes_zero_default_sample_flags_trailer() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&28_u32.to_be_bytes());
+        header.extend_from_slice(b"tfhd");
+        header.extend_from_slice(&1_u32.to_be_bytes()); // base-data-offset-present
+        header.extend_from_slice(&7_u32.to_be_bytes()); // track id
+        header.extend_from_slice(&0_u64.to_be_bytes());
+        header.extend_from_slice(&0_u32.to_be_bytes()); // implicit default sample flags
+
+        let tfhd = boxes(&header, 0..header.len()).unwrap()[0];
+        let (_, _, _, _, repair_needed) = parse_tfhd(&header, tfhd, 7).unwrap();
+        assert!(repair_needed);
+        mark_default_sample_flags_present(&mut header, tfhd.body_start()).unwrap();
+        assert_ne!(read_u32(&header, tfhd.body_start()).unwrap() & 0x20, 0);
+        let repaired = boxes(&header, 0..header.len()).unwrap()[0];
+        let (_, _, _, _, repair_needed) = parse_tfhd(&header, repaired, 7).unwrap();
+        assert!(!repair_needed);
+
+        write_u32(&mut header, tfhd.body_start(), 1).unwrap();
+        *header.last_mut().unwrap() = 1;
+        let malformed = boxes(&header, 0..header.len()).unwrap()[0];
+        assert!(parse_tfhd(&header, malformed, 7).is_err());
     }
 
     #[test]

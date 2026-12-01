@@ -690,7 +690,8 @@ mod tests {
         for frame in 0..90_i64 {
             let mut bgra = vec![0; 64 * 64 * 4];
             for pixel in bgra.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[0x20 + frame as u8 * 20, 0x80, 0xE0, 0xFF]);
+                let red = ((frame * 20 + 0x20) % 256) as u8;
+                pixel.copy_from_slice(&[red, 0x80, 0xE0, 0xFF]);
             }
             writer
                 .write_video(&bgra, frame * 333_333, 333_333)
