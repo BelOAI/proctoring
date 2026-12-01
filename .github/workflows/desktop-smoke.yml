@@ -110,17 +110,10 @@ jobs:
           package=$(dpkg-deb -f "$deb" Package)
           test -n "$package"
           sudo dpkg -i "$deb"
-          mapfile -t package_files < <(dpkg-query -L "$package")
-          binary=""
-          for candidate in "${package_files[@]}"; do
-            if [[ "$candidate" == /usr/bin/* && -f "$candidate" && -x "$candidate" ]]; then
-              binary="$candidate"
-              break
-            fi
-          done
-          if [[ -z "$binary" ]]; then
-            printf 'No executable launcher found under /usr/bin for %s. Package files:\n' "$package" >&2
-            printf '%s\n' "${package_files[@]}" >&2
+          binary=/usr/bin/proctoring-desktop
+          if [[ ! -f "$binary" || ! -x "$binary" ]]; then
+            printf 'Installed package %s did not provide %s. Package files:\n' "$package" "$binary" >&2
+            dpkg-query -L "$package" >&2
             exit 1
           fi
           mkdir -p "$PROCTORING_CI_DATA_DIR"
