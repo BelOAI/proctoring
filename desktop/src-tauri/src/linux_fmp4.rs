@@ -447,17 +447,17 @@ fn drain_video(
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
-    drain(context, stream, output)
+    drain(&mut *context.0, stream, output)
 }
 fn drain_audio(
     context: &mut ffmpeg::encoder::Audio,
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
-    drain(context, stream, output)
+    drain(&mut *context.0, stream, output)
 }
-fn drain<E: ffmpeg::codec::encoder::Encoder>(
-    context: &mut E,
+fn drain(
+    context: &mut ffmpeg::codec::encoder::Encoder,
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
