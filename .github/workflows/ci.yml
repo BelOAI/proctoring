@@ -20,12 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: macOS arm64
-            runner: macos-15
-            command: ""
-          - target: macOS x64
-            runner: macos-15
-            command: swift build -c release --package-path desktop/native/macos --triple x86_64-apple-macosx13.0
           - target: Windows x64
             runner: windows-latest
             manifest: desktop/native/windows/Cargo.toml
@@ -35,24 +29,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.manifest != '' || matrix.target == 'macOS arm64'
+        if: matrix.manifest != ''
       - name: Install Linux capture development dependencies
         if: matrix.target == 'Linux x64'
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev pkg-config
-      - name: Build or test native package
-        if: matrix.command != ''
-        run: ${{ matrix.command }}
-      - name: Test macOS capture and export synthetic fMP4 objects
-        if: matrix.target == 'macOS arm64'
-        env:
-          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
-          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
-        run: swift test -c release --package-path desktop/native/macos
-      - name: Validate macOS exports against shared fMP4 contract
-        if: matrix.target == 'macOS arm64'
-        env:
-          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
-        run: cargo test --locked -p proctoring-contracts validates_exported_native_macos_objects_when_requested
       - name: Test Rust capture crate
         if: matrix.manifest != ''
         env:
@@ -191,6 +171,17 @@ jobs:
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
       - name: Compile native shell
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Test native macOS capture and export synthetic fMP4 objects
+        if: runner.os == 'macOS'
+        env:
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
+        run: swift test -c release --package-path desktop/native/macos
+      - name: Validate native macOS fMP4 against the shared contract
+        if: runner.os == 'macOS'
+        env:
+          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
+        run: cargo test --locked -p proctoring-contracts validates_exported_native_macos_objects_when_requested
       - name: Run platform-specific desktop recovery tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
   desktop-toolkit-bundle:
@@ -353,6 +344,7 @@ jobs:
     permissions:
       contents: read
   desktop-installers:
+    needs: [desktop]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
