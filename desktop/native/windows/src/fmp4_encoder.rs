@@ -53,6 +53,8 @@ pub enum Fmp4EncoderError {
     Finalized,
     #[error("sample does not match the configured media track")]
     WrongTrack,
+    #[error("Media Foundation encoder did not expose the codec headers required by the MP4 sink")]
+    CodecHeadersUnavailable,
     #[error("encoder configuration or sample timing is invalid")]
     InvalidConfiguration,
     #[error("file operation failed: {0}")]
@@ -68,9 +70,11 @@ enum Track {
 /// One output file and exactly one media track.
 pub struct Fmp4Encoder {
     writer: Option<IMFSinkWriter>,
+    sink: IMFMediaSink,
     stream: u32,
     track: Track,
     audio_frames_written: u64,
+    codec_headers_set: bool,
     mf_started: bool,
     _apartment: ComApartment,
 }
@@ -125,10 +129,8 @@ impl Fmp4Encoder {
                     output_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_ratio(1, 1))?;
                     output_type
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                    output_type.SetUINT32(
-                        &MF_MT_MPEG2_PROFILE,
-                        eAVEncH264VProfile_ConstrainedBase.0 as u32,
-                    )?;
+                    output_type
+                        .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
 
                     input_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                     input_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -144,6 +146,8 @@ impl Fmp4Encoder {
                     output_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
                     output_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
                     output_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    output_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate / 8)?;
+                    output_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
                     output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
                     // MPEG-4 Audio Object Type 2 is AAC-LC.
                     output_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
@@ -182,9 +186,11 @@ impl Fmp4Encoder {
             startup_guard.0 = false;
             Ok(Self {
                 writer: Some(writer),
+                sink,
                 stream,
                 track,
                 audio_frames_written: 0,
+                codec_headers_set: false,
                 mf_started: true,
                 _apartment: apartment,
             })
@@ -265,6 +271,10 @@ impl Fmp4Encoder {
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
             writer.WriteSample(self.stream, &sample)?;
+            if !self.codec_headers_set {
+                update_sink_codec_headers(writer, &self.sink, self.stream, self.track)?;
+                self.codec_headers_set = true;
+            }
             Ok(())
         }
     }
@@ -278,6 +288,71 @@ impl Fmp4Encoder {
         self.mf_started = false;
         finalize.unwrap_or(Ok(()))?;
         shutdown?;
+        Ok(())
+    }
+}
+
+/// The MP4 sink needs the encoder's negotiated codec configuration, not merely
+/// the requested output type. Sink Writer exposes the actual per-stream MFT;
+/// copy its generated sequence header/configuration to the sink stream before
+/// finalization so the sample description matches the encoded payload.
+fn update_sink_codec_headers(
+    writer: &IMFSinkWriter,
+    sink: &IMFMediaSink,
+    stream: u32,
+    track: Track,
+) -> Result<(), Fmp4EncoderError> {
+    unsafe {
+        let (subtype, header_attribute, required) = match track {
+            Track::Video { .. } => (MFVideoFormat_H264, MF_MT_MPEG_SEQUENCE_HEADER, true),
+            Track::Audio { .. } => (MFAudioFormat_AAC, MF_MT_USER_DATA, false),
+        };
+        let writer_ex: IMFSinkWriterEx = writer.cast()?;
+        let mut encoder_type = None;
+        for transform_index in 0..8 {
+            let mut transform = None;
+            if writer_ex
+                .GetTransformForStream(stream, transform_index, None, &mut transform)
+                .is_err()
+            {
+                break;
+            }
+            let Some(transform) = transform else {
+                break;
+            };
+            let Ok(output_type) = transform.GetOutputCurrentType(0) else {
+                continue;
+            };
+            if output_type.GetGUID(&MF_MT_SUBTYPE).ok() == Some(subtype) {
+                encoder_type = Some(output_type);
+                break;
+            }
+        }
+        let Some(encoder_type) = encoder_type else {
+            return Err(Fmp4EncoderError::CodecHeadersUnavailable);
+        };
+        let Ok(blob_size) = encoder_type.GetBlobSize(&header_attribute) else {
+            return if required {
+                Err(Fmp4EncoderError::CodecHeadersUnavailable)
+            } else {
+                Ok(())
+            };
+        };
+        if blob_size == 0 {
+            return if required {
+                Err(Fmp4EncoderError::CodecHeadersUnavailable)
+            } else {
+                Ok(())
+            };
+        }
+        let mut header = vec![0; blob_size as usize];
+        encoder_type.GetBlob(&header_attribute, &mut header, None)?;
+
+        let sink_stream = sink.GetStreamSinkByIndex(stream)?;
+        let handler = sink_stream.GetMediaTypeHandler()?;
+        let current_type = handler.GetCurrentMediaType()?;
+        current_type.SetBlob(&header_attribute, &header)?;
+        handler.SetCurrentMediaType(&current_type)?;
         Ok(())
     }
 }
