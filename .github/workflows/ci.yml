@@ -123,32 +123,17 @@ jobs:
         run: python -W error::ResourceWarning -m unittest discover -s scripts -p 'test_*.py'
       - run: ruby -ryaml -e 'YAML.load_file("docs/openapi.yaml")'
   desktop:
-    name: Desktop compile + installer (${{ matrix.runner }})
+    name: Desktop compile + recovery tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
-            bundle: deb
-            installer_path: src-tauri/target/release/bundle/deb/*.deb
-            artifact_suffix: linux-deb-ubuntu-22.04
           - runner: ubuntu-24.04
-            bundle: deb
-            installer_path: src-tauri/target/release/bundle/deb/*.deb
-            artifact_suffix: linux-deb-ubuntu-24.04
           - runner: windows-latest
-            bundle: nsis
-            installer_path: src-tauri/target/release/bundle/nsis/*.exe
-            artifact_suffix: windows-nsis-x64
           - runner: macos-15-intel
-            bundle: dmg
-            installer_path: src-tauri/target/release/bundle/dmg/*.dmg
-            artifact_suffix: macos-dmg-x64
           - runner: macos-15
-            bundle: dmg
-            installer_path: src-tauri/target/release/bundle/dmg/*.dmg
-            artifact_suffix: macos-dmg-arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -208,130 +193,6 @@ jobs:
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
       - name: Run platform-specific desktop recovery tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
-      - name: Build unsigned installer package (macOS/Linux)
-        if: runner.os != 'Windows'
-        shell: bash
-        working-directory: desktop
-        env:
-          BUNDLE: ${{ matrix.bundle }}
-        run: |
-          set -euo pipefail
-          key_path="$RUNNER_TEMP/proctoring-ci-updater-key"
-          config_path="$RUNNER_TEMP/proctoring-ci-updater-config.json"
-          trap 'rm -f "$key_path" "$key_path.pub" "$config_path"' EXIT
-          npx tauri signer generate --ci --write-keys "$key_path" >/dev/null
-          python3 - "$key_path.pub" "$config_path" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          public_key_path, config_path = map(Path, sys.argv[1:])
-          public_key = public_key_path.read_text().strip()
-          if not public_key:
-              raise SystemExit("Tauri signer did not write its public key")
-          config = {
-              "plugins": {
-                  "updater": {
-                      "pubkey": public_key,
-                      "endpoints": [
-                          "https://updates.invalid/{{target}}/{{arch}}/{{current_version}}"
-                      ],
-                  }
-              }
-          }
-          config_path.write_text(json.dumps(config))
-          PY
-          export TAURI_SIGNING_PRIVATE_KEY="$key_path"
-          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            for attempt in 1 2 3; do
-              if npx tauri build --bundles "$BUNDLE" --config "$config_path"; then
-                exit 0
-              fi
-              if [[ "$attempt" -lt 3 ]]; then
-                echo "Tauri Linux bundling attempt $attempt failed; retrying the external bundle asset download" >&2
-                sleep 15
-              fi
-            done
-            exit 1
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            bash scripts/tauri-dmg-build-retry.sh --bundles "$BUNDLE" --config "$config_path"
-          else
-            npx tauri build --bundles "$BUNDLE" --config "$config_path"
-          fi
-      - name: Build unsigned installer package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: desktop
-        run: |
-          $keyPath = Join-Path $env:RUNNER_TEMP "proctoring-ci-updater-key"
-          $configPath = Join-Path $env:RUNNER_TEMP "proctoring-ci-updater-config.json"
-          try {
-            npx tauri signer generate --ci --write-keys $keyPath | Out-Null
-            $publicKey = (Get-Content "$keyPath.pub" -Raw).Trim()
-            if ([string]::IsNullOrWhiteSpace($publicKey)) {
-              throw "Tauri signer did not write its public key"
-            }
-            $config = @{
-              plugins = @{
-                updater = @{
-                  pubkey = $publicKey
-                  endpoints = @("https://updates.invalid/{{target}}/{{arch}}/{{current_version}}")
-                }
-              }
-            }
-            $config | ConvertTo-Json -Depth 5 | Set-Content -Path $configPath
-            $env:TAURI_SIGNING_PRIVATE_KEY = $keyPath
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
-            npx tauri build --bundles nsis --config $configPath
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath, "$keyPath.pub", $configPath
-          }
-      - name: Prepare checksummed test installer artifact
-        shell: bash
-        env:
-          INSTALLER_GLOB: ${{ matrix.installer_path }}
-          ARTIFACT_DIR: ${{ runner.temp }}/proctoring-test-installer
-          SOURCE_SHA: ${{ github.sha }}
-          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RUNNER_LABEL: ${{ matrix.runner }}
-        run: |
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          import shutil
-          from pathlib import Path
-
-          root = Path("desktop")
-          output = Path(os.environ["ARTIFACT_DIR"])
-          output.mkdir(parents=True, exist_ok=True)
-          installers = sorted(root.glob(os.environ["INSTALLER_GLOB"]))
-          if not installers:
-              raise SystemExit("No installer matched the qualification artifact path")
-          hashes = []
-          for installer in installers:
-              destination = output / installer.name
-              shutil.copy2(installer, destination)
-              digest = hashlib.sha256(destination.read_bytes()).hexdigest()
-              hashes.append(f"{digest}  {destination.name}")
-          (output / "SHA256SUMS").write_text("\n".join(hashes) + "\n", encoding="utf-8")
-          metadata = {
-              "schema_version": 1,
-              "source_sha": os.environ["SOURCE_SHA"],
-              "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
-              "runner": os.environ["RUNNER_LABEL"],
-              "installers": [line.split("  ", 1)[1] for line in hashes],
-          }
-          (output / "test-build.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-          PY
-      - name: Upload installer for qualification inspection
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-installer-${{ matrix.artifact_suffix }}
-          path: ${{ runner.temp }}/proctoring-test-installer
-          if-no-files-found: error
-          retention-days: ${{ github.ref == 'refs/heads/main' && 30 || 5 }}
   desktop-toolkit-bundle:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
@@ -491,12 +352,10 @@ jobs:
     uses: ./.github/workflows/chart-k8s-smoke.yml
     permissions:
       contents: read
-  desktop-smoke:
-    uses: ./.github/workflows/desktop-smoke.yml
-    permissions:
-      contents: read
-  desktop-linux-packages:
-    uses: ./.github/workflows/desktop-linux-packages.yml
+  desktop-installers:
+    uses: ./.github/workflows/desktop-installers.yml
+    with:
+      identity: test
     permissions:
       contents: read
   fmp4-linux-e2e:
@@ -515,8 +374,7 @@ jobs:
       - platform-entitlements
       - chart
       - chart-k8s-smoke
-      - desktop-smoke
-      - desktop-linux-packages
+      - desktop-installers
       - fmp4-linux-e2e
     runs-on: ubuntu-latest
     steps:
@@ -553,7 +411,7 @@ jobs:
       - name: Download checked installer artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: desktop-installer-*
+          pattern: desktop-test-*
           path: ${{ runner.temp }}/proctoring-installers
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -577,7 +435,7 @@ jobs:
             candidate="proctoring-ci/${image}:candidate"
             test "$(docker image inspect "$candidate" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
           done
-      - name: Publish and verify both tested images by digest
+      - name: Publish and verify all tested images by digest
         env:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
@@ -628,7 +486,7 @@ jobs:
 
           installers = []
           for artifact_dir in sorted(path for path in installer_root.iterdir() if path.is_dir()):
-              metadata_path = artifact_dir / "test-build.json"
+              metadata_path = artifact_dir / "build.json"
               sums_path = artifact_dir / "SHA256SUMS"
               if not metadata_path.is_file() or not sums_path.is_file():
                   raise SystemExit(f"Missing installer metadata in {artifact_dir.name}")
@@ -643,13 +501,13 @@ jobs:
                       raise SystemExit(f"Checksum mismatch for {artifact_dir.name}/{filename}")
                   installers.append({"artifact": artifact_dir.name, "file": filename, "sha256": actual, "runner": metadata.get("runner")})
           expected_artifacts = {
-              "desktop-installer-linux-deb-ubuntu-22.04",
-              "desktop-installer-linux-deb-ubuntu-24.04",
-              "desktop-installer-linux-rpm",
-              "desktop-installer-linux-appimage",
-              "desktop-installer-windows-nsis-x64",
-              "desktop-installer-macos-dmg-x64",
-              "desktop-installer-macos-dmg-arm64",
+              "desktop-test-linux-deb-ubuntu-22.04",
+              "desktop-test-linux-deb-ubuntu-24.04",
+              "desktop-test-linux-rpm",
+              "desktop-test-linux-appimage",
+              "desktop-test-windows-nsis-x64",
+              "desktop-test-macos-dmg-x64",
+              "desktop-test-macos-dmg-arm64",
           }
           observed_artifacts = {item["artifact"] for item in installers}
           if observed_artifacts != expected_artifacts:

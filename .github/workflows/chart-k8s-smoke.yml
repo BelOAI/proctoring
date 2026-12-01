@@ -291,6 +291,12 @@ jobs:
           observed="$(kubectl get deployment proctoring --namespace proctoring -o json | \
             python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(e["value"] for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"]=="API_MAX_IN_FLIGHT"))')"
           [[ "$observed" == 512 ]]
+          kill "$port_forward_pid" >/dev/null 2>&1 || true
+          wait "$port_forward_pid" >/dev/null 2>&1 || true
+          kubectl port-forward --namespace proctoring \
+            service/proctoring 18080:8080 \
+            > "$RUNNER_TEMP/chart-smoke-rollback-port-forward.log" 2>&1 &
+          port_forward_pid=$!
           ready=false
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:18080/readyz >/dev/null; then

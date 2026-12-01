@@ -17,8 +17,16 @@ jobs:
     permissions:
       contents: read
 
+  release-installers:
+    needs: [validate]
+    uses: ./.github/workflows/desktop-installers.yml
+    with:
+      identity: release
+    permissions:
+      contents: read
+
   release:
-    needs: validate
+    needs: [validate, release-installers]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,6 +45,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@beloai'
 
       - uses: actions/setup-python@v5
         with:
@@ -65,6 +75,8 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          echo "owner=${owner,,}" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -150,7 +162,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
+          OWNER: ${{ steps.version.outputs.owner }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
@@ -177,7 +189,7 @@ jobs:
       - name: Download checked desktop installers
         uses: actions/download-artifact@v4
         with:
-          pattern: desktop-installer-*
+          pattern: desktop-release-*
           path: ${{ runner.temp }}/proctoring-desktop-installers
 
       - name: Attach desktop installers to the release bundle
@@ -193,20 +205,20 @@ jobs:
           dist = Path("dist")
           packages = []
           expected = {
-              "desktop-installer-linux-deb-ubuntu-22.04",
-              "desktop-installer-linux-deb-ubuntu-24.04",
-              "desktop-installer-linux-rpm",
-              "desktop-installer-linux-appimage",
-              "desktop-installer-windows-nsis-x64",
-              "desktop-installer-macos-dmg-x64",
-              "desktop-installer-macos-dmg-arm64",
+              "desktop-release-linux-deb-ubuntu-22.04",
+              "desktop-release-linux-deb-ubuntu-24.04",
+              "desktop-release-linux-rpm",
+              "desktop-release-linux-appimage",
+              "desktop-release-windows-nsis-x64",
+              "desktop-release-macos-dmg-x64",
+              "desktop-release-macos-dmg-arm64",
           }
           found = {path.name for path in root.iterdir() if path.is_dir()}
           if found != expected:
               raise SystemExit(f"Expected all seven desktop installer artifacts; found {sorted(found)}")
           for artifact in sorted(found):
               folder = root / artifact
-              metadata_path = folder / "test-build.json"
+              metadata_path = folder / "build.json"
               sums_path = folder / "SHA256SUMS"
               if not metadata_path.is_file() or not sums_path.is_file():
                   raise SystemExit(f"{artifact} is missing build metadata or checksums")
@@ -225,7 +237,7 @@ jobs:
                   shutil.copy2(source, target)
                   actual = hashlib.sha256(target.read_bytes()).hexdigest()
                   matches.append({"artifact": artifact, "file": target_name, "sha256": actual})
-                  (dist / f"test-build-{safe_artifact}.json").write_text(
+              (dist / f"build-{safe_artifact}.json").write_text(
                       json.dumps(metadata, indent=2) + "\n"
                   )
               packages.extend(matches)
@@ -241,21 +253,20 @@ jobs:
 
       - name: Refuse existing immutable OCI version tags
         env:
-          OWNER: ${{ github.repository_owner }}
+          OWNER: ${{ steps.version.outputs.owner }}
           VERSION: ${{ steps.version.outputs.version }}
-          SOURCE_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           owner="${OWNER,,}"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           for image in proctoring-server proctoring-analysis-worker proctoring-platform-entitlements; do
-            for tag in "$VERSION" "$SOURCE_SHA"; do
-              reference="ghcr.io/${owner}/${image}:${tag}"
-              if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-                echo "Refusing to overwrite existing release image tag ${reference}" >&2
-                exit 1
-              fi
-            done
+            reference="ghcr.io/${owner}/${image}:${VERSION}"
+            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
+              echo "Refusing to overwrite existing release image tag ${reference}" >&2
+              exit 1
+            fi
           done
           chart_ref="oci://ghcr.io/${owner}/charts/proctoring:${VERSION}"
           if helm show chart "$chart_ref" >/dev/null 2>&1; then
@@ -272,15 +283,14 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/proctoring-server:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/proctoring-server:${{ github.sha }}
+            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-server:${{ steps.version.outputs.version }}
           provenance: true
           sbom: true
 
       - name: Attest server image digest
         uses: actions/attest@v4
         with:
-          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-server
+          subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-server
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
 
@@ -293,15 +303,14 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements:${{ github.sha }}
+            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-platform-entitlements:${{ steps.version.outputs.version }}
           provenance: true
           sbom: true
 
       - name: Attest Platform entitlement API image digest
         uses: actions/attest@v4
         with:
-          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements
+          subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-platform-entitlements
           subject-digest: ${{ steps.platform_image.outputs.digest }}
           push-to-registry: true
 
@@ -314,15 +323,14 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker:${{ github.sha }}
+            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-analysis-worker:${{ steps.version.outputs.version }}
           provenance: true
           sbom: true
 
       - name: Attest analysis worker image digest
         uses: actions/attest@v4
         with:
-          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker
+          subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-analysis-worker
           subject-digest: ${{ steps.analysis_worker_image.outputs.digest }}
           push-to-registry: true
 
@@ -331,7 +339,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
-          OWNER: ${{ github.repository_owner }}
+          OWNER: ${{ steps.version.outputs.owner }}
         shell: bash
         run: |
           set -euo pipefail
@@ -354,7 +362,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
+          OWNER: ${{ steps.version.outputs.owner }}
         shell: bash
         run: |
           set -euo pipefail
