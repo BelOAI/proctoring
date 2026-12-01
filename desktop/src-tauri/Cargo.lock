@@ -4218,6 +4218,7 @@ name = "proctoring-windows-capture"
 version = "0.1.0"
 dependencies = [
  "proctoring-analysis-runtime",
+ "proctoring-contracts",
  "thiserror 2.0.21",
  "wasapi",
  "windows",
