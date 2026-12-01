@@ -92,17 +92,27 @@ jobs:
         working-directory: desktop
         env:
           PROCTORING_KEYRING_SERVICE: by.beloai.proctoring.smoke
-        run: npx tauri build --features ci-smoke --config src-tauri/tauri.ci.conf.json
-      - name: Install and cold-start Linux AppImage
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            npx tauri build --bundles deb --features ci-smoke --config src-tauri/tauri.ci.conf.json
+          else
+            npx tauri build --features ci-smoke --config src-tauri/tauri.ci.conf.json
+          fi
+      - name: Install and cold-start Linux DEB
         if: runner.os == 'Linux'
         shell: bash
         env:
           PROCTORING_CI_DATA_DIR: ${{ runner.temp }}/proctoring-smoke-profile
         run: |
           set -euo pipefail
-          appimage=$(find desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)
-          test -n "$appimage"
-          chmod +x "$appimage"
+          deb=$(find desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb"
+          package=$(dpkg-deb -f "$deb" Package)
+          binary=$(dpkg-deb -c "$deb" | awk '$6 ~ /^\.\/usr\/bin\// {print "/" substr($6, 3); exit}')
+          test -n "$package"
+          test -n "$binary"
+          sudo dpkg -i "$deb"
+          test -x "$binary"
           mkdir -p "$PROCTORING_CI_DATA_DIR"
           xvfb-run -a bash -c '
             set -euo pipefail
@@ -119,7 +129,7 @@ jobs:
             python3 desktop/scripts/assert_smoke_profile.py
             kill "$app_pid"
             wait "$launcher" || true
-          ' _ "$appimage" "$RUNNER_TEMP/proctoring-smoke.log"
+          ' _ "$binary" "$RUNNER_TEMP/proctoring-smoke.log"
       - name: Install and cold-start Windows NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
