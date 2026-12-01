@@ -254,8 +254,11 @@ jobs:
               fi
             done
             exit 1
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            bash scripts/tauri-dmg-build-retry.sh --bundles "$BUNDLE" --config "$config_path"
+          else
+            npx tauri build --bundles "$BUNDLE" --config "$config_path"
           fi
-          npx tauri build --bundles "$BUNDLE" --config "$config_path"
       - name: Build unsigned installer package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

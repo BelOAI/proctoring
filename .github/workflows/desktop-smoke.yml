@@ -95,6 +95,8 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             npx tauri build --bundles deb --features ci-smoke --config src-tauri/tauri.ci.conf.json
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            bash scripts/tauri-dmg-build-retry.sh --features ci-smoke --config src-tauri/tauri.ci.conf.json
           else
             npx tauri build --features ci-smoke --config src-tauri/tauri.ci.conf.json
           fi
