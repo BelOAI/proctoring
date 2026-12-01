@@ -545,13 +545,17 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+          IMAGE_OWNER: ghcr.io/${{ github.repository_owner }}
         run: |
           set -euo pipefail
+          IMAGE_OWNER="${IMAGE_OWNER,,}"
           mkdir -p "$RUNNER_TEMP/proctoring-published"
           : > "$RUNNER_TEMP/proctoring-published/images.tsv"
           for name in server analysis-worker; do
-            image="${IMAGE_PREFIX,,}/${name}"
+            case "$name" in
+              server) image="${IMAGE_OWNER}/proctoring-server-test" ;;
+              analysis-worker) image="${IMAGE_OWNER}/proctoring-analysis-worker-test" ;;
+            esac
             candidate="proctoring-ci/${name}:candidate"
             sha_tag="${image}:sha-${SOURCE_SHA}"
             run_tag="${image}:sha-${SOURCE_SHA}-${RUN_ID}-${RUN_ATTEMPT}"
