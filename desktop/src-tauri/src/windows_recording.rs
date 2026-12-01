@@ -3936,9 +3936,9 @@ fn to_pcm16_stereo(
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_stale_recovered_temps, missing_coverage_interval,
-        missing_initial_sample_interval, pending_fmp4_recovery_plan, read_staged_metadata,
-        recovered_object_id, recovered_temp_object_id, sample_timestamp_is_newer, segment_expired,
+        cleanup_stale_recovered_temps, missing_coverage_interval, missing_initial_sample_interval,
+        pending_fmp4_recovery_plan, read_staged_metadata, recovered_object_id,
+        recovered_temp_object_id, sample_timestamp_is_newer, segment_expired,
         stage_recovered_prefix, AdmittedRecordingWindow, StagedSegmentMetadata, SEGMENT_NS,
     };
     use uuid::Uuid;
