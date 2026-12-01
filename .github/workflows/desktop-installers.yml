@@ -120,6 +120,10 @@ jobs:
               ;;
           esac
           echo "config_path=$config_path" >> "$GITHUB_OUTPUT"
+      - name: Prepare verified AppImage runtime
+        if: runner.os == 'Linux' && matrix.format == 'appimage'
+        shell: bash
+        run: bash desktop/scripts/prepare-appimage-runtime.sh
       - name: Build Linux package
         if: runner.os == 'Linux'
         shell: bash

@@ -34,6 +34,26 @@ case "$format" in
     ;;
   appimage)
     chmod +x "$package"
+    extracted="${RUNNER_TEMP:-/tmp}/proctoring-appimage-smoke-extract"
+    rm -rf "$extracted"
+    mkdir -p "$extracted"
+    (
+      cd "$extracted"
+      "$package" --appimage-extract >/dev/null
+    )
+    wrapped="$extracted/squashfs-root/AppRun.wrapped"
+    if [[ ! -f "$wrapped" ]]; then
+      echo "AppImage is missing its AppRun.wrapped runtime" >&2
+      find "$extracted/squashfs-root" -maxdepth 2 -type f -name 'AppRun*' -print >&2 || true
+      exit 1
+    fi
+    elf_magic="$(od -An -tx1 -N4 "$wrapped" | tr -d ' \n')"
+    if [[ "$elf_magic" != "7f454c46" ]]; then
+      echo "AppImage AppRun.wrapped is not a valid ELF runtime" >&2
+      file "$wrapped" >&2 || true
+      head -c 160 "$wrapped" >&2 || true
+      exit 1
+    fi
     # --appimage-extract-and-run avoids requiring a FUSE device on hosted runners.
     launch=("$package" --appimage-extract-and-run)
     ;;
@@ -68,7 +88,7 @@ xvfb-run -a bash -c '
   fi
   kill "$app_pid"
   wait "$launcher" || true
-' _ "${launch[@]}" > "$log_path" 2>&1 || {
+' _ "${launch[@]}" || {
   cat "$log_path" >&2
   exit 1
 }
