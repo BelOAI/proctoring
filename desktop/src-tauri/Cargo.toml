@@ -22,6 +22,7 @@ swift-rs = { version = "1.0.9", features = ["build"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+ci-smoke = []
 
 [dependencies]
 proctoring-client-core = { path = "../../crates/client-core" }

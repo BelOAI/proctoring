@@ -13,6 +13,9 @@ DATABASE = "proctoring.sqlite3"
 
 
 def profile_dir() -> Path:
+    test_profile = os.environ.get("PROCTORING_CI_DATA_DIR")
+    if test_profile:
+        return Path(test_profile)
     home = Path.home()
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / IDENTIFIER
