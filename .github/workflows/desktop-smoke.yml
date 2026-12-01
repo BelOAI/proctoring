@@ -1,12 +1,6 @@
 name: Desktop installer smoke
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    paths:
-      - "desktop/**"
-      - ".github/workflows/desktop-smoke.yml"
   workflow_call:
   workflow_dispatch:
 
