@@ -23,6 +23,12 @@ pub struct Fmp4Encoder {
     encoder: Encoder,
 }
 
+// This encoder is moved as an exclusively owned value between its startup
+// blocking task and the dedicated recorder thread. It is never shared or used
+// concurrently; FFmpeg's contexts are independent of the Rust thread that owns
+// them, so moving their owned pointers (including SwsContext) is safe.
+unsafe impl Send for Fmp4Encoder {}
+
 enum Encoder {
     Video {
         context: ffmpeg::encoder::Video,
@@ -447,17 +453,19 @@ fn drain_video(
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
-    drain(&mut *context.0, stream, output)
+    drain(&mut *context.0, ffmpeg::Rational(1, 30), stream, output)
 }
 fn drain_audio(
     context: &mut ffmpeg::encoder::Audio,
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
-    drain(&mut *context.0, stream, output)
+    let encoder_time_base = ffmpeg::Rational(1, context.rate() as i32);
+    drain(&mut *context.0, encoder_time_base, stream, output)
 }
 fn drain(
     context: &mut ffmpeg::codec::encoder::Encoder,
+    encoder_time_base: ffmpeg::Rational,
     stream: usize,
     output: &mut format::context::Output,
 ) -> Result<(), String> {
@@ -467,7 +475,7 @@ fn drain(
             Ok(()) => {
                 packet.set_stream(stream);
                 packet.rescale_ts(
-                    context.time_base(),
+                    encoder_time_base,
                     output
                         .stream(stream)
                         .ok_or("missing mux stream")?
@@ -486,8 +494,8 @@ fn drain(
 }
 fn pixel(name: &str) -> Option<format::Pixel> {
     Some(match name {
-        "bgr0" => format::Pixel::BGR0,
-        "rgb0" => format::Pixel::RGB0,
+        "bgr0" => format::Pixel::BGRZ,
+        "rgb0" => format::Pixel::RGBZ,
         "bgra" => format::Pixel::BGRA,
         "rgba" => format::Pixel::RGBA,
         "bgr24" => format::Pixel::BGR24,
@@ -497,7 +505,7 @@ fn pixel(name: &str) -> Option<format::Pixel> {
 }
 fn pixel_bytes(pixel: format::Pixel) -> Option<usize> {
     Some(match pixel {
-        format::Pixel::BGR0 | format::Pixel::RGB0 | format::Pixel::BGRA | format::Pixel::RGBA => 4,
+        format::Pixel::BGRZ | format::Pixel::RGBZ | format::Pixel::BGRA | format::Pixel::RGBA => 4,
         format::Pixel::BGR24 | format::Pixel::RGB24 => 3,
         _ => return None,
     })
