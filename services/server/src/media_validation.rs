@@ -180,7 +180,7 @@ fn probe_executable(path: &str) -> bool {
 
 async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
     let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32, Option<String>)>(
-        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s USING(session_id) WHERE e.state='verified' AND e.media_validation_status='pending' AND s.storage_status='complete' AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
+        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.state='verified' AND e.media_validation_status='pending' AND s.storage_status='complete' AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
     )
     .fetch_optional(&state.db)
     .await
