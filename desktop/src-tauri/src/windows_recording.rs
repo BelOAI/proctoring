@@ -4101,9 +4101,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("proctoring-temp-cleanup-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).expect("create staging directory");
         let valid_temp = root.join(&name);
+        let foreign_object_id = loop {
+            let candidate = Uuid::new_v4();
+            if candidate != object_id {
+                break candidate;
+            }
+        };
         let foreign_temp = root.join(format!(
             ".{}.{}.recovering.tmp",
-            object_id.to_string().to_uppercase(),
+            foreign_object_id.to_string().to_uppercase(),
             temp_id
         ));
         std::fs::write(&valid_temp, b"partial internal temp").expect("write valid temp");
