@@ -37,7 +37,6 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/proctoring-candidates"

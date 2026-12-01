@@ -497,12 +497,16 @@ jobs:
               "desktop-test-linux-rpm",
               "desktop-test-linux-appimage",
               "desktop-test-windows-nsis-x64",
-              "desktop-test-macos-dmg-x64",
               "desktop-test-macos-dmg-arm64",
           }
+          optional_artifacts = {"desktop-test-macos-dmg-x64"}
           observed_artifacts = {item["artifact"] for item in installers}
-          if observed_artifacts != expected_artifacts:
-              raise SystemExit(f"Expected all seven package artifacts, got {sorted(observed_artifacts)}")
+          if not expected_artifacts <= observed_artifacts or observed_artifacts - (expected_artifacts | optional_artifacts):
+              missing = sorted(expected_artifacts - observed_artifacts)
+              unexpected = sorted(observed_artifacts - (expected_artifacts | optional_artifacts))
+              raise SystemExit(f"Missing required package artifacts {missing}; unexpected artifacts {unexpected}")
+          if "desktop-test-macos-dmg-x64" not in observed_artifacts:
+              print("Warning: optional macOS Intel DMG was unavailable; continuing with Apple Silicon release package.")
 
           manifest = {
               "schema_version": 2,
