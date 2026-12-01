@@ -701,7 +701,7 @@ impl LinuxEvidenceRecorder {
         if units_written > 0 {
             let elapsed = frame.timestamp_ns.saturating_sub(first_timestamp_ns);
             let target = video_slot(elapsed);
-            if target >= MAX_VIDEO_SEGMENT_UNITS {
+            if !video_slot_fits_segment(elapsed) {
                 // A variable-rate source can deliver a frame just before the
                 // wall-clock rotation whose rounded slot is already at the
                 // exclusive end of this object. The previous encoded frame
@@ -2735,7 +2735,9 @@ fn video_slot(elapsed_ns: u64) -> u64 {
 }
 
 fn video_slot_fits_segment(elapsed_ns: u64) -> bool {
-    video_slot(elapsed_ns) < MAX_VIDEO_SEGMENT_UNITS
+    let half_frame_ns = VIDEO_FRAME_DURATION_NS.div_ceil(2);
+    elapsed_ns.saturating_add(half_frame_ns) < SEGMENT_NS
+        && video_slot(elapsed_ns) < MAX_VIDEO_SEGMENT_UNITS
 }
 
 fn audio_packet_end_ns(timestamp_ns: u64, frames: u64, sample_rate: u32) -> u64 {

@@ -58,7 +58,9 @@ impl Fmp4Encoder {
             .map_err(Clone::clone)?;
         let mut output = format::output_as(&path, "mp4").map_err(err)?;
         let mut options = Dictionary::new();
-        options.set("movflags", "empty_moov+default_base_moof+frag_keyframe");
+        // Every packet can end a fragment so audio-only streams are finalized
+        // without waiting for video keyframes that do not exist.
+        options.set("movflags", "empty_moov+default_base_moof+frag_every_frame");
         let encoder = match source {
             SourceFormat::Video {
                 width,
@@ -86,6 +88,13 @@ impl Fmp4Encoder {
                 context.set_frame_rate(Some((30, 1)));
                 context.set_gop(30);
                 context.set_max_b_frames(0);
+                // Avoid FFmpeg's legacy generic defaults that libx264 rejects,
+                // even when its private preset option is provided.
+                context.set_me_range(16);
+                context.set_qmin(10);
+                context.set_qmax(51);
+                context.set_i_quant_factor(1.4);
+                context.set_b_quant_factor(1.3);
                 if global {
                     context.set_flags(codec::flag::Flags::GLOBAL_HEADER);
                 }
@@ -427,21 +436,16 @@ fn flush_resampler(
 ) -> Result<usize, String> {
     let mut total_samples = 0_usize;
     loop {
-        let Some(delay) = resampler.delay() else {
-            break;
-        };
-        let capacity = usize::try_from(delay.output.max(1))
-            .unwrap_or(MAX_RESAMPLER_FLUSH_SAMPLES)
-            .min(MAX_RESAMPLER_FLUSH_SAMPLES);
-        let mut converted = frame::Audio::new(output_format, capacity, output_layout);
+        let mut converted =
+            frame::Audio::new(output_format, MAX_RESAMPLER_FLUSH_SAMPLES, output_layout);
         converted.set_rate(output_rate);
-        let remaining = resampler.flush(&mut converted).map_err(err)?;
+        resampler.flush(&mut converted).map_err(err)?;
         let samples = converted.samples();
         if samples > 0 {
             consume(&converted)?;
             total_samples = total_samples.saturating_add(samples);
         }
-        if samples == 0 || remaining.is_none() {
+        if samples == 0 {
             break;
         }
     }
