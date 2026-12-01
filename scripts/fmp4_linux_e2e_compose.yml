@@ -55,7 +55,7 @@ services:
       S3_BUCKET: proctoring-e2e
       LIVEKIT_URL: ws://127.0.0.1:7880
       LIVEKIT_API_KEY: e2e-key
-      LIVEKIT_API_SECRET: e2e-secret
+      LIVEKIT_API_SECRET: e2e-only-livekit-secret-with-more-than-32-bytes
     ports:
       - "127.0.0.1:${FMP4_E2E_API_PORT:-18080}:8080"
 
