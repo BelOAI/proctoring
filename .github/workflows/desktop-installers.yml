@@ -58,7 +58,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
-          key: desktop-${{ inputs.identity }}-${{ matrix.runner }}-${{ matrix.format }}
+          key: desktop-${{ runner.os }}-${{ runner.arch }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -181,6 +181,8 @@ jobs:
           Start-Process $installer.FullName -ArgumentList @('/S', "/LOG=$installerLog", "/D=$installDir") -Wait
           $app = Get-ChildItem $installDir -Filter '*.exe' -Recurse | Where-Object { $_.Name -match 'Proctoring' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $app) { Get-Content $installerLog; Get-ChildItem $installDir -Recurse; throw 'Installed app executable not found' }
+          Write-Output "Installed application executable: $app"
+          Write-Output "Expected isolated app profile: $env:APPDATA\com.beloai.proctoring.ci"
           $p = Start-Process $app -PassThru
           for ($i = 0; $i -lt 45 -and $p.MainWindowHandle -eq 0 -and -not $p.HasExited; $i++) {
             Start-Sleep -Seconds 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 
@@ -25,8 +26,20 @@ def profile_dir() -> Path:
 def main() -> int:
     directory = profile_dir()
     database = directory / DATABASE
+    deadline = time.monotonic() + 20
+    while not database.is_file() and time.monotonic() < deadline:
+        time.sleep(0.25)
     if not database.is_file():
         print(f"Tauri smoke profile database was not created: {database}", file=sys.stderr)
+        if os.name == "nt":
+            for root in (os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA")):
+                if root and Path(root).is_dir():
+                    try:
+                        candidates = Path(root).rglob(DATABASE)
+                        for candidate in candidates:
+                            print(f"Found database at: {candidate}", file=sys.stderr)
+                    except OSError as error:
+                        print(f"Could not search {root}: {error}", file=sys.stderr)
         return 1
     if database.stat().st_size == 0:
         print(f"Tauri smoke profile database is empty: {database}", file=sys.stderr)
