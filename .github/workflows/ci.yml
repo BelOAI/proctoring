@@ -158,6 +158,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: desktop-${{ runner.os }}-${{ runner.arch }}
       - name: Install Clang 22 for LiveKit WebRTC bindings
         if: runner.os == 'Linux'
         shell: bash
@@ -234,6 +243,18 @@ jobs:
           PY
           export TAURI_SIGNING_PRIVATE_KEY="$key_path"
           export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            for attempt in 1 2 3; do
+              if npx tauri build --bundles "$BUNDLE" --config "$config_path"; then
+                exit 0
+              fi
+              if [[ "$attempt" -lt 3 ]]; then
+                echo "Tauri Linux bundling attempt $attempt failed; retrying the external bundle asset download" >&2
+                sleep 15
+              fi
+            done
+            exit 1
+          fi
           npx tauri build --bundles "$BUNDLE" --config "$config_path"
       - name: Build unsigned installer package (Windows)
         if: runner.os == 'Windows'
@@ -264,6 +285,7 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath, "$keyPath.pub", $configPath
           }
       - name: Prepare checksummed test installer artifact
+        shell: bash
         env:
           INSTALLER_GLOB: ${{ matrix.installer_path }}
           ARTIFACT_DIR: ${{ runner.temp }}/proctoring-test-installer
@@ -271,7 +293,7 @@ jobs:
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
-          python3 - <<'PY'
+          python - <<'PY'
           import hashlib
           import json
           import os
