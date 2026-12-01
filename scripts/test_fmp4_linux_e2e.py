@@ -12,6 +12,23 @@ SPEC.loader.exec_module(MODULE)
 
 
 class Fmp4LinuxE2eTests(unittest.TestCase):
+    def test_session_revision_must_advance_after_each_outbox_event(self):
+        self.assertEqual(MODULE.assert_session_revision({"revision": 1}, 1, "admission"), 1)
+        self.assertEqual(MODULE.assert_session_revision({"revision": 2}, 2, "evidence registration"), 2)
+        with self.assertRaisesRegex(RuntimeError, "revision/outbox invariant failed"):
+            MODULE.assert_session_revision({"revision": 1}, 2, "first post-admission event")
+        with self.assertRaisesRegex(RuntimeError, "revision/outbox invariant failed"):
+            MODULE.assert_session_revision({"revision": "2"}, 2, "evidence verification")
+
+    def test_duplicate_outbox_revision_does_not_satisfy_next_session_revision(self):
+        revisions = [1, 2, 3, 4]
+        observed = 0
+        for expected in revisions:
+            observed = MODULE.assert_session_revision({"revision": expected}, expected, "outbox event")
+        self.assertEqual(observed, 4)
+        with self.assertRaisesRegex(RuntimeError, "expected 4, observed 3"):
+            MODULE.assert_session_revision({"revision": 3}, 4, "duplicate outbox revision")
+
     def test_only_compose_internal_minio_signed_urls_are_accepted(self):
         accepted = MODULE.validate_compose_storage_url(
             "http://s3:9090/proctoring-e2e/object?X-Amz-Signature=synthetic"

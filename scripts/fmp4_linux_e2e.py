@@ -80,6 +80,20 @@ def expect(status: int, expected: tuple[int, ...], body: bytes, phase: str) -> d
     return value
 
 
+def assert_session_revision(snapshot: dict[str, Any], expected: int, phase: str) -> int:
+    observed = snapshot.get("revision")
+    if type(observed) is not int or observed != expected:
+        raise RuntimeError(
+            f"{phase} session revision/outbox invariant failed: expected {expected}, observed {observed!r}"
+        )
+    return observed
+
+
+def get_session_snapshot(api: str, session_id: str, credential: str) -> dict[str, Any]:
+    status, body, _ = request(f"{api}/v1/sessions/{session_id}", "GET", credential)
+    return expect(status, (200,), body, "session status read")
+
+
 def validate_compose_storage_url(url: str) -> urllib.parse.ParseResult:
     parsed = urllib.parse.urlparse(url)
     if (parsed.scheme != "http" or parsed.hostname != "s3" or parsed.port != 9090
@@ -134,6 +148,12 @@ def inside_compose(args: argparse.Namespace) -> int:
         )
         admitted = expect(status, (200, 201), body, "session admission")
         session_id, credential = admitted["session_id"], admitted["credential"]
+        revision_checks = [{
+            "stage": "admission",
+            "revision": assert_session_revision(
+                get_session_snapshot(api, session_id, credential), 1, "admission"
+            ),
+        }]
         reviewer_entitlement = {
             "id": f"fmp4-review-{run_id}", "kind": "reviewer", "host_reference": None,
             "session_id": session_id, "collection_id": collection_id,
@@ -153,6 +173,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         ]
         sources: list[dict[str, Any]] = []
         e2e_objects: list[dict[str, Any]] = []
+        expected_session_revision = 1
         finalization_baseline = int(time.time() * 1000)
         for source_index, (source_id, fixture_path, content_type) in enumerate(fixtures):
             fixture = synthetic.read_media_fixture(fixture_path, content_type)
@@ -178,6 +199,12 @@ def inside_compose(args: argparse.Namespace) -> int:
                 upload = expect(status, (200, 201), body, "evidence registration")
                 if upload.get("object_id") != object_id or upload.get("state") != "uploading":
                     raise RuntimeError("evidence registration did not return the expected upload")
+                expected_session_revision += 1
+                observed_revision = assert_session_revision(
+                    get_session_snapshot(api, session_id, credential), expected_session_revision,
+                    "evidence registration",
+                )
+                revision_checks.append({"stage": "evidence registration", "revision": observed_revision})
                 ack_ms = int(time.time() * 1000)
                 storage_url = upload.get("upload_url")
                 required_headers = upload.get("required_headers")
@@ -203,6 +230,12 @@ def inside_compose(args: argparse.Namespace) -> int:
                         or receipt.get("size_bytes") != fixture["size"]
                         or receipt.get("sha256") != fixture["sha256"]):
                     raise RuntimeError("storage receipt did not match uploaded bytes")
+                expected_session_revision += 1
+                observed_revision = assert_session_revision(
+                    get_session_snapshot(api, session_id, credential), expected_session_revision,
+                    "storage verification",
+                )
+                revision_checks.append({"stage": "storage verification", "revision": observed_revision})
                 window = {
                     **registration, "finalized_at_ms": finalized_at_ms,
                     "transfer_started_at_ms": transfer_started_at_ms,
@@ -233,6 +266,12 @@ def inside_compose(args: argparse.Namespace) -> int:
         manifest_receipt = expect(status, (200, 201), body, "manifest completion")
         if manifest_receipt.get("storage_status") != "complete" or manifest_receipt.get("object_count") != 4:
             raise RuntimeError("manifest receipt did not complete for all four verified fixtures")
+        expected_session_revision += 1
+        observed_revision = assert_session_revision(
+            get_session_snapshot(api, session_id, credential), expected_session_revision,
+            "manifest completion",
+        )
+        revision_checks.append({"stage": "manifest completion", "revision": observed_revision})
 
         deadline = time.monotonic() + 90
         playback: dict[str, Any] = {}
@@ -240,8 +279,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         while time.monotonic() < deadline:
             status, body, _ = request(f"{api}/v1/sessions/{session_id}/playback", "GET", reviewer_token)
             playback = expect(status, (200,), body, "playback status read")
-            status, body, _ = request(f"{api}/v1/sessions/{session_id}", "GET", credential)
-            snapshot = expect(status, (200,), body, "session status read")
+            snapshot = get_session_snapshot(api, session_id, credential)
             items = playback.get("items", [])
             if len(items) == 4 and all(item.get("media_validation_status") == "valid" for item in items):
                 break
@@ -253,6 +291,15 @@ def inside_compose(args: argparse.Namespace) -> int:
             raise RuntimeError("server media validation did not finish valid for all four fixtures")
         if snapshot.get("media_validation_status") != "complete":
             raise RuntimeError("session media_validation_status did not reach complete")
+        expected_session_revision += 5  # Four object validation rows and the aggregate status update.
+        observed_revision = assert_session_revision(snapshot, expected_session_revision, "media validation completion")
+        revision_checks.append({"stage": "media validation completion", "revision": observed_revision})
+        validation_status_by_id = {
+            item.get("object_id"): item.get("media_validation_status") for item in items
+        }
+        for source in sources:
+            for window in source["windows"]:
+                window["media_validation_status"] = validation_status_by_id.get(window["object_id"])
 
         finished_wall_ms = int(time.time() * 1000)
         manifest = {
@@ -290,6 +337,11 @@ def inside_compose(args: argparse.Namespace) -> int:
                 "session_admitted": True, "registered_objects": 4,
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
                 "server_fmp4_validation_valid": 4, "session_media_validation_status": "complete",
+                "session_revision_after_admission": 1,
+                "session_revision_after_manifest": expected_session_revision - 5,
+                "session_revision_after_validation": snapshot["revision"],
+                "admission_and_event_outbox_revisions_contiguous": True,
+                "session_revision_checkpoints": revision_checks,
             },
             "objects": e2e_objects,
             "qualification_report_result": qualification_report["result"],
