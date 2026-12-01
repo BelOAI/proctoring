@@ -284,7 +284,20 @@ def inside_compose(args: argparse.Namespace) -> int:
             if len(items) == 4 and all(item.get("media_validation_status") == "valid" for item in items):
                 break
             if any(item.get("media_validation_status") in ("invalid", "unavailable") for item in items):
-                raise RuntimeError("server media validator rejected or could not validate an uploaded fixture")
+                failed = [
+                    {
+                        "object_id": item.get("object_id"),
+                        "source_id": item.get("source_id"),
+                        "content_type": item.get("content_type"),
+                        "media_validation_status": item.get("media_validation_status"),
+                    }
+                    for item in items
+                    if item.get("media_validation_status") in ("invalid", "unavailable")
+                ]
+                raise RuntimeError(
+                    "server media validator rejected or could not validate uploaded fixtures: "
+                    + json.dumps(failed, sort_keys=True)
+                )
             time.sleep(1)
         items = playback.get("items", [])
         if len(items) != 4 or any(item.get("media_validation_status") != "valid" for item in items):

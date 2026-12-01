@@ -127,6 +127,16 @@ async fn run_one(state: &ValidationState) -> Result<bool, String> {
             "ffprobe is not installed at FFPROBE_PATH; media remains unvalidated".into(),
         )
     };
+    if let Outcome::Invalid(reason) | Outcome::Unavailable(reason) = &outcome {
+        tracing::warn!(
+            session_id = %claim.session_id,
+            object_id = %claim.object_id,
+            media_profile = ?claim.media_profile,
+            content_type = %claim.content_type,
+            %reason,
+            "stored evidence media validation did not succeed"
+        );
+    }
     match &outcome {
         Outcome::Retry(reason) if claim.attempt < MAX_ATTEMPTS => {
             defer_retry(state, &claim, reason).await?;
