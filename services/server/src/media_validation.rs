@@ -298,6 +298,9 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
             ));
         }
     }
+    if let Err(error) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+        return Outcome::Unavailable(format!("could not flush private validation file: {error}"));
+    }
     drop(file);
     drop(permit);
     if bytes_written != claim.size_bytes {
