@@ -1137,7 +1137,10 @@ async fn register_evidence(
             PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|_| unavailable())?,
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| {
+            tracing::error!(error = %error, "failed to create signed evidence upload URL");
+            unavailable()
+        })?;
     let mut required_headers = std::collections::BTreeMap::new();
     required_headers.insert("content-type".to_owned(), body.content_type);
     required_headers.insert("content-md5".to_owned(), body.content_md5);
