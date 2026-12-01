@@ -242,7 +242,7 @@ export interface paths {
         put?: never;
         /**
          * Add an immutable human review note
-         * @description Requires review:annotate for the exact session or its collection and a closed, stored session. Reuse annotation_id after a lost response. Notes are distinct from automated findings.
+         * @description Requires review:annotate for the exact session or its collection and a closed, stored session. Notes may anchor a point or an inclusive timeline interval. Reuse annotation_id after a lost response. Notes are distinct from automated findings.
          */
         post: operations["createReviewAnnotation"];
         delete?: never;
@@ -327,8 +327,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Return short-lived, scoped URLs for stored session segments
-         * @description Requires review:read for the exact session or collection and a completed manifest. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline. Media validation status remains explicit and pending/invalid objects must not be treated as verified playable media.
+         * Return stored session segments and URLs for validated media
+         * @description Requires review:read for the exact session or collection and a completed manifest. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline.
          */
         get: operations["getPlaybackPage"];
         put?: never;
@@ -459,6 +459,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sessions/{session_id}/live-view/consents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record participant consent for one host-authorized live source
+         * @description Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants. Screen sharing remains the compatibility default for older entitlements.
+         */
+        post: operations["consentLiveMediaSource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/live-view/consents/{source}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke participant consent for a live source */
+        delete: operations["revokeLiveMediaConsent"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sessions/{session_id}/live-view/publisher/{lease_id}/renew": {
         parameters: {
             query?: never;
@@ -575,7 +612,30 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ChangeEvent: {
+            /** @description Globally monotonic durable outbox cursor within the collection feed */
+            cursor: number;
+            /** Format: uuid */
+            session_id: string;
+            /** @description Monotonic revision for this session aggregate */
+            revision: number;
+            event_type: string;
+            /** @description Event-specific versioned payload; consumers must tolerate unknown fields and event types. review.annotation.created includes annotation_id, annotation_sequence, at_ms, nullable ended_at_ms, and actor. */
+            payload: Record<string, never>;
+        };
+        ChangePage: {
+            /** Format: uuid */
+            collection_id: string;
+            items: components["schemas"]["ChangeEvent"][];
+            /** @description Highest cursor scanned for this collection; persist only after the projection transaction commits */
+            next_cursor: number;
+        };
         SessionCapabilities: {
+            /**
+             * @description The recording media profile requested and acknowledged by the capability response
+             * @enum {string}
+             */
+            media_profile?: "fmp4-v1";
             /** Format: uuid */
             session_id: string;
             /** @description Operation scopes bound to the admitted entitlement; values are defined by the configured host policy. */
@@ -589,6 +649,25 @@ export interface components {
             retention_deadline: number;
             /** @description Host-issued policy for this admitted participant; null means process-risk sampling is not authorized or configured. */
             process_risk_policy: components["schemas"]["ProcessRiskPolicy"] | null;
+            live_media_policy: components["schemas"]["LiveMediaPolicy"];
+        };
+        /** @enum {string} */
+        LiveMediaSource: "screen_share" | "microphone" | "camera" | "system_audio";
+        /** @description Immutable host-issued source allowlist. Claims omitting this field resolve to screen_share only. Optional sources require a participant consent record bound to this session and policy version before they are granted to LiveKit. */
+        LiveMediaPolicy: {
+            version: number;
+            allowed_sources: components["schemas"]["LiveMediaSource"][];
+        };
+        LiveMediaConsentRequest: {
+            source: components["schemas"]["LiveMediaSource"];
+            policy_version: number;
+        };
+        LiveMediaConsentReceipt: {
+            /** Format: uuid */
+            session_id: string;
+            source: components["schemas"]["LiveMediaSource"];
+            policy_version: number;
+            accepted_at_ms: number;
         };
         /** @description Compact serialized JSON policy is limited to 2,048 bytes so admitted clients can cache it in supported OS credential stores. */
         ProcessRiskPolicy: {
@@ -610,6 +689,11 @@ export interface components {
             size_bytes: number;
             /** @enum {string} */
             content_type: "video/mp4" | "audio/mp4" | "application/json" | "application/octet-stream";
+            /**
+             * @description When set, registration must describe one fMP4 object no larger than 64 MiB and no longer than 30000 ms. Omitted for legacy MP4 clients.
+             * @enum {string}
+             */
+            media_profile?: "fmp4-v1";
             sha256: string;
             content_md5: string;
         };
@@ -672,7 +756,7 @@ export interface components {
             /** Format: uuid */
             object_id: string;
             /** @enum {string} */
-            state: "active" | "completed";
+            state: "active" | "completing" | "completed";
             part_size_bytes: number;
             expected_parts: number;
             parts: components["schemas"]["MultipartPart"][];
@@ -703,6 +787,8 @@ export interface components {
             session_id: string;
             /** @enum {string} */
             role: "viewer" | "publisher";
+            /** @description LiveKit track sources authorized by this grant; empty for viewers. */
+            publish_sources: ("camera" | "microphone" | "screen_share" | "screen_share_audio")[];
             room: string;
             participant_identity: string;
             /** Format: uri */
@@ -750,6 +836,8 @@ export interface components {
              */
             annotation_id: string;
             at_ms: number;
+            /** @description Inclusive end of the highlighted interval; must be greater than or equal to at_ms and within the session timeline */
+            ended_at_ms?: number | null;
             text: string;
         };
         ReviewAnnotation: {
@@ -759,6 +847,8 @@ export interface components {
             session_id: string;
             sequence: number;
             at_ms: number;
+            /** @description Inclusive end of the highlighted interval */
+            ended_at_ms?: number | null;
             text: string;
             /** @description Unix timestamp in seconds */
             created_at: number;
@@ -859,17 +949,19 @@ export interface components {
             ended_at_ms: number;
             size_bytes: number;
             content_type: string;
+            /** @enum {string} */
+            media_profile?: "fmp4-v1";
             sha256: string;
             integrity_verification: components["schemas"]["EvidenceIntegrityVerification"];
             /** @enum {string} */
             media_validation_status: "pending" | "valid" | "invalid" | "unavailable";
             /**
              * Format: uri
-             * @description Presigned object GET URL; never persists beyond expires_at
+             * @description Presigned object GET URL; present only after media validation succeeds
              */
-            url: string;
-            /** @description Unix timestamp in seconds */
-            expires_at: number;
+            url?: string | null;
+            /** @description Unix timestamp in seconds; present only with a signed playback URL */
+            expires_at?: number | null;
         };
         PlaybackPage: {
             items: components["schemas"]["PlaybackItem"][];
@@ -888,6 +980,7 @@ export interface components {
             objects_remaining: number;
         };
         AuditEvent: {
+            /** @description Durable cursor ordered within this session; advance only after processing the page transaction */
             cursor: number;
             /** Format: uuid */
             session_id: string;
@@ -898,6 +991,7 @@ export interface components {
         };
         AuditPage: {
             items: components["schemas"]["AuditEvent"][];
+            /** @description Highest audit cursor returned for this session; persist only after processing the page transaction */
             next_cursor: number;
         };
     };
@@ -1094,7 +1188,10 @@ export interface operations {
     };
     getSessionCapabilities: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Request explicit acknowledgement of the supported recording profile. */
+                media_profile?: "fmp4-v1";
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -1646,7 +1743,7 @@ export interface operations {
                     "application/json": components["schemas"]["ReviewAnnotation"];
                 };
             };
-            /** @description Invalid text or timestamp outside the session timeline */
+            /** @description Invalid text or point/interval outside the session timeline */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2017,7 +2114,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Page of verified stored objects with bounded presigned GET URLs */
+            /** @description Page of verified stored objects; valid media includes a bounded presigned GET URL */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2360,6 +2457,74 @@ export interface operations {
             };
         };
     };
+    consentLiveMediaSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LiveMediaConsentRequest"];
+            };
+        };
+        responses: {
+            /** @description Consent recorded for this session and policy version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiveMediaConsentReceipt"];
+                };
+            };
+            /** @description Invalid or expired session credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session does not authorize publishing this source */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revokeLiveMediaConsent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+                source: components["schemas"]["LiveMediaSource"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Consent revoked; subsequent publisher grants omit the source */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired session credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     renewLivePublisherLease: {
         parameters: {
             query?: never;
@@ -2550,12 +2715,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        /** Format: uuid */
-                        collection_id: string;
-                        next_cursor: number;
-                        items: Record<string, never>[];
-                    };
+                    "application/json": components["schemas"]["ChangePage"];
                 };
             };
             /** @description Invalid cursor or page limit */

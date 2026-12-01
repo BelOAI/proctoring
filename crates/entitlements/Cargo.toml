@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Trusted host-side builder for versioned Proctoring OIDC claims"
 
 [dependencies]
+proctoring-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

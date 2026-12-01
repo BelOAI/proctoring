@@ -5,6 +5,8 @@ mod linux_capture;
 #[cfg(target_os = "linux")]
 mod linux_capture_runtime;
 #[cfg(target_os = "linux")]
+mod linux_fmp4;
+#[cfg(target_os = "linux")]
 mod linux_live_publisher;
 #[cfg(target_os = "linux")]
 mod linux_ocr;
@@ -41,6 +43,8 @@ use uuid::Uuid;
 
 pub(crate) struct DesktopState {
     pub(crate) journal: Arc<Mutex<Journal>>,
+    pub(crate) upload_wakeup: Arc<tokio::sync::Notify>,
+    pub(crate) upload_gate: Arc<tokio::sync::Semaphore>,
 }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +55,8 @@ struct DesktopStatus {
     integration: IntegrationAvailability,
     authorization: auth::AuthorizationStatus,
     queued_events: i64,
+    pending_evidence_uploads: i64,
+    confirmed_evidence_uploads: i64,
 }
 
 #[derive(serde::Serialize)]
@@ -61,23 +67,28 @@ struct IntegrationAvailability {
 }
 
 impl IntegrationAvailability {
-    fn current() -> Self {
+    fn current(authorization: &auth::AuthorizationStatus) -> Self {
         let configured = option_env!("PROCTORING_OIDC_ISSUER").is_some()
             && option_env!("PROCTORING_OIDC_CLIENT_ID").is_some()
             && option_env!("PROCTORING_API_BASE").is_some();
+        let admitted = authorization.state == "admitted";
         Self {
-            state: if configured {
+            state: if configured && admitted {
+                "ready"
+            } else if configured {
                 "configured"
             } else {
                 "not_configured"
             },
-            blockers: if configured {
-                vec!["The host identity provider must register proctoring://oauth/callback."]
-            } else {
+            blockers: if !configured {
                 vec![
                     "Set PROCTORING_OIDC_ISSUER, PROCTORING_OIDC_CLIENT_ID, and PROCTORING_API_BASE in the branded build.",
                     "The host identity provider must register proctoring://oauth/callback.",
                 ]
+            } else if !admitted {
+                vec!["Sign in and admit a recording window before starting capture."]
+            } else {
+                vec![]
             },
         }
     }
@@ -109,19 +120,23 @@ fn desktop_status(
     state: State<'_, DesktopState>,
     auth: State<'_, auth::AuthorizationState>,
 ) -> Result<DesktopStatus, String> {
-    let queued_events = state
+    let authorization = auth::status(&auth);
+    let journal = state
         .journal
         .lock()
-        .map_err(|_| "local store lock unavailable")?
-        .queued_event_count()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "local store lock unavailable")?;
+    let queued_events = journal.queued_event_count().map_err(|e| e.to_string())?;
+    let (pending_evidence_uploads, confirmed_evidence_uploads) =
+        journal.upload_totals().map_err(|e| e.to_string())?;
     Ok(DesktopStatus {
         version: env!("CARGO_PKG_VERSION"),
         update_channel: option_env!("PROCTORING_UPDATE_CHANNEL").unwrap_or("unconfigured"),
         capture: capture::availability(),
-        integration: IntegrationAvailability::current(),
-        authorization: auth::status(&auth),
+        integration: IntegrationAvailability::current(&authorization),
+        authorization,
         queued_events,
+        pending_evidence_uploads,
+        confirmed_evidence_uploads,
     })
 }
 
@@ -159,6 +174,49 @@ fn pending_events(
         .map_err(|e| e.to_string())
 }
 
+fn is_active_capture_state(state: &str) -> bool {
+    matches!(
+        state,
+        "starting" | "recording" | "stopping" | "recovering" | "raw_capture_only"
+    )
+}
+
+fn recording_active(app: &tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = app
+            .state::<macos_capture_runtime::MacCaptureState>()
+            .status()?;
+        Ok(is_active_capture_state(&status.state))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let status = windows_capture::windows_recording_status(app.state())?;
+        Ok(is_active_capture_state(&status.state))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let capture = linux_capture::linux_capture_status(app.state())?;
+        let recorder = linux_capture::linux_recording_status(app.state())?;
+        Ok(is_active_capture_state(capture.state) || is_active_capture_state(&recorder.state))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn check_update_safety(app: tauri::AppHandle) -> Result<(), String> {
+    if recording_active(&app)? {
+        return Err(
+            "Stop recording and wait for local recovery before installing the update.".into(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn finalize_session(
     app: tauri::AppHandle,
@@ -166,36 +224,15 @@ async fn finalize_session(
 ) -> Result<auth::SessionCompletionReport, String> {
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
+    if recording_active(&app)? {
+        return Err("Stop native capture before finalizing this session.".into());
+    }
     #[cfg(target_os = "macos")]
-    {
-        let capture = app.state::<macos_capture_runtime::MacCaptureState>();
-        let status = capture.status()?;
-        if matches!(
-            status.state.as_str(),
-            "recovering" | "starting" | "recording" | "stopping"
-        ) {
-            return Err("Stop native capture before finalizing this session.".into());
-        }
-        capture.reconcile_before_manifest(session_id).await?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let capture = app.state::<linux_capture::LinuxCaptureState>();
-        let status = linux_capture::linux_recording_status(capture)?;
-        if status.state == "recording" {
-            return Err("Stop native capture before finalizing this session.".into());
-        }
-    }
+    app.state::<macos_capture_runtime::MacCaptureState>()
+        .reconcile_before_manifest(session_id)
+        .await?;
     #[cfg(target_os = "windows")]
-    {
-        let capture = app.state::<windows_capture::WindowsCaptureState>();
-        let status = windows_capture::windows_recording_status(capture)?;
-        if matches!(status.state.as_str(), "starting" | "recording" | "stopping") {
-            return Err("Stop Windows native capture before finalizing this session.".into());
-        }
-        let publisher = app.state::<windows_live_publisher::WindowsLivePublisherState>();
-        windows_live_publisher::stop_for_capture(&publisher).await?;
-    }
+    windows_live_publisher::stop_for_capture(&app.state()).await?;
     auth::complete_session_work(app, session_id).await
 }
 
@@ -213,10 +250,18 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
+            let mut db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
                 .map_err(std::io::Error::other)?;
+            let upload_wakeup = Arc::new(tokio::sync::Notify::new());
+            let notifier = Arc::clone(&upload_wakeup);
+            db.set_segment_ready_callback(move || {
+                notifier.notify_waiters();
+                notifier.notify_one();
+            });
             app.manage(DesktopState {
                 journal: Arc::new(Mutex::new(db)),
+                upload_wakeup,
+                upload_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             });
             app.manage(auth::AuthorizationState::default());
             app.manage(live_publisher::LivePublisherState::default());
@@ -260,6 +305,7 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        check_update_safety,
         local_sessions,
         create_local_session,
         pending_events,
@@ -286,9 +332,10 @@ pub fn run() {
         windows_live_publisher::windows_live_publisher_start,
         windows_live_publisher::windows_live_publisher_stop
     ]);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        check_update_safety,
         local_sessions,
         create_local_session,
         pending_events,
@@ -302,7 +349,20 @@ pub fn run() {
         live_publisher::live_publisher_stop
     ]);
     #[cfg(target_os = "linux")]
-    let app = app.invoke_handler(tauri::generate_handler![
+    let app = builder.invoke_handler(tauri::generate_handler![
+        desktop_status,
+        check_update_safety,
+        local_sessions,
+        create_local_session,
+        pending_events,
+        auth::authorization_status,
+        auth::begin_authorization,
+        auth::sync_session,
+        finalize_session,
+        live_publisher::live_publisher_status,
+        live_publisher::live_publisher_start,
+        live_publisher::live_publisher_renew,
+        live_publisher::live_publisher_stop,
         linux_capture::linux_list_x11_displays,
         linux_capture::linux_audio_devices,
         linux_capture::linux_camera_devices,
@@ -322,8 +382,9 @@ pub fn run() {
         linux_live_publisher::linux_live_publisher_stop
     ]);
     #[cfg(target_os = "macos")]
-    let app = app.invoke_handler(tauri::generate_handler![
+    let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        check_update_safety,
         local_sessions,
         create_local_session,
         pending_events,

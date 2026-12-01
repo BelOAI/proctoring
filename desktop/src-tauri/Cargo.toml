@@ -59,6 +59,7 @@ livekit = { version = "=0.12.1", default-features = false, features = ["native",
 [target.'cfg(target_os = "linux")'.dependencies]
 proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
 proctoring-linux-capture = { path = "../native/linux" }
+ffmpeg-next = { version = "6.1.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
 
 [patch.crates-io]

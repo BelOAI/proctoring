@@ -17,8 +17,9 @@ use proctoring_analysis_runtime::activity::{
     ProcessRiskObservation, ProcessRiskPolicy, ProcessRiskState, ProcessRule,
 };
 use proctoring_analysis_runtime::gaze::{
-    CalibrationTarget, GazeAnalyzer, GazeBackend, GazeCalibration, GazeCalibrationCollector,
-    GazeFeatures, GazeObservation, GazeProvenance, GazeState, MediaPipeGazeCliBackend,
+    CalibrationTarget, GazeAnalyzer, GazeBackend, GazeBackendAvailability, GazeCalibration,
+    GazeCalibrationCollector, GazeFeatures, GazeObservation, GazeProvenance, GazeState,
+    MediaPipeGazeBackend,
 };
 use proctoring_analysis_runtime::{AudioLevelDetector, AudioLevelObservation};
 use proctoring_client_core::Journal;
@@ -245,7 +246,7 @@ impl LinuxGazeAnalysisWorker {
             .spawn(move || {
                 let mut analyzer = GazeAnalyzer::new("camera:primary")
                     .expect("static camera source identifier is valid");
-                let backend = MediaPipeGazeCliBackend::discover_from_env().ok();
+                let backend = MediaPipeGazeBackend::discover_from_env().ok();
                 while let Ok(sample) = receiver.recv() {
                     let fitted = calibration
                         .lock()
@@ -787,6 +788,8 @@ pub struct LinuxCaptureState(
     Mutex<RecordingControl>,
     Arc<Mutex<Option<LiveFrameTap>>>,
     Arc<Mutex<LinuxGazeCalibration>>,
+    Arc<Mutex<Option<LiveAudioTap>>>,
+    Arc<Mutex<Option<LiveCameraTap>>>,
 );
 
 #[derive(Default)]
@@ -815,6 +818,7 @@ pub struct LinuxGazeCalibrationStatus {
     pub required_samples_per_target: usize,
     pub calibration_id: Option<String>,
     pub message: Option<String>,
+    pub backend_availability: GazeBackendAvailability,
 }
 
 impl LinuxGazeCalibration {
@@ -844,6 +848,7 @@ impl LinuxGazeCalibration {
                 .as_ref()
                 .map(|value| value.calibration_id().to_owned()),
             message: self.message.clone(),
+            backend_availability: MediaPipeGazeBackend::availability(),
         }
     }
 }
@@ -858,6 +863,58 @@ struct LiveFrameSubscriber {
     sender: mpsc::SyncSender<proctoring_linux_capture::VideoFrame>,
     dropped: u64,
     active: Arc<AtomicBool>,
+}
+
+const LIVE_AUDIO_QUEUE_CAPACITY: usize = 10;
+const MAX_LIVE_AUDIO_CHUNK_BYTES: usize = 256 * 1024;
+
+struct LiveAudioTap {
+    session_id: Uuid,
+    subscribers: Vec<LiveAudioSubscriber>,
+    active: Arc<AtomicBool>,
+}
+
+struct LiveAudioSubscriber {
+    device_id: String,
+    role: AudioRole,
+    sender: mpsc::SyncSender<LiveAudioChunk>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+    active: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveAudioChunk {
+    pub timestamp_ns: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples_f32: Vec<f32>,
+}
+
+pub struct LiveAudioReceiver {
+    receiver: mpsc::Receiver<LiveAudioChunk>,
+    active: Arc<AtomicBool>,
+    subscribed: Arc<AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LiveAudioReceiver {
+    pub fn try_recv(&self) -> Result<LiveAudioChunk, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl Drop for LiveAudioReceiver {
+    fn drop(&mut self) {
+        self.subscribed.store(false, Ordering::Release);
+    }
 }
 
 pub struct LiveFrameReceiver {
@@ -880,6 +937,50 @@ impl LiveFrameReceiver {
 }
 
 impl Drop for LiveFrameReceiver {
+    fn drop(&mut self) {
+        self.subscribed.store(false, Ordering::Release);
+    }
+}
+
+const LIVE_CAMERA_QUEUE_CAPACITY: usize = 2;
+
+struct LiveCameraTap {
+    session_id: Uuid,
+    subscribers: Vec<LiveCameraSubscriber>,
+    active: Arc<AtomicBool>,
+}
+
+struct LiveCameraSubscriber {
+    sender: mpsc::SyncSender<proctoring_linux_capture::VideoFrame>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+    active: Arc<AtomicBool>,
+}
+
+pub struct LiveCameraReceiver {
+    receiver: mpsc::Receiver<proctoring_linux_capture::VideoFrame>,
+    active: Arc<AtomicBool>,
+    subscribed: Arc<AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LiveCameraReceiver {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<proctoring_linux_capture::VideoFrame, mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl Drop for LiveCameraReceiver {
     fn drop(&mut self) {
         self.subscribed.store(false, Ordering::Release);
     }
@@ -1248,6 +1349,7 @@ struct ActiveAudio {
 #[derive(Default)]
 struct RecordingCaptureSnapshot {
     session_id: Option<Uuid>,
+    camera_active: bool,
     portal_consent: &'static str,
     display_streams: Vec<DisplayStreamStatus>,
     active_audio: Vec<ActiveAudioStatus>,
@@ -1377,7 +1479,7 @@ fn status_from_lifecycle(lifecycle: &Lifecycle) -> LinuxCaptureStatus {
                 snapshot.portal_consent,
                 snapshot.display_streams.clone(),
                 snapshot.active_audio.clone(),
-                "ffmpeg-libx264-aac-unqualified",
+                "libavcodec-libavformat-fmp4-v1",
                 true,
             ),
             Lifecycle::Running(session) => (
@@ -1416,7 +1518,7 @@ fn status_from_lifecycle(lifecycle: &Lifecycle) -> LinuxCaptureStatus {
         evidence_pipeline,
         recording_ready,
         blockers: vec![
-            "Linux recording requires a packaged FFmpeg build with libx264 and AAC; that binary and its redistribution terms are not qualified yet.",
+            "Linux evidence recording requires libavcodec to provide H.264 and AAC encoders.",
             "Camera portal selection and ingest require packaged Linux device qualification.",
         ],
     }
@@ -1780,6 +1882,7 @@ pub async fn linux_start_recording(
 
     let capture_snapshot = RecordingCaptureSnapshot {
         session_id: Some(session_id),
+        camera_active: true,
         portal_consent: session.display.portal_consent_status(),
         display_streams: session
             .display
@@ -1857,6 +1960,28 @@ pub async fn linux_start_recording(
     let lifecycle = Arc::clone(&capture_state.0);
     let status_for_worker = Arc::clone(&status);
     let live_frame_tap = Arc::clone(&capture_state.2);
+    let live_audio_tap = Arc::clone(&capture_state.4);
+    {
+        let mut tap = live_audio_tap
+            .lock()
+            .map_err(|_| "Linux live audio tap is unavailable.")?;
+        *tap = Some(LiveAudioTap {
+            session_id,
+            subscribers: Vec::new(),
+            active: Arc::new(AtomicBool::new(true)),
+        });
+    }
+    let live_camera_tap = Arc::clone(&capture_state.5);
+    {
+        let mut tap = live_camera_tap
+            .lock()
+            .map_err(|_| "Linux live camera tap is unavailable.")?;
+        *tap = Some(LiveCameraTap {
+            session_id,
+            subscribers: Vec::new(),
+            active: Arc::new(AtomicBool::new(true)),
+        });
+    }
     let analysis_journal = Arc::clone(&desktop.journal);
     let process_risk_unavailable_reason = process_risk_unavailable_reason;
     let process_risk_policy = process_risk_policy;
@@ -1875,6 +2000,8 @@ pub async fn linux_start_recording(
                 analysis_journal,
                 audio_device_ids,
                 live_frame_tap,
+                live_audio_tap,
+                live_camera_tap,
                 stop_rx,
                 lifecycle,
                 status_for_worker,
@@ -1886,6 +2013,16 @@ pub async fn linux_start_recording(
         Ok(worker) => worker,
         Err(error) => {
             if let Ok(mut tap) = capture_state.2.lock() {
+                if tap.as_ref().is_some_and(|tap| tap.session_id == session_id) {
+                    *tap = None;
+                }
+            }
+            if let Ok(mut tap) = capture_state.4.lock() {
+                if tap.as_ref().is_some_and(|tap| tap.session_id == session_id) {
+                    *tap = None;
+                }
+            }
+            if let Ok(mut tap) = capture_state.5.lock() {
                 if tap.as_ref().is_some_and(|tap| tap.session_id == session_id) {
                     *tap = None;
                 }
@@ -1950,6 +2087,8 @@ pub fn linux_gaze_calibration_start(
     session_id: String,
     display_id: String,
 ) -> Result<LinuxGazeCalibrationStatus, String> {
+    MediaPipeGazeBackend::require_available()
+        .map_err(|reason| format!("Gaze calibration is unavailable: {reason}"))?;
     let session_uuid =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     let display = {
@@ -2207,6 +2346,8 @@ fn recording_worker(
     analysis_journal: Arc<Mutex<Journal>>,
     audio_device_ids: Vec<String>,
     live_frames: Arc<Mutex<Option<LiveFrameTap>>>,
+    live_audio: Arc<Mutex<Option<LiveAudioTap>>>,
+    live_camera: Arc<Mutex<Option<LiveCameraTap>>>,
     stop: mpsc::Receiver<()>,
     lifecycle: Arc<Mutex<Lifecycle>>,
     status: Arc<Mutex<LinuxRecorderStatus>>,
@@ -2280,6 +2421,7 @@ fn recording_worker(
                     }
                     _ => None,
                 };
+                publish_live_camera_frame(&live_camera, &event);
                 if let Some((timestamp_ns, reason)) = unavailable {
                     let observation = unavailable_gaze_observation(timestamp_ns, reason);
                     if let Err(error) = append_gaze_event(
@@ -2389,6 +2531,7 @@ fn recording_worker(
                 }
                 if let Ok(message) = active.capture.recv_timeout(Duration::ZERO) {
                     had_event = true;
+                    publish_live_audio(&live_audio, device_id, &message);
                     if let Err(error) = push_audio_with_analysis(
                         &mut recorder,
                         &analysis_journal,
@@ -2490,6 +2633,22 @@ fn recording_worker(
             *tap = None;
         }
     }
+    if let Ok(mut tap) = live_audio.lock() {
+        if tap.as_ref().is_some_and(|tap| tap.session_id == session_id) {
+            if let Some(tap) = tap.as_ref() {
+                tap.active.store(false, Ordering::Release);
+            }
+            *tap = None;
+        }
+    }
+    if let Ok(mut tap) = live_camera.lock() {
+        if tap.as_ref().is_some_and(|tap| tap.session_id == session_id) {
+            if let Some(tap) = tap.as_ref() {
+                tap.active.store(false, Ordering::Release);
+            }
+            *tap = None;
+        }
+    }
     if let Ok(mut lifecycle) = lifecycle.lock() {
         if matches!(&*lifecycle, Lifecycle::Recording(_)) {
             *lifecycle = Lifecycle::Idle;
@@ -2531,11 +2690,57 @@ fn publish_live_frame(tap: &Arc<Mutex<Option<LiveFrameTap>>>, event: &VideoEvent
     }
 }
 
+fn publish_live_camera_frame(tap: &Arc<Mutex<Option<LiveCameraTap>>>, event: &VideoEvent) {
+    let VideoEvent::Frame(frame) = event else {
+        return;
+    };
+    if frame.source_id != "camera:primary" {
+        return;
+    }
+    let Ok(mut tap) = tap.try_lock() else {
+        return;
+    };
+    let Some(tap) = tap.as_mut() else {
+        return;
+    };
+    let mut subscribers = Vec::with_capacity(tap.subscribers.len());
+    for subscriber in tap.subscribers.drain(..) {
+        if !subscriber.active.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut copy = frame.clone();
+        copy.dropped_before = copy
+            .dropped_before
+            .saturating_add(subscriber.dropped.swap(0, Ordering::AcqRel));
+        match subscriber.sender.try_send(copy) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                subscriber.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => continue,
+        }
+        subscribers.push(subscriber);
+    }
+    tap.subscribers = subscribers;
+}
+
 fn set_lifecycle_idle(state: &LinuxCaptureState) -> Result<(), String> {
     *state
         .0
         .lock()
         .map_err(|_| "Linux capture state is unavailable.")? = Lifecycle::Idle;
+    if let Ok(mut tap) = state.4.lock() {
+        if let Some(tap) = tap.as_ref() {
+            tap.active.store(false, Ordering::Release);
+        }
+        *tap = None;
+    }
+    if let Ok(mut tap) = state.5.lock() {
+        if let Some(tap) = tap.as_ref() {
+            tap.active.store(false, Ordering::Release);
+        }
+        *tap = None;
+    }
     Ok(())
 }
 
@@ -2592,6 +2797,18 @@ fn mark_recording_worker_failed(
     message: &str,
 ) {
     if let Ok(mut tap) = state.2.lock() {
+        if let Some(tap) = tap.as_ref() {
+            tap.active.store(false, Ordering::Release);
+        }
+        *tap = None;
+    }
+    if let Ok(mut tap) = state.4.lock() {
+        if let Some(tap) = tap.as_ref() {
+            tap.active.store(false, Ordering::Release);
+        }
+        *tap = None;
+    }
+    if let Ok(mut tap) = state.5.lock() {
         if let Some(tap) = tap.as_ref() {
             tap.active.store(false, Ordering::Release);
         }
@@ -2885,6 +3102,326 @@ pub fn take_live_frame_receiver(
         active: Arc::clone(&tap.active),
         subscribed,
     })
+}
+
+/// Create a bounded tap for one explicitly selected audio role from an active recording.
+pub fn take_live_audio_receiver(
+    state: &LinuxCaptureState,
+    session_id: Uuid,
+    role: AudioRole,
+) -> Result<LiveAudioReceiver, String> {
+    let lifecycle = state
+        .0
+        .lock()
+        .map_err(|_| "Linux capture state is unavailable.")?;
+    let Lifecycle::Recording(snapshot) = &*lifecycle else {
+        return Err("Linux audio capture is not recording.".into());
+    };
+    if snapshot.session_id != Some(session_id) {
+        return Err("The active audio capture belongs to a different session.".into());
+    }
+    let device_id = snapshot
+        .active_audio
+        .iter()
+        .find(|source| source.role == role_name(role))
+        .map(|source| source.device_id.clone())
+        .ok_or_else(|| {
+            format!(
+                "No {} source is selected for this recording.",
+                role_name(role)
+            )
+        })?;
+    drop(lifecycle);
+
+    let (sender, receiver) = mpsc::sync_channel(LIVE_AUDIO_QUEUE_CAPACITY);
+    let mut tap = state
+        .4
+        .lock()
+        .map_err(|_| "Linux live audio tap is unavailable.")?;
+    let Some(tap) = tap.as_mut() else {
+        return Err("The active recording has no live audio tap.".into());
+    };
+    if tap.session_id != session_id {
+        return Err("The live audio tap belongs to a different session.".into());
+    }
+    tap.subscribers
+        .retain(|subscriber| subscriber.active.load(Ordering::Acquire));
+    if tap
+        .subscribers
+        .iter()
+        .any(|subscriber| subscriber.role == role)
+    {
+        return Err(format!(
+            "A live {} publisher is already subscribed to this recording.",
+            role_name(role)
+        ));
+    }
+    let subscribed = Arc::new(AtomicBool::new(true));
+    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    tap.subscribers.push(LiveAudioSubscriber {
+        device_id,
+        role,
+        sender,
+        dropped: Arc::clone(&dropped),
+        active: Arc::clone(&subscribed),
+    });
+    Ok(LiveAudioReceiver {
+        receiver,
+        active: Arc::clone(&tap.active),
+        subscribed,
+        dropped,
+    })
+}
+
+/// Create a bounded tap for the portal-authorized camera already selected for recording.
+pub fn take_live_camera_receiver(
+    state: &LinuxCaptureState,
+    session_id: Uuid,
+) -> Result<LiveCameraReceiver, String> {
+    let lifecycle = state
+        .0
+        .lock()
+        .map_err(|_| "Linux capture state is unavailable.")?;
+    let Lifecycle::Recording(snapshot) = &*lifecycle else {
+        return Err("Linux camera capture is not recording.".into());
+    };
+    if snapshot.session_id != Some(session_id) || !snapshot.camera_active {
+        return Err(
+            "The active camera capture belongs to a different session or is unavailable.".into(),
+        );
+    }
+    drop(lifecycle);
+
+    let (sender, receiver) = mpsc::sync_channel(LIVE_CAMERA_QUEUE_CAPACITY);
+    let mut tap = state
+        .5
+        .lock()
+        .map_err(|_| "Linux live camera tap is unavailable.")?;
+    let Some(tap) = tap.as_mut() else {
+        return Err("The active recording has no live camera tap.".into());
+    };
+    if tap.session_id != session_id {
+        return Err("The live camera tap belongs to a different session.".into());
+    }
+    tap.subscribers
+        .retain(|subscriber| subscriber.active.load(Ordering::Acquire));
+    if !tap.subscribers.is_empty() {
+        return Err("A live camera publisher is already subscribed to this recording.".into());
+    }
+    let subscribed = Arc::new(AtomicBool::new(true));
+    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    tap.subscribers.push(LiveCameraSubscriber {
+        sender,
+        dropped: Arc::clone(&dropped),
+        active: Arc::clone(&subscribed),
+    });
+    Ok(LiveCameraReceiver {
+        receiver,
+        active: Arc::clone(&tap.active),
+        subscribed,
+        dropped,
+    })
+}
+
+fn publish_live_audio(
+    tap: &Arc<Mutex<Option<LiveAudioTap>>>,
+    device_id: &str,
+    message: &AudioMessage,
+) {
+    let AudioMessage::Samples {
+        role,
+        timestamp_ns,
+        sample_rate,
+        channels,
+        samples_f32,
+    } = message
+    else {
+        return;
+    };
+    let sample_bytes = samples_f32.len().saturating_mul(std::mem::size_of::<f32>());
+    let channels_usize = usize::from(*channels);
+    let frames = samples_f32.len() / channels_usize.max(1);
+    let duration_ns = (frames as u128 * 1_000_000_000_u128 / u128::from((*sample_rate).max(1)))
+        .min(u64::MAX as u128) as u64;
+    if sample_bytes > MAX_LIVE_AUDIO_CHUNK_BYTES
+        || !(8_000..=192_000).contains(sample_rate)
+        || channels_usize == 0
+        || channels_usize > 8
+        || samples_f32.len() % channels_usize != 0
+        || duration_ns > 250_000_000
+        || samples_f32.iter().any(|sample| !sample.is_finite())
+    {
+        if let Ok(tap) = tap.try_lock() {
+            if let Some(subscriber) = tap.as_ref().and_then(|tap| {
+                tap.subscribers.iter().find(|subscriber| {
+                    subscriber.device_id == device_id && subscriber.role == *role
+                })
+            }) {
+                subscriber.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    if let Ok(mut tap) = tap.try_lock() {
+        let Some(tap) = tap.as_mut() else {
+            return;
+        };
+        let mut subscribers = Vec::with_capacity(tap.subscribers.len());
+        for subscriber in tap.subscribers.drain(..) {
+            if !subscriber.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if subscriber.device_id == device_id && subscriber.role == *role {
+                let chunk = LiveAudioChunk {
+                    timestamp_ns: *timestamp_ns,
+                    sample_rate: *sample_rate,
+                    channels: *channels,
+                    samples_f32: samples_f32.clone(),
+                };
+                match subscriber.sender.try_send(chunk) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        subscriber.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => continue,
+                }
+            }
+            subscribers.push(subscriber);
+        }
+        tap.subscribers = subscribers;
+    }
+}
+
+#[cfg(test)]
+mod live_audio_tap_tests {
+    use super::{
+        publish_live_audio, publish_live_camera_frame, LiveAudioSubscriber, LiveAudioTap,
+        LiveCameraSubscriber, LIVE_AUDIO_QUEUE_CAPACITY, LIVE_CAMERA_QUEUE_CAPACITY,
+    };
+    use proctoring_linux_capture::{AudioMessage, AudioRole, VideoEvent, VideoFrame};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn tap_copies_only_selected_microphone_into_bounded_queue() {
+        let active = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (sender, receiver) = mpsc::sync_channel(LIVE_AUDIO_QUEUE_CAPACITY);
+        let system_dropped = Arc::new(AtomicU64::new(0));
+        let (system_sender, system_receiver) = mpsc::sync_channel(LIVE_AUDIO_QUEUE_CAPACITY);
+        let tap = Arc::new(Mutex::new(Some(LiveAudioTap {
+            session_id: Uuid::new_v4(),
+            subscribers: vec![
+                LiveAudioSubscriber {
+                    device_id: "mic-1".into(),
+                    role: AudioRole::Microphone,
+                    sender,
+                    dropped: Arc::clone(&dropped),
+                    active: Arc::new(AtomicBool::new(true)),
+                },
+                LiveAudioSubscriber {
+                    device_id: "monitor-1".into(),
+                    role: AudioRole::SystemAudio,
+                    sender: system_sender,
+                    dropped: Arc::clone(&system_dropped),
+                    active: Arc::new(AtomicBool::new(true)),
+                },
+            ],
+            active,
+        })));
+        let microphone = AudioMessage::Samples {
+            role: AudioRole::Microphone,
+            timestamp_ns: 7,
+            sample_rate: 48_000,
+            channels: 1,
+            samples_f32: vec![0.25, -0.5],
+        };
+        publish_live_audio(&tap, "mic-1", &microphone);
+        let chunk = receiver.try_recv().expect("microphone chunk");
+        assert_eq!(chunk.timestamp_ns, 7);
+        assert_eq!(chunk.samples_f32, vec![0.25, -0.5]);
+
+        let system = AudioMessage::Samples {
+            role: AudioRole::SystemAudio,
+            timestamp_ns: 8,
+            sample_rate: 48_000,
+            channels: 1,
+            samples_f32: vec![0.75],
+        };
+        publish_live_audio(&tap, "monitor-1", &system);
+        assert!(receiver.try_recv().is_err());
+        let system_chunk = system_receiver.try_recv().expect("system-audio chunk");
+        assert_eq!(system_chunk.samples_f32, vec![0.75]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(system_dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn full_publisher_queue_drops_without_blocking_capture() {
+        let active = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let tap = Arc::new(Mutex::new(Some(LiveAudioTap {
+            session_id: Uuid::new_v4(),
+            subscribers: vec![LiveAudioSubscriber {
+                device_id: "mic-1".into(),
+                role: AudioRole::Microphone,
+                sender,
+                dropped: Arc::clone(&dropped),
+                active: Arc::new(AtomicBool::new(true)),
+            }],
+            active,
+        })));
+        let message = AudioMessage::Samples {
+            role: AudioRole::Microphone,
+            timestamp_ns: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            samples_f32: vec![0.0],
+        };
+        publish_live_audio(&tap, "mic-1", &message);
+        publish_live_audio(&tap, "mic-1", &message);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn live_camera_tap_copies_only_the_selected_portal_camera() {
+        let active = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (sender, receiver) = mpsc::sync_channel(LIVE_CAMERA_QUEUE_CAPACITY);
+        let tap = Arc::new(Mutex::new(Some(super::LiveCameraTap {
+            session_id: Uuid::new_v4(),
+            subscribers: vec![LiveCameraSubscriber {
+                sender,
+                dropped: Arc::clone(&dropped),
+                active: Arc::new(AtomicBool::new(true)),
+            }],
+            active,
+        })));
+        let frame = |source_id: &str| {
+            VideoEvent::Frame(VideoFrame {
+                source_id: source_id.into(),
+                timestamp_ns: 22,
+                width: 2,
+                height: 2,
+                row_stride: 8,
+                pixel_format: "Bgra".into(),
+                pixels: vec![0; 16],
+                dropped_before: 0,
+            })
+        };
+
+        publish_live_camera_frame(&tap, &frame("display:1"));
+        assert!(receiver.try_recv().is_err());
+        publish_live_camera_frame(&tap, &frame("camera:primary"));
+        let copied = receiver.try_recv().expect("portal camera frame");
+        assert_eq!(copied.source_id, "camera:primary");
+        assert_eq!(copied.timestamp_ns, 22);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
 }
 
 /// Drain one raw audio block for the native encoder/coverage writer. Frame and

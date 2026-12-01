@@ -21,7 +21,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use md5::Md5;
 use proctoring_contracts::{EvidenceIntegrityVerification, EvidenceReceipt, EvidenceState};
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ pub async fn abort_incomplete_for_session(
     session_id: Uuid,
 ) -> Result<(), &'static str> {
     let rows = sqlx::query_as::<_, (Uuid, String, String)>(
-        "SELECT m.object_id,m.upload_id,e.object_key FROM evidence_multipart_uploads m JOIN evidence_objects e USING(session_id,object_id) WHERE m.session_id=$1 AND m.state='active'",
+        "SELECT m.object_id,m.upload_id,m.object_key FROM evidence_multipart_uploads m WHERE m.session_id=$1 AND m.state IN ('active','checking','completing')",
     )
     .bind(session_id)
     .fetch_all(&state.db)
@@ -131,7 +131,7 @@ pub async fn abort_incomplete_for_session(
         .await
         .map_err(|_| "multipart abort storage slot timed out")?
         .map_err(|_| "multipart abort storage slot unavailable")?;
-        state
+        if let Err(error) = state
             .storage
             .abort_multipart_upload()
             .bucket(&state.bucket)
@@ -139,8 +139,16 @@ pub async fn abort_incomplete_for_session(
             .upload_id(&upload_id)
             .send()
             .await
-            .map_err(|_| "object-store multipart abort failed")?;
-        sqlx::query("UPDATE evidence_multipart_uploads SET state='aborted',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='active'")
+        {
+            let already_missing = error
+                .as_service_error()
+                .and_then(|service_error| service_error.meta().code())
+                == Some("NoSuchUpload");
+            if !already_missing {
+                return Err("object-store multipart abort failed");
+            }
+        }
+        sqlx::query("UPDATE evidence_multipart_uploads SET state='aborted',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state IN ('active','checking','completing')")
             .bind(session_id)
             .bind(object_id)
             .execute(&state.db)
@@ -305,19 +313,28 @@ async fn active_upload(
     session_id: Uuid,
     object_id: Uuid,
 ) -> Result<(String, i64), ApiError> {
-    let row = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT m.upload_id,m.state,m.part_size_bytes FROM evidence_multipart_uploads m JOIN evidence_objects e USING(session_id,object_id) WHERE m.session_id=$1 AND m.object_id=$2 AND e.state='uploading'",
+    let (upload_id, upload_state, part_size, _, _, _) =
+        multipart_upload(state, session_id, object_id).await?;
+    if upload_state != "active" {
+        return Err(conflict());
+    }
+    Ok((upload_id, part_size))
+}
+
+async fn multipart_upload(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+) -> Result<(String, String, i64, Option<String>, String, bool), ApiError> {
+    sqlx::query_as::<_, (String, String, i64, Option<String>, String, bool)>(
+        "SELECT m.upload_id,m.state,m.part_size_bytes,m.completed_etag,m.object_key,m.updated_at < now() - interval '2 minutes' FROM evidence_multipart_uploads m JOIN evidence_objects e USING(session_id,object_id) WHERE m.session_id=$1 AND m.object_id=$2 AND e.state='uploading' AND e.object_key=m.object_key",
     )
     .bind(session_id)
     .bind(object_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| unavailable())?
-    .ok_or_else(not_found)?;
-    if row.1 != "active" {
-        return Err(conflict());
-    }
-    Ok((row.0, row.2))
+    .ok_or_else(not_found)
 }
 
 async fn list_object_parts(
@@ -380,8 +397,8 @@ async fn start_upload(
     .map_err(|_| unavailable())?
     .ok_or_else(not_found)?;
     let expected = expected_part_count(evidence.0)?;
-    let current = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT upload_id,state,part_size_bytes FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+    let current = sqlx::query_as::<_, (String, String, i64, bool, String)>(
+        "SELECT upload_id,state,part_size_bytes,updated_at < now() - interval '2 minutes',object_key FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
     )
     .bind(session_id)
     .bind(object_id)
@@ -391,7 +408,9 @@ async fn start_upload(
     if evidence.3 <= chrono::Utc::now() {
         return Err(forbidden());
     }
-    if let Some((upload_id, upload_state, part_size)) = current {
+    if let Some((upload_id, upload_state, part_size, stale_operation, multipart_object_key)) =
+        current
+    {
         if upload_state == "completed" {
             tx.commit().await.map_err(|_| unavailable())?;
             return Ok(Json(MultipartStatus {
@@ -402,9 +421,99 @@ async fn start_upload(
                 parts: Vec::new(),
             }));
         }
-        if upload_state == "active" {
+        if upload_state == "completing" && !stale_operation {
             tx.commit().await.map_err(|_| unavailable())?;
-            let listed = list_parts_for_upload(&state, &evidence.1, &upload_id).await?;
+            return Ok(Json(MultipartStatus {
+                object_id,
+                state: "completing",
+                part_size_bytes: part_size,
+                expected_parts: expected,
+                parts: Vec::new(),
+            }));
+        }
+        if upload_state == "active"
+            || matches!(upload_state.as_str(), "checking" | "completing") && stale_operation
+        {
+            let claimed = sqlx::query(
+                "UPDATE evidence_multipart_uploads SET state='checking',updated_at=now()
+                 WHERE session_id=$1 AND object_id=$2 AND upload_id=$3
+                   AND (state='active' OR (state IN ('checking','completing') AND updated_at < now() - interval '2 minutes'))",
+            )
+            .bind(session_id)
+            .bind(object_id)
+            .bind(&upload_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?
+            .rows_affected();
+            if claimed != 1 {
+                return Err(unavailable());
+            }
+            tx.commit().await.map_err(|_| unavailable())?;
+            let listed = match list_parts_for_upload(&state, &multipart_object_key, &upload_id)
+                .await
+            {
+                Ok(parts) => {
+                    let restored = sqlx::query(
+                        "UPDATE evidence_multipart_uploads SET state='active',updated_at=now()
+                         WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='checking'",
+                    )
+                    .bind(session_id)
+                    .bind(object_id)
+                    .bind(&upload_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .rows_affected();
+                    if restored != 1 {
+                        return Err(unavailable());
+                    }
+                    parts
+                }
+                Err(ListPartsFailure::MissingUpload) => {
+                    match reconcile_missing_multipart_upload(
+                        &state,
+                        session_id,
+                        object_id,
+                        &upload_id,
+                        &multipart_object_key,
+                        evidence.0,
+                        expected,
+                    )
+                    .await?
+                    {
+                        MissingUploadResolution::Completed => {
+                            return Ok(Json(MultipartStatus {
+                                object_id,
+                                state: "completed",
+                                part_size_bytes: part_size,
+                                expected_parts: expected,
+                                parts: Vec::new(),
+                            }));
+                        }
+                        MissingUploadResolution::Reset => return Err(unavailable()),
+                    }
+                }
+                Err(ListPartsFailure::Unavailable) => {
+                    let restore_state = if upload_state == "completing" {
+                        "completing"
+                    } else {
+                        "active"
+                    };
+                    sqlx::query(
+                        "UPDATE evidence_multipart_uploads SET state=$4,updated_at=now()
+                         WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='checking'",
+                    )
+                    .bind(session_id)
+                    .bind(object_id)
+                    .bind(&upload_id)
+                    .bind(restore_state)
+                    .execute(&state.db)
+                    .await
+                    .map_err(|_| unavailable())?;
+                    return Err(unavailable());
+                }
+            };
             return Ok(Json(MultipartStatus {
                 object_id,
                 state: "active",
@@ -413,29 +522,50 @@ async fn start_upload(
                 parts: listed,
             }));
         }
+        // `checking` and `completing` are short-lived operation claims. A
+        // concurrent caller must wait instead of replacing the provider ID.
+        if upload_state == "checking" || upload_state == "completing" {
+            return Err(unavailable());
+        }
     }
     if evidence.2 != "uploading" {
         return Err(forbidden());
     }
+    let multipart_object_key = format!(
+        "sessions/{session_id}/{object_id}/multipart/{}",
+        Uuid::new_v4()
+    );
     let _slot = storage_slot(&state).await?;
     let created = state
         .storage
         .create_multipart_upload()
         .bucket(&state.bucket)
-        .key(&evidence.1)
+        .key(&multipart_object_key)
         .content_type(&evidence.4)
         .send()
         .await
         .map_err(|_| unavailable())?;
     let upload_id = created.upload_id().ok_or_else(unavailable)?.to_owned();
-    sqlx::query("INSERT INTO evidence_multipart_uploads(session_id,object_id,upload_id,state,part_size_bytes) VALUES($1,$2,$3,'active',$4) ON CONFLICT(session_id,object_id) DO UPDATE SET upload_id=EXCLUDED.upload_id,state='active',part_size_bytes=EXCLUDED.part_size_bytes,completed_etag=NULL,updated_at=now()")
+    sqlx::query("INSERT INTO evidence_multipart_attempt_keys(session_id,object_id,object_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(session_id).bind(object_id).bind(&evidence.1)
+        .execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let object_key_updated = sqlx::query("UPDATE evidence_objects SET object_key=$3,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading'")
+        .bind(session_id).bind(object_id).bind(&multipart_object_key).execute(&mut *tx).await.map_err(|_| unavailable())?.rows_affected();
+    if object_key_updated != 1 {
+        return Err(conflict());
+    }
+    sqlx::query("INSERT INTO evidence_multipart_uploads(session_id,object_id,upload_id,state,part_size_bytes,object_key) VALUES($1,$2,$3,'active',$4,$5) ON CONFLICT(session_id,object_id) DO UPDATE SET upload_id=EXCLUDED.upload_id,state='active',part_size_bytes=EXCLUDED.part_size_bytes,object_key=EXCLUDED.object_key,completed_etag=NULL,updated_at=now()")
         .bind(session_id)
         .bind(object_id)
         .bind(&upload_id)
         .bind(PART_SIZE_BYTES)
+        .bind(&multipart_object_key)
         .execute(&mut *tx)
         .await
         .map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO evidence_multipart_attempt_keys(session_id,object_id,object_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(session_id).bind(object_id).bind(&multipart_object_key)
+        .execute(&mut *tx).await.map_err(|_| unavailable())?;
     let revision: i64 = sqlx::query_scalar(
         "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision",
     )
@@ -469,8 +599,10 @@ async fn list_parts_for_upload(
     state: &MultipartState,
     key: &str,
     upload_id: &str,
-) -> Result<Vec<MultipartPart>, ApiError> {
-    let _slot = storage_slot(state).await?;
+) -> Result<Vec<MultipartPart>, ListPartsFailure> {
+    let _slot = storage_slot(state)
+        .await
+        .map_err(|_| ListPartsFailure::Unavailable)?;
     let result = state
         .storage
         .list_parts()
@@ -480,22 +612,199 @@ async fn list_parts_for_upload(
         .max_parts(1000)
         .send()
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| {
+            if error
+                .as_service_error()
+                .and_then(|service_error| service_error.meta().code())
+                == Some("NoSuchUpload")
+            {
+                ListPartsFailure::MissingUpload
+            } else {
+                ListPartsFailure::Unavailable
+            }
+        })?;
     result
         .parts()
         .iter()
         .map(|part| {
             Ok(MultipartPart {
-                part_number: part.part_number().ok_or_else(unavailable)?,
-                size_bytes: part.size().ok_or_else(unavailable)?,
+                part_number: part.part_number().ok_or(ListPartsFailure::Unavailable)?,
+                size_bytes: part.size().ok_or(ListPartsFailure::Unavailable)?,
                 etag: part
                     .e_tag()
-                    .ok_or_else(unavailable)?
+                    .ok_or(ListPartsFailure::Unavailable)?
                     .trim_matches('"')
                     .to_owned(),
             })
         })
         .collect()
+}
+
+enum ListPartsFailure {
+    MissingUpload,
+    Unavailable,
+}
+
+enum MissingUploadResolution {
+    Completed,
+    Reset,
+}
+
+async fn reconcile_missing_multipart_upload(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+    upload_id: &str,
+    object_key: &str,
+    total_size: i64,
+    expected_parts: i32,
+) -> Result<MissingUploadResolution, ApiError> {
+    let reservations = sqlx::query_as::<_, (i32, i64, String)>(
+        "SELECT part_number,size_bytes,content_md5 FROM evidence_multipart_parts
+         WHERE session_id=$1 AND object_id=$2 ORDER BY part_number",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| unavailable())?
+    .into_iter()
+    .map(|(part_number, size_bytes, content_md5)| PartReservation {
+        part_number,
+        size_bytes,
+        content_md5,
+    })
+    .collect::<Vec<_>>();
+
+    // A missing upload ID can mean that the provider completed it while the
+    // completion response was lost. Preserve its reservations if HEAD proves
+    // that exact immutable part set is already stored.
+    if reservations.len() == expected_parts as usize {
+        validate_reservations(&reservations, total_size, expected_parts)?;
+        let expected_etag = composite_etag(&reservations)?;
+        if verify_completed_object(
+            state,
+            object_key,
+            total_size,
+            &expected_etag,
+            expected_parts,
+        )
+        .await?
+        {
+            let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+            let updated = sqlx::query(
+                "UPDATE evidence_multipart_uploads SET state='completed',completed_etag=$4,updated_at=now()
+                 WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='checking'",
+            )
+            .bind(session_id)
+            .bind(object_id)
+            .bind(upload_id)
+            .bind(&expected_etag)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?
+            .rows_affected();
+            if updated == 0 {
+                let current: Option<(String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT upload_id,state,completed_etag FROM evidence_multipart_uploads
+                     WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+                )
+                .bind(session_id)
+                .bind(object_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?;
+                if !current.is_some_and(|(current_id, current_state, etag)| {
+                    current_id == upload_id
+                        && current_state == "completed"
+                        && etag.as_deref() == Some(expected_etag.as_str())
+                }) {
+                    return Err(conflict());
+                }
+            }
+            tx.commit().await.map_err(|_| unavailable())?;
+            return Ok(MissingUploadResolution::Completed);
+        }
+    }
+
+    discard_missing_multipart_upload(state, session_id, object_id, upload_id).await?;
+    Ok(MissingUploadResolution::Reset)
+}
+
+async fn verify_completed_object(
+    state: &MultipartState,
+    object_key: &str,
+    total_size: i64,
+    expected_etag: &str,
+    expected_parts: i32,
+) -> Result<bool, ApiError> {
+    let _slot = storage_slot(state).await?;
+    let head = match state
+        .storage
+        .head_object()
+        .bucket(&state.bucket)
+        .key(object_key)
+        .send()
+        .await
+    {
+        Ok(head) => head,
+        Err(error)
+            if error.as_service_error().is_some_and(|service_error| {
+                matches!(service_error.meta().code(), Some("NoSuchKey" | "NotFound"))
+            }) =>
+        {
+            return Ok(false);
+        }
+        Err(_) => return Err(unavailable()),
+    };
+    let etag = head.e_tag().unwrap_or_default().trim_matches('"');
+    if head.content_length().unwrap_or(-1) != total_size
+        || !etag.eq_ignore_ascii_case(expected_etag)
+        || !etag.ends_with(&format!("-{expected_parts}"))
+    {
+        return Err(integrity_error());
+    }
+    Ok(true)
+}
+
+async fn discard_missing_multipart_upload(
+    state: &MultipartState,
+    session_id: Uuid,
+    object_id: Uuid,
+    expected_upload_id: &str,
+) -> Result<(), ApiError> {
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let current: Option<(String, String)> = sqlx::query_as(
+        "SELECT upload_id,state FROM evidence_multipart_uploads
+         WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    match current {
+        Some((upload_id, upload_state))
+            if upload_id == expected_upload_id && upload_state == "checking" =>
+        {
+            // Part reservations belong to the missing provider upload and are
+            // removed by the FK cascade. The immutable local evidence object
+            // remains in the journal and the client retries from its bytes.
+            sqlx::query(
+                "DELETE FROM evidence_multipart_uploads
+                 WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='checking'",
+            )
+            .bind(session_id)
+            .bind(object_id)
+            .bind(expected_upload_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+        }
+        Some(_) => return Err(conflict()),
+        None => {}
+    }
+    tx.commit().await.map_err(|_| unavailable())
 }
 
 async fn sign_part(
@@ -541,12 +850,9 @@ async fn sign_part(
         return Err(conflict());
     }
     tx.commit().await.map_err(|_| unavailable())?;
-    let now = chrono::Utc::now().timestamp();
-    let remaining = grant.upload_deadline.timestamp() - now;
-    if remaining <= 0 {
-        return Err(forbidden());
-    }
-    let ttl = URL_TTL_SECS.min(remaining as u64);
+    let (ttl, expires_at) =
+        crate::safe_upload_url_lifetime(grant.upload_deadline, Utc::now(), URL_TTL_SECS)
+            .ok_or_else(forbidden)?;
     let signed = state
         .storage
         .upload_part()
@@ -568,7 +874,7 @@ async fn sign_part(
         part_number: body.part_number,
         size_bytes: expected_size,
         upload_url: signed.uri().to_string(),
-        expires_at: now + ttl as i64,
+        expires_at,
         required_headers,
     }))
 }
@@ -629,7 +935,14 @@ async fn complete_upload(
     if evidence.upload_deadline <= chrono::Utc::now() {
         return Err(forbidden());
     }
-    let (upload_id, part_size) = active_upload(&state, session_id, object_id).await?;
+    let (
+        upload_id,
+        mut multipart_state,
+        part_size,
+        completed_etag,
+        multipart_object_key,
+        stale_claim,
+    ) = multipart_upload(&state, session_id, object_id).await?;
     if part_size != PART_SIZE_BYTES {
         return Err(conflict());
     }
@@ -647,8 +960,61 @@ async fn complete_upload(
     .collect::<Vec<_>>();
     validate_reservations(&reservations, evidence.size_bytes, expected_count)?;
     let expected_etag = composite_etag(&reservations)?;
-    let (object_etag, completed) =
-        match remote_parts(&state, &evidence.object_key, &upload_id).await {
+    if multipart_state == "active" {
+        let claimed = sqlx::query(
+            "UPDATE evidence_multipart_uploads SET state='completing',updated_at=now()
+             WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='active'",
+        )
+        .bind(session_id)
+        .bind(object_id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| unavailable())?
+        .rows_affected();
+        if claimed != 1 {
+            return Err(unavailable());
+        }
+        multipart_state = "completing".into();
+    } else if multipart_state == "completing" {
+        if !stale_claim {
+            return Err(unavailable());
+        }
+        let claimed = sqlx::query(
+            "UPDATE evidence_multipart_uploads SET updated_at=now()
+             WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND state='completing'
+               AND updated_at < now() - interval '2 minutes'",
+        )
+        .bind(session_id)
+        .bind(object_id)
+        .bind(&upload_id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| unavailable())?
+        .rows_affected();
+        if claimed != 1 {
+            return Err(unavailable());
+        }
+    } else if multipart_state != "completed" {
+        return Err(unavailable());
+    }
+    let (object_etag, completed) = if multipart_state == "completed" {
+        if completed_etag.as_deref() != Some(expected_etag.as_str())
+            || !verify_completed_object(
+                &state,
+                &multipart_object_key,
+                evidence.size_bytes,
+                &expected_etag,
+                expected_count,
+            )
+            .await?
+        {
+            return Err(integrity_error());
+        }
+        (expected_etag.clone(), true)
+    } else if multipart_state != "completing" {
+        return Err(conflict());
+    } else {
+        match remote_parts(&state, &multipart_object_key, &upload_id).await {
             Ok(parts) => {
                 validate_remote_parts(&parts, &reservations)?;
                 let completed_parts = parts
@@ -668,7 +1034,7 @@ async fn complete_upload(
                     .storage
                     .complete_multipart_upload()
                     .bucket(&state.bucket)
-                    .key(&evidence.object_key)
+                    .key(&multipart_object_key)
                     .upload_id(&upload_id)
                     .multipart_upload(upload)
                     .send()
@@ -683,15 +1049,29 @@ async fn complete_upload(
                         true,
                     ),
                     Err(_) => {
-                        recover_completed_object(&state, &evidence, &expected_etag, expected_count)
-                            .await?
+                        recover_completed_object(
+                            &state,
+                            &evidence,
+                            &multipart_object_key,
+                            &expected_etag,
+                            expected_count,
+                        )
+                        .await?
                     }
                 }
             }
             Err(_) => {
-                recover_completed_object(&state, &evidence, &expected_etag, expected_count).await?
+                recover_completed_object(
+                    &state,
+                    &evidence,
+                    &multipart_object_key,
+                    &expected_etag,
+                    expected_count,
+                )
+                .await?
             }
-        };
+        }
+    };
     if !completed || object_etag != expected_etag {
         return Err(integrity_error());
     }
@@ -701,7 +1081,7 @@ async fn complete_upload(
             .storage
             .head_object()
             .bucket(&state.bucket)
-            .key(&evidence.object_key)
+            .key(&multipart_object_key)
             .send()
             .await
             .map_err(|_| unavailable())?
@@ -725,12 +1105,13 @@ async fn complete_upload(
         return Err(forbidden());
     }
     let verified_at: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' RETURNING verified_at",
+        "UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' AND object_key=$5 RETURNING verified_at",
     )
     .bind(session_id)
     .bind(object_id)
     .bind(evidence.size_bytes)
     .bind(&object_etag)
+    .bind(&multipart_object_key)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
@@ -744,8 +1125,11 @@ async fn complete_upload(
     .fetch_one(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
-    sqlx::query("UPDATE evidence_multipart_uploads SET state='completed',completed_etag=$3,updated_at=now() WHERE session_id=$1 AND object_id=$2")
-        .bind(session_id).bind(object_id).bind(&object_etag).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let multipart_updated = sqlx::query("UPDATE evidence_multipart_uploads SET state='completed',completed_etag=$4,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND upload_id=$3 AND object_key=$5 AND state IN ('completing','completed') AND (completed_etag IS NULL OR completed_etag=$4)")
+        .bind(session_id).bind(object_id).bind(&upload_id).bind(&object_etag).bind(&multipart_object_key).execute(&mut *tx).await.map_err(|_| unavailable())?.rows_affected();
+    if multipart_updated != 1 {
+        return Err(conflict());
+    }
     sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.verified',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'size_bytes',$4::bigint,'sha256',$5::text,'multipart_etag',$6::text,'integrity_verification',jsonb_build_object('object_size','provider_verified','storage_checksum',jsonb_build_object('method','multipart_etag_part_md5','value',$6::text),'whole_object_sha256','client_declared')))" )
         .bind(session_id).bind(revision).bind(object_id).bind(evidence.size_bytes).bind(&evidence.sha256).bind(&object_etag)
         .execute(&mut *tx).await.map_err(|_| unavailable())?;
@@ -783,28 +1167,27 @@ async fn abort_upload(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     grant_for_session(&state, session_id, &headers).await?;
-    let existing = sqlx::query_as::<_, (String, String)>(
-        "SELECT upload_id,state FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+    let existing = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT upload_id,state,object_key FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
     )
     .bind(session_id)
     .bind(object_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| unavailable())?;
-    let Some((upload_id, upload_state)) = existing else {
+    let Some((upload_id, upload_state, object_key)) = existing else {
         return Ok(StatusCode::NO_CONTENT);
     };
     if upload_state != "active" {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let evidence = evidence_object(&state, session_id, object_id).await?;
     {
         let _slot = storage_slot(&state).await?;
         state
             .storage
             .abort_multipart_upload()
             .bucket(&state.bucket)
-            .key(&evidence.object_key)
+            .key(&object_key)
             .upload_id(&upload_id)
             .send()
             .await
@@ -851,18 +1234,29 @@ async fn remote_parts(
 async fn recover_completed_object(
     state: &MultipartState,
     evidence: &EvidenceObject,
+    object_key: &str,
     expected_etag: &str,
     expected_parts: i32,
 ) -> Result<(String, bool), ApiError> {
     let _slot = storage_slot(state).await?;
-    let head = state
+    let head = match state
         .storage
         .head_object()
         .bucket(&state.bucket)
-        .key(&evidence.object_key)
+        .key(object_key)
         .send()
         .await
-        .map_err(|_| unavailable())?;
+    {
+        Ok(head) => head,
+        Err(error)
+            if error.as_service_error().is_some_and(|service_error| {
+                matches!(service_error.meta().code(), Some("NoSuchKey" | "NotFound"))
+            }) =>
+        {
+            return Ok((String::new(), false));
+        }
+        Err(_) => return Err(unavailable()),
+    };
     let etag = head
         .e_tag()
         .unwrap_or_default()

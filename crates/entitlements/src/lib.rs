@@ -7,6 +7,7 @@
 //! those values and derives the upload deadline; it has no upload-deadline
 //! input, so a client cannot extend that boundary through this API.
 
+use proctoring_contracts::{LiveMediaPolicy, LiveMediaSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -54,6 +55,10 @@ pub struct ParticipantEntitlement {
     pub retention_deadline: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_risk_policy: Option<ProcessRiskPolicySpec>,
+    /// Optional host-issued LiveKit source allowlist. Omission preserves the
+    /// server's screen-share-only compatibility policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_media_policy: Option<LiveMediaPolicy>,
 }
 
 /// Version-1 host-issued process-risk configuration. Names are exact
@@ -97,6 +102,9 @@ pub struct TrustedParticipantPolicy {
     /// Optional host policy. Supplying it requires the matching
     /// `analysis:process-risk` operation scope.
     pub process_risk_policy: Option<ProcessRiskPolicySpec>,
+    /// Optional source allowlist. Supplying one requires `live:publish`;
+    /// optional media sources still require separate participant consent.
+    pub live_media_policy: Option<LiveMediaPolicy>,
 }
 
 /// A validated claim tied to the subject that the host resolved. `subject`
@@ -158,6 +166,10 @@ pub enum EntitlementBuildError {
     ProcessRiskPolicyScopeMismatch,
     #[error("host process-risk policy is invalid or exceeds the version-1 bounds")]
     InvalidProcessRiskPolicy,
+    #[error("live media policy is invalid or exceeds the version-1 bounds")]
+    InvalidLiveMediaPolicy,
+    #[error("live:publish scope and live media policy must be supplied together")]
+    LiveMediaPolicyScopeMismatch,
 }
 
 /// Build one participant claim from host-authorized inputs.
@@ -220,6 +232,12 @@ pub fn build_participant_entitlement(
     if let Some(process_risk_policy) = &policy.process_risk_policy {
         validate_process_risk_policy(process_risk_policy)?;
     }
+    if policy.live_media_policy.is_some() && !scopes.iter().any(|scope| scope == "live:publish") {
+        return Err(EntitlementBuildError::LiveMediaPolicyScopeMismatch);
+    }
+    if let Some(live_media_policy) = &policy.live_media_policy {
+        validate_live_media_policy(live_media_policy)?;
+    }
 
     Ok(SubjectBoundProctoringClaim {
         subject: policy.subject,
@@ -237,6 +255,7 @@ pub fn build_participant_entitlement(
                 upload_deadline,
                 retention_deadline: policy.retention_deadline,
                 process_risk_policy: policy.process_risk_policy,
+                live_media_policy: policy.live_media_policy,
             }],
         },
     })
@@ -252,6 +271,24 @@ fn validate_text(value: &str, max_bytes: usize) -> Result<(), ()> {
 
 fn is_allowed_participant_scope(scope: &str) -> bool {
     REQUIRED_PARTICIPANT_SCOPES.contains(&scope) || OPTIONAL_PARTICIPANT_SCOPES.contains(&scope)
+}
+
+fn validate_live_media_policy(policy: &LiveMediaPolicy) -> Result<(), EntitlementBuildError> {
+    if policy.version == 0
+        || policy.allowed_sources.is_empty()
+        || policy.allowed_sources.len() > 4
+        || !policy
+            .allowed_sources
+            .contains(&LiveMediaSource::ScreenShare)
+        || policy
+            .allowed_sources
+            .iter()
+            .enumerate()
+            .any(|(index, source)| policy.allowed_sources[..index].contains(source))
+    {
+        return Err(EntitlementBuildError::InvalidLiveMediaPolicy);
+    }
+    Ok(())
 }
 
 fn validate_process_risk_policy(
@@ -325,6 +362,7 @@ mod tests {
             recording_deadline: 1_900_000_000,
             retention_deadline: 1_900_000_000 + UPLOAD_GRACE_SECONDS + 60,
             process_risk_policy: None,
+            live_media_policy: None,
         }
     }
 
@@ -477,6 +515,62 @@ mod tests {
         assert_eq!(
             build_participant_entitlement(missing_policy, 1_800_000_000),
             Err(EntitlementBuildError::ProcessRiskPolicyScopeMismatch)
+        );
+    }
+
+    #[test]
+    fn emits_host_live_media_policy_and_requires_publish_scope() {
+        let mut trusted = policy();
+        trusted.scopes.push("live:publish".into());
+        trusted.live_media_policy = Some(LiveMediaPolicy {
+            version: 2,
+            allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::Microphone],
+        });
+        let claim = build_participant_entitlement(trusted, 1_800_000_000).unwrap();
+        let value = claim.hydra_access_token_claims();
+        assert_eq!(
+            value["ext"]["proctoring"]["entitlements"][0]["live_media_policy"]["version"],
+            2
+        );
+        assert_eq!(
+            value["ext"]["proctoring"]["entitlements"][0]["live_media_policy"]["allowed_sources"],
+            json!(["screen_share", "microphone"])
+        );
+
+        let mut missing_scope = policy();
+        missing_scope.live_media_policy = Some(LiveMediaPolicy::default());
+        assert_eq!(
+            build_participant_entitlement(missing_scope, 1_800_000_000),
+            Err(EntitlementBuildError::LiveMediaPolicyScopeMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_host_live_media_policies() {
+        let mut invalid = policy();
+        invalid.scopes.push("live:publish".into());
+        invalid.live_media_policy = Some(LiveMediaPolicy {
+            version: 1,
+            allowed_sources: vec![
+                LiveMediaSource::ScreenShare,
+                LiveMediaSource::Microphone,
+                LiveMediaSource::Microphone,
+            ],
+        });
+        assert_eq!(
+            build_participant_entitlement(invalid, 1_800_000_000),
+            Err(EntitlementBuildError::InvalidLiveMediaPolicy)
+        );
+
+        let mut invalid = policy();
+        invalid.scopes.push("live:publish".into());
+        invalid.live_media_policy = Some(LiveMediaPolicy {
+            version: 1,
+            allowed_sources: vec![LiveMediaSource::Microphone],
+        });
+        assert_eq!(
+            build_participant_entitlement(invalid, 1_800_000_000),
+            Err(EntitlementBuildError::InvalidLiveMediaPolicy)
         );
     }
 

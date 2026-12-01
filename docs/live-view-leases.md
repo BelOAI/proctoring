@@ -52,10 +52,23 @@ lease with the participant credential. Both should be renewed before their
 lease expiry.
 
 Viewer JWTs may subscribe in the session room but cannot publish or send data.
-Publisher JWTs may publish but cannot subscribe or publish data. A publisher
+Publisher JWTs may publish only the track sources listed in publish_sources.
+Current Linux, macOS, and Windows desktop paths publish `screen_share` and can
+optionally add `microphone`, `camera`, and `system_audio` after host-policy
+validation and participant consent for the exact session. Camera and audio taps
+read only sources selected by the active recording. System audio maps to the
+LiveKit `screen_share_audio` track source. Publishers cannot subscribe or
+publish data. A publisher
 lease cannot be acquired or renewed without an active viewer. Lease IDs are
 stable idempotency keys and cannot be reused across sessions or roles. Treat
 the returned `token` as a secret; do not persist or log it.
+
+System-audio routing follows the capture backend: Windows uses the selected
+WASAPI loopback source, Linux requires the already-selected PipeWire/PulseAudio
+monitor source, and macOS uses the ScreenCaptureKit stream for the lowest
+selected display. The macOS mix currently includes audio produced by the
+proctoring process. These source paths are implemented but still require
+physical-device and packaged-client qualification.
 
 The TypeScript and Python SDKs expose viewer acquire/renew/release and
 publisher acquire/renew/release methods. `docs/openapi.yaml` defines the request,
@@ -81,30 +94,31 @@ of an already absent room or participant is treated as complete.
 ## Persistence and operational limits
 
 Migration `0010_live_view_leases.sql` stores lease IDs, session/role bindings,
-participant identities, expiry, revocation, and removal state. PostgreSQL is
-authoritative; LiveKit JWTs are short-lived derivatives. The service does not
-depend on BeloAI during admitted-session operation.
+participant identities, expiry, revocation, and removal state. Migration
+`0016_live_view_removal_retry.sql` adds multi-worker claims and bounded retry
+backoff for participant removals. PostgreSQL is authoritative; LiveKit JWTs are
+short-lived derivatives. The service does not depend on BeloAI during
+admitted-session operation.
 
 The Tauri client manages acquire/renew/release in Rust and never sends
-publisher JWTs through webview IPC. On Linux Wayland, the live publisher reads
-display frames from an independent two-frame queue fed by the existing PipeWire
-recording capture, converts BGRA to bounded 720p-or-smaller I420, and publishes
-at up to 10 frames per second. It is display-only: camera and audio are not
-published. It requires that same session's recording to be active, renews the
-server lease and LiveKit token every 15 seconds, and stops on explicit stop,
+publisher JWTs through webview IPC. Linux Wayland, macOS ScreenCaptureKit, and
+Windows Graphics Capture publish display video from independent bounded taps.
+Each platform also has an opt-in microphone path that copies only the
+recording's selected microphone into a bounded nonblocking queue. The
+participant checkbox records session- and policy-version-bound server consent
+before the publisher lease is requested. A display-only start revokes previous
+microphone consent. The LiveKit JWT source allowlist must exactly match the
+requested source set. System audio and camera are not published by these paths.
+All publishers require that same session's recording to be active, renew the
+server lease and LiveKit token every 15 seconds, and stop on explicit stop,
 capture feed closure, grant deadline, revocation, or loss of all viewers.
-macOS uses an opt-in ScreenCaptureKit BGRA tap bounded to two frames/64 MiB in
-Swift plus a two-frame Rust handoff queue, then publishes the display only at
-up to 10 frames per second. Its native C ABI copy/poll/free path is implemented
-but still needs macOS CI verification. Windows Graphics Capture also has a
-display-only publisher path with its own bounded frame handoff. Process-crash
-cleanup relies on the server's 60-second publisher lease and reconciliation
-worker.
+Process-crash cleanup relies on the server's 60-second publisher lease and
+reconciliation worker.
 
-The API and Linux/macOS/Windows display-only media paths are implemented, but
-Linux CI/native compilation, macOS Swift/C ABI and Rust compilation, Windows
-native-target compilation, LiveKit deployment and shared Redis for multi-node
-LiveKit, end-to-end publish/subscribe and removal, failure-retry behavior
-against a deployed server, and qualification with 50 concurrently viewed
-sessions remain unverified. The 50-viewer cap is a guardrail, not a measured
-capacity claim.
+The consent and source-grant API and native microphone/display paths are
+implemented; Linux CI, macOS Swift tests, and native target compilation provide
+source-level coverage. Packaged capture, physical-device behavior, LiveKit
+deployment and shared Redis for multi-node LiveKit, end-to-end publish/subscribe
+and removal, failure-retry behavior against a deployed server, and
+qualification with 50 concurrently viewed sessions remain unverified. The
+50-viewer cap is a guardrail, not a measured capacity claim.

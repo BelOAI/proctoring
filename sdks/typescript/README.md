@@ -44,7 +44,11 @@ implement desktop OIDC, capture, playback URL issuance, or annotations storage.
 `watchChanges(collectionId, factory, after, limit)` consumes best-effort
 `/v1/changes/ws` pages. The injected factory must authenticate the handshake
 with the supplied `Authorization` value; the SDK never puts credentials in the
-URL. A Node application can adapt its chosen WebSocket library to this factory.
+URL. The SDK validates collection and cursor ordering on both HTTP and socket
+pages. It buffers at most eight socket pages; if the consumer falls behind, the
+iterator closes with an overload error so the host can resume from its last
+committed cursor through the durable HTTP feed. A Node application can adapt
+its chosen WebSocket library to this factory.
 The browser `WebSocket` API cannot set an Authorization header, so browser
 applications should poll `changes()` unless their trusted backend supplies a
 header-authenticated socket transport. After applying a page transactionally,

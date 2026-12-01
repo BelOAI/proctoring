@@ -147,6 +147,11 @@ paths:
           name: session_id
           required: true
           schema: { type: string, format: uuid }
+        - in: query
+          name: media_profile
+          required: false
+          description: Request explicit acknowledgement of the supported recording profile.
+          schema: { type: string, enum: [fmp4-v1] }
       responses:
         '200':
           description: Authoritative session capabilities
@@ -420,7 +425,7 @@ paths:
     post:
       operationId: createReviewAnnotation
       summary: Add an immutable human review note
-      description: "Requires review:annotate for the exact session or its collection and a closed, stored session. Reuse annotation_id after a lost response. Notes are distinct from automated findings."
+      description: "Requires review:annotate for the exact session or its collection and a closed, stored session. Notes may anchor a point or an inclusive timeline interval. Reuse annotation_id after a lost response. Notes are distinct from automated findings."
       security:
         - HostAccessToken: []
       parameters:
@@ -444,7 +449,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReviewAnnotation' }
-        '400': { description: Invalid text or timestamp outside the session timeline }
+        '400': { description: Invalid text or point/interval outside the session timeline }
         '401': { description: Invalid host access token }
         '403': { description: "Reviewer token lacks review:annotate for this session or collection" }
         '404': { description: Session was not found }
@@ -576,8 +581,8 @@ paths:
   /sessions/{session_id}/playback:
     get:
       operationId: getPlaybackPage
-      summary: Return short-lived, scoped URLs for stored session segments
-      description: "Requires review:read for the exact session or collection and a completed manifest. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline. Media validation status remains explicit and pending/invalid objects must not be treated as verified playable media."
+      summary: Return stored session segments and URLs for validated media
+      description: "Requires review:read for the exact session or collection and a completed manifest. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline."
       security:
         - HostAccessToken: []
       parameters:
@@ -589,7 +594,7 @@ paths:
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
       responses:
         '200':
-          description: Page of verified stored objects with bounded presigned GET URLs
+          description: Page of verified stored objects; valid media includes a bounded presigned GET URL
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PlaybackPage' }
@@ -726,6 +731,40 @@ paths:
         '403': { description: "Session credential lacks live:publish or caller is not the participant" }
         '409': { description: No active viewers, another publisher is active, or session/lease is unavailable }
         '503': { description: Database or LiveKit service unavailable }
+  /sessions/{session_id}/live-view/consents:
+    post:
+      operationId: consentLiveMediaSource
+      summary: Record participant consent for one host-authorized live source
+      description: "Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants. Screen sharing remains the compatibility default for older entitlements."
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LiveMediaConsentRequest' }
+      responses:
+        '200':
+          description: Consent recorded for this session and policy version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveMediaConsentReceipt' }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: Session does not authorize publishing this source }
+  /sessions/{session_id}/live-view/consents/{source}:
+    delete:
+      operationId: revokeLiveMediaConsent
+      summary: Revoke participant consent for a live source
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: source, required: true, schema: { $ref: '#/components/schemas/LiveMediaSource' } }
+      responses:
+        '204': { description: Consent revoked; subsequent publisher grants omit the source }
+        '401': { description: Invalid or expired session credential }
   /sessions/{session_id}/live-view/publisher/{lease_id}/renew:
     post:
       operationId: renewLivePublisherLease
@@ -819,12 +858,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [collection_id, items, next_cursor]
-                properties:
-                  collection_id: { type: string, format: uuid }
-                  next_cursor: { type: integer }
-                  items: { type: array, items: { type: object } }
+                $ref: '#/components/schemas/ChangePage'
         '400': { description: Invalid cursor or page limit }
         '403': { description: Token has no projection read scope for this collection }
   /changes/ws:
@@ -845,11 +879,32 @@ paths:
         '429': { description: WebSocket connection limit reached; use GET /changes and retry later }
 components:
   schemas:
+    ChangeEvent:
+      type: object
+      additionalProperties: false
+      required: [cursor, session_id, revision, event_type, payload]
+      properties:
+        cursor: { type: integer, minimum: 1, description: Globally monotonic durable outbox cursor within the collection feed }
+        session_id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1, description: Monotonic revision for this session aggregate }
+        event_type: { type: string, minLength: 1, maxLength: 96 }
+        payload: { type: object, description: "Event-specific versioned payload; consumers must tolerate unknown fields and event types. review.annotation.created includes annotation_id, annotation_sequence, at_ms, nullable ended_at_ms, and actor." }
+    ChangePage:
+      type: object
+      additionalProperties: false
+      required: [collection_id, items, next_cursor]
+      properties:
+        collection_id: { type: string, format: uuid }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ChangeEvent' }
+        next_cursor: { type: integer, minimum: 0, description: Highest cursor scanned for this collection; persist only after the projection transaction commits }
     SessionCapabilities:
       type: object
       additionalProperties: false
-      required: [session_id, allowed_operations, capture_policy_version, recording_deadline, upload_deadline, retention_deadline, process_risk_policy]
+      required: [session_id, allowed_operations, capture_policy_version, recording_deadline, upload_deadline, retention_deadline, process_risk_policy, live_media_policy]
       properties:
+        media_profile: { type: string, enum: [fmp4-v1], description: The recording media profile requested and acknowledged by the capability response }
         session_id: { type: string, format: uuid }
         allowed_operations:
           type: array
@@ -865,6 +920,39 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ProcessRiskPolicy'
             - type: 'null'
+        live_media_policy: { $ref: '#/components/schemas/LiveMediaPolicy' }
+    LiveMediaSource:
+      type: string
+      enum: [screen_share, microphone, camera, system_audio]
+    LiveMediaPolicy:
+      type: object
+      description: Immutable host-issued source allowlist. Claims omitting this field resolve to screen_share only. Optional sources require a participant consent record bound to this session and policy version before they are granted to LiveKit.
+      additionalProperties: false
+      required: [version, allowed_sources]
+      properties:
+        version: { type: integer, minimum: 1, maximum: 2147483647 }
+        allowed_sources:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/LiveMediaSource' }
+    LiveMediaConsentRequest:
+      type: object
+      additionalProperties: false
+      required: [source, policy_version]
+      properties:
+        source: { $ref: '#/components/schemas/LiveMediaSource' }
+        policy_version: { type: integer, minimum: 1, maximum: 2147483647 }
+    LiveMediaConsentReceipt:
+      type: object
+      additionalProperties: false
+      required: [session_id, source, policy_version, accepted_at_ms]
+      properties:
+        session_id: { type: string, format: uuid }
+        source: { $ref: '#/components/schemas/LiveMediaSource' }
+        policy_version: { type: integer, minimum: 1, maximum: 2147483647 }
+        accepted_at_ms: { type: integer, minimum: 1 }
     ProcessRiskPolicy:
       type: object
       description: Compact serialized JSON policy is limited to 2,048 bytes so admitted clients can cache it in supported OS credential stores.
@@ -907,6 +995,7 @@ components:
         ended_at_ms: { type: integer, minimum: 1 }
         size_bytes: { type: integer, minimum: 1, maximum: 5368709120 }
         content_type: { type: string, enum: [video/mp4, audio/mp4, application/json, application/octet-stream] }
+        media_profile: { type: string, enum: [fmp4-v1], description: "When set, registration must describe one fMP4 object no larger than 64 MiB and no longer than 30000 ms. Omitted for legacy MP4 clients." }
         sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
         content_md5: { type: string, contentEncoding: base64 }
     EvidenceUpload:
@@ -972,7 +1061,7 @@ components:
       required: [object_id, state, part_size_bytes, expected_parts, parts]
       properties:
         object_id: { type: string, format: uuid }
-        state: { type: string, enum: [active, completed] }
+        state: { type: string, enum: [active, completing, completed] }
         part_size_bytes: { type: integer, minimum: 5242880 }
         expected_parts: { type: integer, minimum: 1, maximum: 640 }
         parts:
@@ -997,11 +1086,15 @@ components:
         lease_id: { type: string, format: uuid, description: Client-generated idempotency key for this lease operation }
     LiveLeaseGrant:
       type: object
-      required: [lease_id, session_id, role, room, participant_identity, livekit_url, token, expires_at, token_expires_at]
+      required: [lease_id, session_id, role, publish_sources, room, participant_identity, livekit_url, token, expires_at, token_expires_at]
       properties:
         lease_id: { type: string, format: uuid }
         session_id: { type: string, format: uuid }
         role: { type: string, enum: [viewer, publisher] }
+        publish_sources:
+          type: array
+          items: { type: string, enum: [camera, microphone, screen_share, screen_share_audio] }
+          description: LiveKit track sources authorized by this grant; empty for viewers.
         room: { type: string }
         participant_identity: { type: string }
         livekit_url: { type: string, format: uri }
@@ -1054,6 +1147,7 @@ components:
       properties:
         annotation_id: { type: string, format: uuid, description: Client-generated key reused for retries }
         at_ms: { type: integer, minimum: 0 }
+        ended_at_ms: { type: integer, minimum: 0, nullable: true, description: Inclusive end of the highlighted interval; must be greater than or equal to at_ms and within the session timeline }
         text: { type: string, minLength: 1, maxLength: 2000 }
     ReviewAnnotation:
       type: object
@@ -1063,6 +1157,7 @@ components:
         session_id: { type: string, format: uuid }
         sequence: { type: integer, minimum: 1 }
         at_ms: { type: integer, minimum: 0 }
+        ended_at_ms: { type: integer, minimum: 0, nullable: true, description: Inclusive end of the highlighted interval }
         text: { type: string }
         created_at: { type: integer, description: Unix timestamp in seconds }
     ReviewAnnotationPage:
@@ -1170,7 +1265,7 @@ components:
         next_sequence: { type: integer, minimum: 1, nullable: true }
     PlaybackItem:
       type: object
-      required: [object_id, source_id, segment_index, started_at_ms, ended_at_ms, size_bytes, content_type, sha256, integrity_verification, media_validation_status, url, expires_at]
+      required: [object_id, source_id, segment_index, started_at_ms, ended_at_ms, size_bytes, content_type, sha256, integrity_verification, media_validation_status]
       properties:
         object_id: { type: string, format: uuid }
         source_id: { type: string }
@@ -1179,11 +1274,12 @@ components:
         ended_at_ms: { type: integer, minimum: 1 }
         size_bytes: { type: integer, minimum: 1 }
         content_type: { type: string }
+        media_profile: { type: string, enum: [fmp4-v1] }
         sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
         integrity_verification: { $ref: '#/components/schemas/EvidenceIntegrityVerification' }
         media_validation_status: { type: string, enum: [pending, valid, invalid, unavailable] }
-        url: { type: string, format: uri, description: Presigned object GET URL; never persists beyond expires_at }
-        expires_at: { type: integer, description: Unix timestamp in seconds }
+        url: { type: string, format: uri, nullable: true, description: Presigned object GET URL; present only after media validation succeeds }
+        expires_at: { type: integer, nullable: true, description: Unix timestamp in seconds; present only with a signed playback URL }
     PlaybackPage:
       type: object
       required: [items, next_object_id]
@@ -1212,7 +1308,7 @@ components:
       type: object
       required: [cursor, session_id, actor_subject, action, details, created_at]
       properties:
-        cursor: { type: integer, minimum: 1 }
+        cursor: { type: integer, minimum: 1, description: Durable cursor ordered within this session; advance only after processing the page transaction }
         session_id: { type: string, format: uuid }
         actor_subject: { type: string }
         action: { type: string }
@@ -1225,7 +1321,7 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/AuditEvent' }
-        next_cursor: { type: integer, minimum: 0 }
+        next_cursor: { type: integer, minimum: 0, description: Highest audit cursor returned for this session; persist only after processing the page transaction }
   securitySchemes:
     HostAccessToken:
       type: http

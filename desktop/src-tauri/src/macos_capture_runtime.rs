@@ -5,23 +5,30 @@
 //! command channel; the Tauri async executor never performs capture, encoding,
 //! or segment file hashing.
 
-use crate::macos_capture::{MacCaptureEngine, MacCaptureEvent, MacLiveFrame, MacSource};
+use crate::macos_capture::{
+    MacCaptureEngine, MacCaptureEvent, MacLiveAudio, MacLiveFrame, MacSource,
+};
 #[path = "macos_ocr.rs"]
 mod macos_ocr;
 use macos_ocr::MacOcrSampler;
 use proctoring_analysis_runtime::gaze::{
-    CalibrationTarget, GazeAnalyzer, GazeBackend, GazeCalibration, GazeCalibrationCollector,
-    GazeFeatures, GazeObservation, GazeProvenance, GazeState, MediaPipeGazeCliBackend,
+    CalibrationTarget, GazeAnalyzer, GazeBackend, GazeBackendAvailability, GazeCalibration,
+    GazeCalibrationCollector, GazeFeatures, GazeObservation, GazeProvenance, GazeState,
+    MediaPipeGazeBackend,
 };
 use proctoring_client_core::Journal;
-use proctoring_contracts::{CoverageRange, CoverageState, ProcessRiskPolicySpec};
+use proctoring_contracts::{
+    fmp4::{self, TrackKind},
+    CoverageRange, CoverageState, ProcessRiskPolicySpec,
+};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -33,6 +40,8 @@ use uuid::Uuid;
 
 const NATIVE_EVENT_POLL_MS: u32 = 100;
 pub(crate) const MAC_LIVE_FRAME_QUEUE_CAPACITY: usize = 2;
+const MAC_LIVE_AUDIO_QUEUE_CAPACITY: usize = 25;
+const MAC_LIVE_CAMERA_QUEUE_CAPACITY: usize = 2;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +102,7 @@ pub struct MacGazeCalibrationStatus {
     pub required_samples_per_target: usize,
     pub calibration_id: Option<String>,
     pub message: Option<String>,
+    pub backend_availability: GazeBackendAvailability,
 }
 
 impl MacGazeCalibration {
@@ -122,6 +132,7 @@ impl MacGazeCalibration {
                 .as_ref()
                 .map(|value| value.calibration_id().to_owned()),
             message: self.message.clone(),
+            backend_availability: MediaPipeGazeBackend::availability(),
         }
     }
 }
@@ -188,10 +199,34 @@ impl MacCaptureState {
     pub async fn start_live_frame_feed(
         &self,
         session_id: Uuid,
+        include_microphone: bool,
+        include_camera: bool,
+        include_system_audio: bool,
     ) -> Result<MacLiveFrameFeed, String> {
         let (sender, receiver) = mpsc::sync_channel(MAC_LIVE_FRAME_QUEUE_CAPACITY);
         let enabled = Arc::new(AtomicBool::new(true));
         let submit_gate = Arc::new(Mutex::new(()));
+        let (audio_sender, audio_receiver) = if include_microphone {
+            let (sender, receiver) = mpsc::sync_channel(MAC_LIVE_AUDIO_QUEUE_CAPACITY);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let audio_dropped = Arc::new(AtomicU64::new(0));
+        let (camera_sender, camera_receiver) = if include_camera {
+            let (sender, receiver) = mpsc::sync_channel(MAC_LIVE_CAMERA_QUEUE_CAPACITY);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let camera_dropped = Arc::new(AtomicU64::new(0));
+        let (system_audio_sender, system_audio_receiver) = if include_system_audio {
+            let (sender, receiver) = mpsc::sync_channel(MAC_LIVE_AUDIO_QUEUE_CAPACITY);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let system_audio_dropped = Arc::new(AtomicU64::new(0));
         let (response, result) = mpsc::sync_channel(1);
         self.commands
             .send(WorkerCommand::StartLiveFrameFeed {
@@ -199,6 +234,12 @@ impl MacCaptureState {
                 sender,
                 enabled: Arc::clone(&enabled),
                 submit_gate: Arc::clone(&submit_gate),
+                audio_sender,
+                audio_dropped: Arc::clone(&audio_dropped),
+                camera_sender,
+                camera_dropped: Arc::clone(&camera_dropped),
+                system_audio_sender,
+                system_audio_dropped: Arc::clone(&system_audio_dropped),
                 response,
             })
             .map_err(|_| "macOS capture worker has stopped".to_owned())?;
@@ -217,6 +258,12 @@ impl MacCaptureState {
             receiver,
             enabled,
             submit_gate,
+            audio_receiver,
+            audio_dropped,
+            camera_receiver,
+            camera_dropped,
+            system_audio_receiver,
+            system_audio_dropped,
         })
     }
 }
@@ -225,6 +272,12 @@ pub struct MacLiveFrameFeed {
     pub receiver: Receiver<MacLiveFrame>,
     pub enabled: Arc<AtomicBool>,
     pub submit_gate: Arc<Mutex<()>>,
+    pub audio_receiver: Option<Receiver<MacLiveAudio>>,
+    pub audio_dropped: Arc<AtomicU64>,
+    pub camera_receiver: Option<Receiver<MacLiveFrame>>,
+    pub camera_dropped: Arc<AtomicU64>,
+    pub system_audio_receiver: Option<Receiver<MacLiveAudio>>,
+    pub system_audio_dropped: Arc<AtomicU64>,
 }
 
 impl MacLiveFrameFeed {
@@ -320,6 +373,12 @@ enum WorkerCommand {
         sender: SyncSender<MacLiveFrame>,
         enabled: Arc<AtomicBool>,
         submit_gate: Arc<Mutex<()>>,
+        audio_sender: Option<SyncSender<MacLiveAudio>>,
+        audio_dropped: Arc<AtomicU64>,
+        camera_sender: Option<SyncSender<MacLiveFrame>>,
+        camera_dropped: Arc<AtomicU64>,
+        system_audio_sender: Option<SyncSender<MacLiveAudio>>,
+        system_audio_dropped: Arc<AtomicU64>,
         response: SyncSender<Result<(), String>>,
     },
     SetGazeFrameInterval {
@@ -339,6 +398,9 @@ struct ActiveCapture {
     camera_source_id: String,
     stop_event: Option<StopEventMetadata>,
     live_frame_tap: Option<MacLiveFrameTap>,
+    live_audio_tap: Option<MacLiveAudioTap>,
+    live_camera_tap: Option<MacLiveCameraTap>,
+    live_system_audio_tap: Option<MacLiveSystemAudioTap>,
     gaze_analysis: Option<MacGazeAnalysisWorker>,
     ocr_analysis: Option<MacOcrSampler>,
     gaze_frame_interval_ms: u32,
@@ -350,6 +412,24 @@ struct MacLiveFrameTap {
     sender: SyncSender<MacLiveFrame>,
     enabled: Arc<AtomicBool>,
     submit_gate: Arc<Mutex<()>>,
+}
+
+struct MacLiveAudioTap {
+    sender: SyncSender<MacLiveAudio>,
+    enabled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+struct MacLiveCameraTap {
+    sender: SyncSender<MacLiveFrame>,
+    enabled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+struct MacLiveSystemAudioTap {
+    sender: SyncSender<MacLiveAudio>,
+    enabled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 enum MacGazeInput {
@@ -379,7 +459,7 @@ impl MacGazeAnalysisWorker {
             .spawn(move || {
                 let mut analyzer = GazeAnalyzer::new(source_id.clone())
                     .expect("selected camera source identifier is bounded");
-                let backend = MediaPipeGazeCliBackend::discover_from_env();
+                let backend = MediaPipeGazeBackend::discover_from_env();
                 while !worker_stop.load(Ordering::Acquire) {
                     let input = match receiver.recv_timeout(Duration::from_millis(100)) {
                         Ok(input) => input,
@@ -656,7 +736,7 @@ struct StopEventMetadata {
     sequence: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StagedSegmentMetadata {
     schema_version: u32,
@@ -669,6 +749,30 @@ struct StagedSegmentMetadata {
     content_type: String,
     media_file_name: String,
     size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SegmentRecoveryMetadata {
+    schema_version: u32,
+    state: String,
+    session_id: Uuid,
+    object_id: Uuid,
+    source_id: String,
+    segment_index: u64,
+    timeline_origin_nanoseconds: u64,
+    first_timestamp_nanoseconds: u64,
+    last_accepted_timestamp_nanoseconds: u64,
+    started_at_ms: i64,
+    content_type: String,
+    pending_media_file_name: String,
+    final_media_file_name: String,
+    interruption_event_at_ms: Option<i64>,
+    partial_media_present: Option<bool>,
+    #[serde(default)]
+    safe_byte_length: Option<u64>,
+    #[serde(default)]
+    safe_end_timestamp_nanoseconds: Option<u64>,
 }
 
 #[tauri::command]
@@ -812,6 +916,8 @@ pub async fn mac_gaze_calibration_start(
     session_id: String,
     display_id: String,
 ) -> Result<MacGazeCalibrationStatus, String> {
+    MediaPipeGazeBackend::require_available()
+        .map_err(|reason| format!("Gaze calibration is unavailable: {reason}"))?;
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     let capture = state.status()?;
@@ -1115,6 +1221,9 @@ fn worker_loop(
                     }
                 }
                 poll_live_frame_tap(capture);
+                poll_live_audio_tap(capture);
+                poll_live_camera_tap(capture);
+                poll_live_system_audio_tap(capture);
                 poll_gaze_frame_tap(capture, &gaze_calibration, &journal);
                 poll_ocr_frame_tap(capture);
             }
@@ -1202,23 +1311,80 @@ fn handle_command(
             sender,
             enabled,
             submit_gate,
+            audio_sender,
+            audio_dropped,
+            camera_sender,
+            camera_dropped,
+            system_audio_sender,
+            system_audio_dropped,
             response,
         } => {
             let result = match active.as_mut() {
                 Some(capture) if capture.session_id == session_id => {
-                    if capture.live_frame_tap.is_some() {
+                    if capture.live_frame_tap.is_some()
+                        || capture.live_audio_tap.is_some()
+                        || capture.live_camera_tap.is_some()
+                        || capture.live_system_audio_tap.is_some()
+                    {
                         Err("a macOS live-frame publisher is already attached".into())
                     } else {
                         capture
                             .engine
                             .set_live_frames_enabled(true)
                             .map_err(|error| error.to_string())
-                            .map(|()| {
+                            .and_then(|()| {
+                                if audio_sender.is_some() {
+                                    if let Err(error) = capture.engine.set_live_audio_enabled(true)
+                                    {
+                                        let _ = capture.engine.set_live_frames_enabled(false);
+                                        return Err(error.to_string());
+                                    }
+                                }
+                                if camera_sender.is_some() {
+                                    if let Err(error) = capture.engine.set_live_camera_enabled(true)
+                                    {
+                                        let _ = capture.engine.set_live_audio_enabled(false);
+                                        let _ = capture.engine.set_live_frames_enabled(false);
+                                        return Err(error.to_string());
+                                    }
+                                }
+                                if system_audio_sender.is_some() {
+                                    if let Err(error) =
+                                        capture.engine.set_live_system_audio_enabled(true)
+                                    {
+                                        let _ = capture.engine.set_live_camera_enabled(false);
+                                        let _ = capture.engine.set_live_audio_enabled(false);
+                                        let _ = capture.engine.set_live_frames_enabled(false);
+                                        return Err(error.to_string());
+                                    }
+                                }
                                 capture.live_frame_tap = Some(MacLiveFrameTap {
                                     sender,
-                                    enabled,
+                                    enabled: Arc::clone(&enabled),
                                     submit_gate,
                                 });
+                                if let Some(sender) = audio_sender {
+                                    capture.live_audio_tap = Some(MacLiveAudioTap {
+                                        sender,
+                                        enabled: Arc::clone(&enabled),
+                                        dropped: audio_dropped,
+                                    });
+                                }
+                                if let Some(sender) = camera_sender {
+                                    capture.live_camera_tap = Some(MacLiveCameraTap {
+                                        sender,
+                                        enabled: Arc::clone(&enabled),
+                                        dropped: camera_dropped,
+                                    });
+                                }
+                                if let Some(sender) = system_audio_sender {
+                                    capture.live_system_audio_tap = Some(MacLiveSystemAudioTap {
+                                        sender,
+                                        enabled: Arc::clone(&enabled),
+                                        dropped: system_audio_dropped,
+                                    });
+                                }
+                                Ok(())
                             })
                     }
                 }
@@ -1279,8 +1445,8 @@ fn start_capture(
     }
 
     set_status(status, "starting", Some(session_id), None, None);
-    let origin_nanoseconds = MacCaptureEngine::host_time_nanoseconds();
-    if origin_nanoseconds == 0 {
+    let host_time_now = MacCaptureEngine::host_time_nanoseconds();
+    if host_time_now == 0 {
         let message = "CoreMedia host clock returned an invalid origin".to_owned();
         set_failure(status, message.clone());
         return Err(message);
@@ -1293,6 +1459,7 @@ fn start_capture(
         set_failure(status, message.clone());
         message
     })?;
+    recover_session_staging(session_id, &staging_directory, journal, status, true);
     if contains_staged_artifacts(&staging_directory)? {
         return Err(
             "native staging contains unresolved MP4/metadata artifacts; automatic continuation is unsafe and files were preserved"
@@ -1300,15 +1467,97 @@ fn start_capture(
         );
     }
     let session_marker = staging_directory.join(".capture-started.json");
-    if session_marker.exists() {
-        return Err(
-            "native capture staging already has a start marker; restart import is blocked because segment metadata was not journaled durably"
-                .into(),
-        );
+    let prior_marker = if session_marker.exists() {
+        let session_id_text = session_id.to_string();
+        let bytes = fs::read(&session_marker)
+            .map_err(|error| format!("could not read prior macOS capture marker: {error}"))?;
+        if bytes.len() > 64 * 1024 {
+            return Err("prior macOS capture marker exceeds 64 KiB".into());
+        }
+        let marker: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("prior macOS capture marker is malformed: {error}"))?;
+        let marker_origin = marker
+            .get("originNanoseconds")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| "prior macOS capture marker has no valid clock origin".to_owned())?;
+        if marker.get("sessionId").and_then(serde_json::Value::as_str)
+            != Some(session_id_text.as_str())
+            || marker
+                .get("recordingDeadline")
+                .and_then(serde_json::Value::as_i64)
+                != Some(recording_deadline)
+            || marker.get("stopped").and_then(serde_json::Value::as_bool) != Some(true)
+        {
+            return Err(
+                "prior macOS capture marker is not a stopped marker for this admitted session"
+                    .into(),
+            );
+        }
+        if host_time_now < marker_origin {
+            return Err(
+                "macOS host monotonic clock reset since the previous capture; preserving evidence and refusing unsafe timeline restart".into(),
+            );
+        }
+        Some(marker)
+    } else {
+        None
+    };
+    if prior_marker.is_none() {
+        let journal = journal
+            .lock()
+            .map_err(|_| "local journal lock unavailable")?;
+        if !journal
+            .session_segments(session_id)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err(
+                "macOS session has journaled segments but no durable timeline origin; preserving evidence and refusing timestamp reset".into(),
+            );
+        }
+    }
+    let origin_nanoseconds = prior_marker
+        .as_ref()
+        .and_then(|marker| marker.get("originNanoseconds"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(host_time_now);
+    if prior_marker.is_some() {
+        let latest_event = journal
+            .lock()
+            .map_err(|_| "local journal lock unavailable")?
+            .latest_event_time_ms(session_id)
+            .map_err(|error| error.to_string())?;
+        let current_timeline_ms = host_time_now
+            .saturating_sub(origin_nanoseconds)
+            .checked_div(1_000_000)
+            .unwrap_or(0)
+            .min(i64::MAX as u64) as i64;
+        if current_timeline_ms <= latest_event {
+            return Err(
+                "macOS host clock has not advanced beyond the durable session timeline; refusing timestamp regression".into(),
+            );
+        }
     }
     let mut selected_source_ids = source_ids.to_vec();
+    if prior_marker.is_some() {
+        let (_, prior_sources) = capture_timeline_context(session_id, &staging_directory)?
+            .ok_or_else(|| "prior capture marker has no selected source set".to_owned())?;
+        selected_source_ids.extend(prior_sources);
+    }
     selected_source_ids.sort();
     selected_source_ids.dedup();
+    if selected_source_ids.is_empty() || selected_source_ids.len() > 32 {
+        return Err("macOS capture source selection is empty or exceeds 32 unique sources".into());
+    }
+    let recovery_sources = selected_source_ids.iter().cloned().collect();
+    let next_segment_indices = next_segment_indices(
+        session_id,
+        &staging_directory,
+        origin_nanoseconds,
+        &recovery_sources,
+        journal,
+    )?;
     let marker_payload = serde_json::json!({
         "schemaVersion": 1,
         "sessionId": session_id,
@@ -1317,45 +1566,65 @@ fn start_capture(
         "sourceIds": selected_source_ids,
         "stopped": false,
     });
-    let marker_bytes = serde_json::to_vec(&marker_payload).map_err(|error| error.to_string())?;
-    let mut marker = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&session_marker)
-        .map_err(|error| format!("could not create native session recovery marker: {error}"))?;
-    marker
-        .write_all(&marker_bytes)
-        .and_then(|_| marker.sync_all())
-        .map_err(|error| format!("could not persist native session recovery marker: {error}"))?;
-    drop(marker);
-    File::open(&staging_directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("could not sync native session recovery marker: {error}"))?;
-    let mut engine =
-        match MacCaptureEngine::create(session_id, &staging_directory, origin_nanoseconds) {
-            Ok(engine) => engine,
-            Err(error) => {
-                let message = format!("could not create native capture engine: {error}");
-                set_failure(status, message.clone());
-                if !contains_staged_artifacts(&staging_directory).unwrap_or(true) {
-                    let _ = fs::remove_file(&session_marker);
-                }
-                return Err(message);
-            }
-        };
+    if prior_marker.is_some() {
+        persist_capture_marker(&staging_directory, &marker_payload)?;
+    } else {
+        let marker_bytes =
+            serde_json::to_vec(&marker_payload).map_err(|error| error.to_string())?;
+        let mut marker = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&session_marker)
+            .map_err(|error| format!("could not create native session recovery marker: {error}"))?;
+        marker
+            .write_all(&marker_bytes)
+            .and_then(|_| marker.sync_all())
+            .map_err(|error| {
+                format!("could not persist native session recovery marker: {error}")
+            })?;
+        drop(marker);
+        File::open(&staging_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("could not sync native session recovery marker: {error}"))?;
+    }
+    let mut engine = match MacCaptureEngine::create(
+        session_id,
+        &staging_directory,
+        origin_nanoseconds,
+        &next_segment_indices,
+    ) {
+        Ok(engine) => engine,
+        Err(error) => {
+            let message = format!("could not create native capture engine: {error}");
+            set_failure(status, message.clone());
+            restore_marker_after_start_failure(
+                &staging_directory,
+                &session_marker,
+                prior_marker.as_ref(),
+            );
+            return Err(message);
+        }
+    };
     if let Err(error) = engine.start(source_ids) {
         let message = format!("native capture failed to start: {error}");
         let _ = engine.stop();
         set_failure(status, message.clone());
-        if !contains_staged_artifacts(&staging_directory).unwrap_or(true) {
-            let _ = fs::remove_file(&session_marker);
-        }
+        restore_marker_after_start_failure(
+            &staging_directory,
+            &session_marker,
+            prior_marker.as_ref(),
+        );
         return Err(message);
     }
     if let Err(error) = engine.set_gaze_analysis_enabled(true, 5_000) {
         let message = format!("could not enable bounded macOS gaze sampling: {error}");
         let _ = engine.stop();
         set_failure(status, message.clone());
+        restore_marker_after_start_failure(
+            &staging_directory,
+            &session_marker,
+            prior_marker.as_ref(),
+        );
         return Err(message);
     }
     let camera_source_id = source_ids
@@ -1422,6 +1691,9 @@ fn start_capture(
         camera_source_id,
         stop_event: None,
         live_frame_tap: None,
+        live_audio_tap: None,
+        live_camera_tap: None,
+        live_system_audio_tap: None,
         gaze_analysis: Some(gaze_analysis),
         ocr_analysis: Some(ocr_analysis),
         gaze_frame_interval_ms: 5_000,
@@ -1520,6 +1792,18 @@ fn stop_capture(
         tap.enabled.store(false, Ordering::Release);
     }
     let _ = capture.engine.set_live_frames_enabled(false);
+    if let Some(tap) = capture.live_audio_tap.take() {
+        tap.enabled.store(false, Ordering::Release);
+    }
+    let _ = capture.engine.set_live_audio_enabled(false);
+    if let Some(tap) = capture.live_camera_tap.take() {
+        tap.enabled.store(false, Ordering::Release);
+    }
+    let _ = capture.engine.set_live_camera_enabled(false);
+    if let Some(tap) = capture.live_system_audio_tap.take() {
+        tap.enabled.store(false, Ordering::Release);
+    }
+    let _ = capture.engine.set_live_system_audio_enabled(false);
     let prior_error = status
         .lock()
         .map_err(|_| "macOS capture status lock unavailable")?
@@ -1638,6 +1922,108 @@ fn poll_live_frame_tap(capture: &mut ActiveCapture) {
             tap.enabled.store(false, Ordering::Release);
         }
         let _ = capture.engine.set_live_frames_enabled(false);
+    }
+}
+
+fn poll_live_audio_tap(capture: &mut ActiveCapture) {
+    let Some(tap) = capture.live_audio_tap.as_ref() else {
+        return;
+    };
+    if !tap.enabled.load(Ordering::Acquire) {
+        capture.live_audio_tap.take();
+        let _ = capture.engine.set_live_audio_enabled(false);
+        return;
+    }
+    for _ in 0..8 {
+        match capture.engine.next_live_audio() {
+            Ok(Some(chunk)) => match tap.sender.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    tap.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    tap.enabled.store(false, Ordering::Release);
+                    capture.live_audio_tap.take();
+                    let _ = capture.engine.set_live_audio_enabled(false);
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {
+                tap.enabled.store(false, Ordering::Release);
+                capture.live_audio_tap.take();
+                let _ = capture.engine.set_live_audio_enabled(false);
+                break;
+            }
+        }
+    }
+}
+
+fn poll_live_camera_tap(capture: &mut ActiveCapture) {
+    let Some(tap) = capture.live_camera_tap.as_ref() else {
+        return;
+    };
+    if !tap.enabled.load(Ordering::Acquire) {
+        capture.live_camera_tap.take();
+        let _ = capture.engine.set_live_camera_enabled(false);
+        return;
+    }
+    for _ in 0..2 {
+        match capture.engine.next_live_camera_frame() {
+            Ok(Some(frame)) => match tap.sender.try_send(frame) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    tap.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    tap.enabled.store(false, Ordering::Release);
+                    capture.live_camera_tap.take();
+                    let _ = capture.engine.set_live_camera_enabled(false);
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {
+                tap.enabled.store(false, Ordering::Release);
+                capture.live_camera_tap.take();
+                let _ = capture.engine.set_live_camera_enabled(false);
+                break;
+            }
+        }
+    }
+}
+
+fn poll_live_system_audio_tap(capture: &mut ActiveCapture) {
+    let Some(tap) = capture.live_system_audio_tap.as_ref() else {
+        return;
+    };
+    if !tap.enabled.load(Ordering::Acquire) {
+        capture.live_system_audio_tap.take();
+        let _ = capture.engine.set_live_system_audio_enabled(false);
+        return;
+    }
+    for _ in 0..8 {
+        match capture.engine.next_live_system_audio() {
+            Ok(Some(chunk)) => match tap.sender.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    tap.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    tap.enabled.store(false, Ordering::Release);
+                    capture.live_system_audio_tap.take();
+                    let _ = capture.engine.set_live_system_audio_enabled(false);
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {
+                tap.enabled.store(false, Ordering::Release);
+                capture.live_system_audio_tap.take();
+                let _ = capture.engine.set_live_system_audio_enabled(false);
+                break;
+            }
+        }
     }
 }
 
@@ -2016,6 +2402,22 @@ fn import_staged_pair(
     if !file_metadata.is_file() || file_metadata.len() != sidecar.size_bytes {
         return Err("finalized MP4 size does not match its durable sidecar".into());
     }
+    let media = read_bounded_file(
+        &source_path,
+        fmp4::MAX_OBJECT_BYTES as u64,
+        "finalized native fMP4",
+    )?;
+    let track_kind = match sidecar.content_type.as_str() {
+        "video/mp4" => TrackKind::Video,
+        "audio/mp4" => TrackKind::Audio,
+        _ => return Err("staged media content type is not supported".into()),
+    };
+    validate_finalized_fmp4_window(
+        &media,
+        track_kind,
+        sidecar.started_at_ms,
+        sidecar.ended_at_ms,
+    )?;
     let input = File::open(&source_path)
         .map_err(|error| format!("could not open finalized native MP4: {error}"))?;
     let started_at_ms = sidecar.started_at_ms.max(1);
@@ -2045,11 +2447,873 @@ fn sidecar_path_for(media_path: &Path) -> Result<PathBuf, String> {
     Ok(media_path.with_file_name(format!("{stem}.metadata.json")))
 }
 
+fn recovery_sidecar_path_for(media_path: &Path) -> Result<PathBuf, String> {
+    let name = media_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "staged MP4 has no valid filename".to_owned())?;
+    let object_id = if let Some(stem) = name.strip_suffix(".pending.mp4") {
+        stem.strip_prefix('.')
+    } else {
+        name.strip_suffix(".mp4")
+    }
+    .filter(|id| Uuid::parse_str(id).is_ok())
+    .ok_or_else(|| "staged MP4 filename has no valid object UUID".to_owned())?;
+    Ok(media_path.with_file_name(format!(".{object_id}.recovery.json")))
+}
+
+fn stable_recovery_path_for_temp(temp_path: &Path) -> Result<PathBuf, String> {
+    let name = temp_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "recovery temp filename is invalid".to_owned())?;
+    let object_id = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".recovery.pending"))
+        .filter(|id| Uuid::parse_str(id).is_ok())
+        .ok_or_else(|| "recovery temp filename has no valid object UUID".to_owned())?;
+    Ok(temp_path.with_file_name(format!(".{object_id}.recovery.json")))
+}
+
+fn matching_recovery_media<'a>(recovery_path: &Path, media: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    media
+        .iter()
+        .filter(|path| {
+            recovery_sidecar_path_for(path).is_ok_and(|candidate| candidate == recovery_path)
+        })
+        .collect()
+}
+
 fn remove_imported_staging_pair(media_path: &Path, sidecar_path: &Path) {
     // Journal has fsynced its own copy before this cleanup. Failures leave
     // either artifact available for idempotent recovery on the next launch.
     let _ = fs::remove_file(media_path);
     let _ = fs::remove_file(sidecar_path);
+    if let Ok(recovery_sidecar) = recovery_sidecar_path_for(media_path) {
+        let _ = fs::remove_file(recovery_sidecar);
+    }
+}
+
+fn validate_recovery_record(
+    marker: &SegmentRecoveryMetadata,
+    session_id: Uuid,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    if marker.schema_version != 1
+        || !matches!(
+            marker.state.as_str(),
+            "active" | "salvage_ready" | "interrupted_pending_journal" | "interrupted"
+        )
+        || marker.session_id != session_id
+        || marker.object_id == Uuid::nil()
+        || marker.source_id.trim().is_empty()
+        || marker.source_id.len() > 128
+        || !expected_sources.contains(&marker.source_id)
+        || marker.segment_index > i64::MAX as u64
+        || marker.timeline_origin_nanoseconds == 0
+        || marker.timeline_origin_nanoseconds != expected_origin_nanoseconds
+        || marker.first_timestamp_nanoseconds < marker.timeline_origin_nanoseconds
+        || marker.last_accepted_timestamp_nanoseconds < marker.first_timestamp_nanoseconds
+        || marker.safe_byte_length.is_some() != marker.safe_end_timestamp_nanoseconds.is_some()
+        || marker
+            .safe_byte_length
+            .is_some_and(|length| length == 0 || length > fmp4::MAX_OBJECT_BYTES as u64)
+        || marker.safe_end_timestamp_nanoseconds.is_some_and(|end| {
+            end < marker.first_timestamp_nanoseconds
+                || end > marker.last_accepted_timestamp_nanoseconds
+        })
+        || marker
+            .last_accepted_timestamp_nanoseconds
+            .saturating_sub(marker.first_timestamp_nanoseconds)
+            > 30_100_000_000
+        || marker.started_at_ms
+            != ((marker.first_timestamp_nanoseconds - marker.timeline_origin_nanoseconds)
+                / 1_000_000)
+                .min(i64::MAX as u64)
+                .max(1) as i64
+        || !matches!(marker.content_type.as_str(), "audio/mp4" | "video/mp4")
+    {
+        return Err("segment recovery sidecar failed identity or timeline validation".into());
+    }
+    let expected_pending = format!(
+        ".{}.pending.mp4",
+        marker.object_id.to_string().to_uppercase()
+    );
+    let expected_final = format!("{}.mp4", marker.object_id.to_string().to_uppercase());
+    if marker.pending_media_file_name != expected_pending
+        || marker.final_media_file_name != expected_final
+    {
+        return Err("segment recovery sidecar has inconsistent media filenames".into());
+    }
+    Ok(())
+}
+
+fn validate_recovery_identity(
+    marker: &SegmentRecoveryMetadata,
+    marker_path: &Path,
+    session_id: Uuid,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    validate_recovery_record(
+        marker,
+        session_id,
+        expected_origin_nanoseconds,
+        expected_sources,
+    )?;
+    let marker_name = marker_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "segment recovery filename is invalid".to_owned())?;
+    let expected_recovery = format!(
+        ".{}.recovery.json",
+        marker.object_id.to_string().to_uppercase()
+    );
+    if marker_name != expected_recovery.as_str() {
+        return Err("segment recovery sidecar filename does not match its object ID".into());
+    }
+    Ok(())
+}
+
+fn validate_segment_recovery_metadata(
+    marker: &SegmentRecoveryMetadata,
+    marker_path: &Path,
+    media_path: &Path,
+    session_id: Uuid,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    validate_recovery_identity(
+        marker,
+        marker_path,
+        session_id,
+        expected_origin_nanoseconds,
+        expected_sources,
+    )?;
+    let media_name = media_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "staged media filename is invalid".to_owned())?;
+    if media_name != marker.pending_media_file_name && media_name != marker.final_media_file_name {
+        return Err("segment recovery sidecar does not match its media pair".into());
+    }
+    Ok(())
+}
+
+fn read_segment_recovery_metadata(path: &Path) -> Result<SegmentRecoveryMetadata, String> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("could not read segment recovery sidecar: {error}"))?;
+    if bytes.len() > 64 * 1024 {
+        return Err("segment recovery sidecar exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("segment recovery sidecar is malformed: {error}"))
+}
+
+fn account_interrupted_segment(
+    session_id: Uuid,
+    media_path: Option<&Path>,
+    recovery_path: &Path,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+    journal: &Arc<Mutex<Journal>>,
+) -> Result<(), String> {
+    let mut marker = read_segment_recovery_metadata(recovery_path)?;
+    validate_recovery_identity(
+        &marker,
+        recovery_path,
+        session_id,
+        expected_origin_nanoseconds,
+        expected_sources,
+    )?;
+    if let Some(media_path) = media_path {
+        validate_segment_recovery_metadata(
+            &marker,
+            recovery_path,
+            media_path,
+            session_id,
+            expected_origin_nanoseconds,
+            expected_sources,
+        )?;
+        let media_metadata = fs::symlink_metadata(media_path)
+            .map_err(|error| format!("could not inspect interrupted MP4: {error}"))?;
+        if !media_metadata.file_type().is_file() || media_metadata.len() > 5 * 1024 * 1024 * 1024 {
+            return Err("interrupted MP4 is not a bounded regular file".into());
+        }
+        if marker.state == "interrupted" && marker.partial_media_present != Some(true) {
+            return Err("interrupted recovery sidecar does not confirm its partial media".into());
+        }
+        if marker.partial_media_present == Some(false) {
+            return Err(
+                "recovery sidecar says partial media is absent, but a media file exists".into(),
+            );
+        }
+    } else if marker.partial_media_present == Some(true) {
+        return Err(
+            "recovery sidecar says partial media exists, but no media file is present".into(),
+        );
+    }
+    let started_at_ms = marker.started_at_ms;
+    let last_accepted_ms = marker
+        .last_accepted_timestamp_nanoseconds
+        .saturating_sub(marker.timeline_origin_nanoseconds)
+        .checked_div(1_000_000)
+        .unwrap_or(0)
+        .min(i64::MAX as u64) as i64;
+    let salvaged_through_ns = if matches!(
+        marker.state.as_str(),
+        "salvage_ready" | "interrupted_pending_journal" | "interrupted"
+    ) {
+        marker.safe_end_timestamp_nanoseconds
+    } else {
+        None
+    };
+    if salvaged_through_ns.is_none() {
+        marker.safe_byte_length = None;
+        marker.safe_end_timestamp_nanoseconds = None;
+    }
+    let salvage_end_ms = salvaged_through_ns.map(|end| {
+        end.saturating_sub(marker.timeline_origin_nanoseconds)
+            .saturating_add(999_999)
+            .checked_div(1_000_000)
+            .unwrap_or(0)
+            .min(i64::MAX as u64) as i64
+    });
+    let unavailable_start_ms = salvage_end_ms.unwrap_or(started_at_ms).max(started_at_ms);
+    let unavailable_end_ms = if salvage_end_ms.is_some() {
+        last_accepted_ms.max(unavailable_start_ms)
+    } else {
+        last_accepted_ms.max(started_at_ms).saturating_add(1)
+    };
+    let event_at_ms = match marker.interruption_event_at_ms {
+        Some(value) if value > 0 => value,
+        Some(_) => return Err("interruption event timestamp is invalid".into()),
+        None => {
+            let journal = journal
+                .lock()
+                .map_err(|_| "local journal lock unavailable")?;
+            journal
+                .latest_event_time_ms(session_id)
+                .map_err(|error| error.to_string())?
+                .saturating_add(1)
+                .max(started_at_ms)
+                .max(1)
+        }
+    };
+    marker.state = "interrupted_pending_journal".into();
+    marker.interruption_event_at_ms = Some(event_at_ms);
+    marker.partial_media_present = Some(media_path.is_some());
+    persist_segment_recovery_metadata(recovery_path, &marker)?;
+
+    let range = (unavailable_end_ms > unavailable_start_ms).then(|| {
+        normalized_coverage(
+            marker.source_id.clone(),
+            unavailable_start_ms,
+            unavailable_end_ms,
+            CoverageState::Unavailable,
+        )
+    });
+    let event = serde_json::to_vec(&serde_json::json!({
+        "objectId": marker.object_id,
+        "sourceId": &marker.source_id,
+        "segmentIndex": marker.segment_index,
+        "startedAtMs": unavailable_start_ms,
+        "endedAtMs": unavailable_end_ms,
+        "lastAcceptedTimestampNanoseconds": marker.last_accepted_timestamp_nanoseconds,
+        "salvagedThroughTimestampNanoseconds": salvaged_through_ns,
+        "state": if salvaged_through_ns.is_some() { "salvaged_with_unavailable_tail" } else { "unavailable" },
+        "intervalKnown": salvaged_through_ns.is_some(),
+        "partialMediaPresent": media_path.is_some(),
+        "reason": if media_path.is_some() { "AVAssetWriter was interrupted; a validated complete prefix was salvaged when available and original bytes were preserved locally" } else { "AVAssetWriter was interrupted after its recovery marker was written but before an MP4 was created" }
+    }))
+    .map_err(|error| error.to_string())?;
+    let mut journal = journal
+        .lock()
+        .map_err(|_| "local journal lock unavailable")?;
+    if let Some(range) = range.as_ref() {
+        journal
+            .record_coverage(session_id, range)
+            .map_err(|error| format!("could not persist interrupted segment coverage: {error}"))?;
+    }
+    if !journal
+        .event_exists_exact(session_id, "capture.interrupted", event_at_ms, &event)
+        .map_err(|error| error.to_string())?
+    {
+        journal
+            .append_event_next(session_id, "capture.interrupted", event_at_ms, &event)
+            .map_err(|error| format!("could not persist interrupted segment event: {error}"))?;
+    }
+    drop(journal);
+    marker.state = "interrupted".into();
+    persist_segment_recovery_metadata(recovery_path, &marker)?;
+    Ok(())
+}
+
+/// Materialize only the writer-reported complete CMAF prefix. The original
+/// staging bytes are retained under a non-importable name for audit/replay.
+fn prepare_interrupted_salvage(
+    marker: &mut SegmentRecoveryMetadata,
+    media_path: &Path,
+    recovery_path: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let (Some(byte_length), Some(end_ns)) = (
+        marker.safe_byte_length,
+        marker.safe_end_timestamp_nanoseconds,
+    ) else {
+        return Ok(None);
+    };
+    if byte_length == 0 || byte_length > fmp4::MAX_OBJECT_BYTES as u64 {
+        return Ok(None);
+    }
+    let original_metadata = fs::metadata(media_path)
+        .map_err(|error| format!("could not inspect interrupted MP4: {error}"))?;
+    if !original_metadata.is_file() || original_metadata.len() > 5 * 1024 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let end = usize::try_from(byte_length).map_err(|_| "safe fMP4 boundary is too large")?;
+    if original_metadata.len() < byte_length {
+        return Ok(None);
+    }
+    let prefix = read_prefix_file(media_path, byte_length, "interrupted fMP4 prefix")?;
+    if prefix.len() != end {
+        return Ok(None);
+    }
+    let kind = if marker.content_type == "video/mp4" {
+        TrackKind::Video
+    } else {
+        TrackKind::Audio
+    };
+    let session_elapsed_ns = end_ns.saturating_sub(marker.timeline_origin_nanoseconds);
+    let ended_at_ms = session_elapsed_ns
+        .saturating_add(999_999)
+        .checked_div(1_000_000)
+        .unwrap_or(0)
+        .min(i64::MAX as u64) as i64;
+    let started_at_ms = marker.started_at_ms.max(1);
+    let ended_at_ms = ended_at_ms.max(started_at_ms.saturating_add(1));
+    if validate_finalized_fmp4_window(&prefix, kind, started_at_ms, ended_at_ms).is_err() {
+        return Ok(None);
+    }
+
+    let final_path = media_path.with_file_name(&marker.final_media_file_name);
+    let metadata_path = sidecar_path_for(&final_path)?;
+    let metadata = StagedSegmentMetadata {
+        schema_version: 1,
+        session_id: marker.session_id,
+        object_id: marker.object_id,
+        source_id: marker.source_id.clone(),
+        segment_index: marker.segment_index,
+        started_at_ms,
+        ended_at_ms,
+        content_type: marker.content_type.clone(),
+        media_file_name: marker.final_media_file_name.clone(),
+        size_bytes: byte_length,
+    };
+    let metadata_bytes = serde_json::to_vec(&metadata).map_err(|error| error.to_string())?;
+    let final_exists = final_path.exists();
+    let metadata_exists = metadata_path.exists();
+    if final_exists {
+        let existing_media = read_bounded_file(
+            &final_path,
+            fmp4::MAX_OBJECT_BYTES as u64,
+            "previously salvaged fMP4",
+        )?;
+        if existing_media != prefix {
+            return Err("existing salvage media conflicts with the trusted recovery prefix".into());
+        }
+    }
+    if metadata_exists {
+        let existing_metadata =
+            read_bounded_file(&metadata_path, 64 * 1024, "previously salvaged metadata")?;
+        if existing_metadata != metadata_bytes {
+            return Err(
+                "existing salvage metadata conflicts with the trusted recovery prefix".into(),
+            );
+        }
+    }
+    if !final_exists {
+        write_recovery_artifact(
+            &final_path,
+            &prefix,
+            &format!(".{}.salvage.pending", marker.object_id),
+        )?;
+    }
+    if !metadata_exists {
+        write_recovery_artifact(
+            &metadata_path,
+            &metadata_bytes,
+            &format!(".{}.salvage-metadata.pending", marker.object_id),
+        )?;
+    }
+
+    marker.state = "salvage_ready".into();
+    marker.partial_media_present = Some(true);
+    persist_segment_recovery_metadata(recovery_path, marker)?;
+    let preserved_path =
+        media_path.with_file_name(format!(".{}.interrupted-original", marker.object_id));
+    if media_path.exists() {
+        if preserved_path.exists() {
+            if !files_identical(media_path, &preserved_path)? {
+                return Err(
+                    "preserved interrupted MP4 conflicts with original staging bytes".into(),
+                );
+            }
+            fs::remove_file(media_path)
+                .map_err(|error| format!("could not remove duplicate interrupted MP4: {error}"))?;
+        } else {
+            fs::rename(media_path, &preserved_path)
+                .map_err(|error| format!("could not preserve interrupted MP4: {error}"))?;
+        }
+        sync_directory(
+            media_path
+                .parent()
+                .ok_or("interrupted MP4 has no parent directory")?,
+        )?;
+    }
+    Ok(Some((final_path, metadata_path)))
+}
+
+fn validate_finalized_fmp4_window(
+    media: &[u8],
+    kind: TrackKind,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+) -> Result<(), String> {
+    let interval_ms = ended_at_ms
+        .checked_sub(started_at_ms)
+        .filter(|_| started_at_ms >= 0 && ended_at_ms > started_at_ms)
+        .ok_or_else(|| "fMP4 capture interval is invalid".to_owned())?;
+    if interval_ms > fmp4::MAX_OBJECT_DURATION_MS {
+        return Err("fMP4 capture interval exceeds the 30-second profile limit".into());
+    }
+    let report = fmp4::inspect(media, kind)
+        .map_err(|error| format!("finalized native segment is not valid fMP4: {error}"))?;
+    validate_encoded_track_duration(kind, report.duration)
+}
+
+fn read_bounded_file(
+    path: &Path,
+    maximum_bytes: u64,
+    description: &str,
+) -> Result<Vec<u8>, String> {
+    let file =
+        File::open(path).map_err(|error| format!("could not open {description}: {error}"))?;
+    let bytes_capacity = file
+        .metadata()
+        .map_err(|error| format!("could not inspect {description}: {error}"))?
+        .len()
+        .min(maximum_bytes) as usize;
+    let mut bytes = Vec::with_capacity(bytes_capacity);
+    file.take(maximum_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read {description}: {error}"))?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Err(format!("{description} exceeds its size limit"));
+    }
+    Ok(bytes)
+}
+
+fn read_prefix_file(path: &Path, prefix_bytes: u64, description: &str) -> Result<Vec<u8>, String> {
+    let file =
+        File::open(path).map_err(|error| format!("could not open {description}: {error}"))?;
+    let mut bytes = Vec::with_capacity(prefix_bytes as usize);
+    file.take(prefix_bytes)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read {description}: {error}"))?;
+    if bytes.len() as u64 != prefix_bytes {
+        return Err(format!("{description} ended before its recorded boundary"));
+    }
+    Ok(bytes)
+}
+
+fn files_identical(left: &Path, right: &Path) -> Result<bool, String> {
+    let mut left =
+        File::open(left).map_err(|error| format!("could not read original media: {error}"))?;
+    let mut right =
+        File::open(right).map_err(|error| format!("could not read preserved media: {error}"))?;
+    let mut left_buffer = [0_u8; 64 * 1024];
+    let mut right_buffer = [0_u8; 64 * 1024];
+    loop {
+        let left_len = read_chunk(&mut left, &mut left_buffer)
+            .map_err(|error| format!("could not compare original media: {error}"))?;
+        let right_len = read_chunk(&mut right, &mut right_buffer)
+            .map_err(|error| format!("could not compare preserved media: {error}"))?;
+        if left_len != right_len || left_buffer[..left_len] != right_buffer[..right_len] {
+            return Ok(false);
+        }
+        if left_len == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut length = 0;
+    while length < buffer.len() {
+        let read = reader.read(&mut buffer[length..])?;
+        if read == 0 {
+            break;
+        }
+        length += read;
+    }
+    Ok(length)
+}
+
+fn validate_encoded_track_duration(
+    kind: TrackKind,
+    duration: fmp4::TrackDuration,
+) -> Result<(), String> {
+    let too_long = match kind {
+        TrackKind::Video => duration.exceeds_milliseconds(fmp4::MAX_OBJECT_DURATION_MS as u64),
+        TrackKind::Audio => duration
+            .exceeds_milliseconds_with_aac_codec_padding(fmp4::MAX_OBJECT_DURATION_MS as u64),
+    };
+    if too_long {
+        return Err("fMP4 encoded track exceeds the 30-second profile limit".into());
+    }
+    Ok(())
+}
+
+fn write_recovery_artifact(path: &Path, bytes: &[u8], temp_name: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "recovery artifact has no parent directory".to_owned())?;
+    let temp_path = parent.join(temp_name);
+    if temp_path.exists() {
+        fs::remove_file(&temp_path)
+            .map_err(|error| format!("could not replace recovery temp: {error}"))?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|error| format!("could not create recovery artifact: {error}"))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("could not write recovery artifact: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("could not sync recovery artifact: {error}"))?;
+    drop(file);
+    fs::rename(&temp_path, path)
+        .map_err(|error| format!("could not promote recovery artifact: {error}"))?;
+    sync_directory(parent)
+}
+
+fn persist_segment_recovery_metadata(
+    path: &Path,
+    marker: &SegmentRecoveryMetadata,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "segment recovery sidecar has no parent directory".to_owned())?;
+    let temp = parent.join(format!(
+        ".{}.recovery.pending",
+        marker.object_id.to_string().to_uppercase()
+    ));
+    let bytes = serde_json::to_vec(marker).map_err(|error| error.to_string())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("could not create recovery sidecar temp file: {error}"))?;
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("could not sync recovery sidecar temp file: {error}"))?;
+    drop(file);
+    fs::rename(&temp, path)
+        .map_err(|error| format!("could not atomically update recovery sidecar: {error}"))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("could not sync recovery sidecar directory: {error}"))
+}
+
+fn same_recovery_binding(left: &SegmentRecoveryMetadata, right: &SegmentRecoveryMetadata) -> bool {
+    left.schema_version == right.schema_version
+        && left.session_id == right.session_id
+        && left.object_id == right.object_id
+        && left.source_id == right.source_id
+        && left.segment_index == right.segment_index
+        && left.timeline_origin_nanoseconds == right.timeline_origin_nanoseconds
+        && left.first_timestamp_nanoseconds == right.first_timestamp_nanoseconds
+        && left.started_at_ms == right.started_at_ms
+        && left.content_type == right.content_type
+        && left.pending_media_file_name == right.pending_media_file_name
+        && left.final_media_file_name == right.final_media_file_name
+}
+
+fn reconcile_recovery_temps(
+    pending: &[PathBuf],
+    session_id: Uuid,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    for temp_path in pending {
+        let stable_path = stable_recovery_path_for_temp(temp_path)?;
+        let stable = if stable_path.exists() {
+            let marker = read_segment_recovery_metadata(&stable_path)?;
+            validate_recovery_identity(
+                &marker,
+                &stable_path,
+                session_id,
+                expected_origin_nanoseconds,
+                expected_sources,
+            )?;
+            Some(marker)
+        } else {
+            None
+        };
+        let temp = read_segment_recovery_metadata(temp_path);
+        let temp = match temp {
+            Ok(marker) => {
+                validate_recovery_record(
+                    &marker,
+                    session_id,
+                    expected_origin_nanoseconds,
+                    expected_sources,
+                )?;
+                let temp_name = temp_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| "recovery temp filename is invalid".to_owned())?;
+                let expected_temp = format!(
+                    ".{}.recovery.pending",
+                    marker.object_id.to_string().to_uppercase()
+                );
+                if temp_name != expected_temp {
+                    return Err("recovery temp does not match its object ID".into());
+                }
+                marker
+            }
+            Err(error) if stable.is_some() => {
+                remove_recovery_temp(temp_path)?;
+                tracing::warn!(%error, "removed partial recovery checkpoint with a valid stable marker");
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "recovery temp is incomplete and no stable identity proves its checkpoint safe: {error}"
+                ));
+            }
+        };
+
+        match stable {
+            None => {
+                // The initial checkpoint may have been fully written and synced
+                // before a crash interrupted its atomic rename.
+                fs::rename(temp_path, &stable_path).map_err(|error| {
+                    format!("could not promote complete initial recovery sidecar: {error}")
+                })?;
+                sync_directory(&stable_path)?;
+            }
+            Some(stable) => {
+                if !same_recovery_binding(&stable, &temp) {
+                    return Err(
+                        "stable and temporary recovery sidecars bind different segments".into(),
+                    );
+                }
+                if stable.state == "active" && temp.state != "active" {
+                    // The temp contains an interruption transition written
+                    // before its journal work. Preserve its event timestamp so
+                    // replay can finish idempotently after the atomic rename.
+                    fs::rename(temp_path, &stable_path).map_err(|error| {
+                        format!("could not promote interrupted recovery checkpoint: {error}")
+                    })?;
+                    sync_directory(&stable_path)?;
+                    continue;
+                }
+                if temp.last_accepted_timestamp_nanoseconds
+                    <= stable.last_accepted_timestamp_nanoseconds
+                {
+                    // Stable has an equal or newer durable checkpoint, or has
+                    // already advanced to the journaled interrupted state.
+                    remove_recovery_temp(temp_path)?;
+                    continue;
+                }
+                if stable.state != "active" || temp.state != "active" {
+                    return Err(
+                        "a newer recovery temp conflicts with a non-active stable marker".into(),
+                    );
+                }
+                fs::rename(temp_path, &stable_path).map_err(|error| {
+                    format!("could not promote newer recovery checkpoint: {error}")
+                })?;
+                sync_directory(&stable_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_recovery_temp(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "recovery temp has no parent directory".to_owned())?;
+    fs::remove_file(path).map_err(|error| format!("could not remove recovery temp: {error}"))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("could not sync recovery temp cleanup: {error}"))
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "recovery sidecar has no parent directory".to_owned())?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("could not sync recovery sidecar directory: {error}"))
+}
+
+fn capture_timeline_context(
+    session_id: Uuid,
+    session_directory: &Path,
+) -> Result<Option<(u64, std::collections::HashSet<String>)>, String> {
+    let path = session_directory.join(".capture-started.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+    if bytes.len() > 64 * 1024 {
+        return Err("capture recovery marker exceeds 64 KiB".into());
+    }
+    let marker: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("capture recovery marker is malformed: {error}"))?;
+    if marker.get("sessionId").and_then(serde_json::Value::as_str)
+        != Some(session_id.to_string().as_str())
+    {
+        return Err("capture recovery marker session binding does not match".into());
+    }
+    let origin = marker
+        .get("originNanoseconds")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|origin| *origin > 0)
+        .ok_or_else(|| "capture recovery marker has no valid timeline origin".to_owned())?;
+    let sources = marker
+        .get("sourceIds")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "capture recovery marker has no selected source IDs".to_owned())?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|source| !source.trim().is_empty() && source.len() <= 128)
+                .map(str::to_owned)
+                .ok_or_else(|| "capture recovery marker has an invalid source ID".to_owned())
+        })
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    if sources.is_empty() || sources.len() > 32 {
+        return Err("capture recovery marker has an invalid selected source set".into());
+    }
+    Ok(Some((origin, sources)))
+}
+
+fn session_directory_context(
+    session_directory: &Path,
+) -> Option<(Uuid, u64, std::collections::HashSet<String>)> {
+    let session_id = session_directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| Uuid::parse_str(name).ok())?;
+    let (origin, sources) = capture_timeline_context(session_id, session_directory)
+        .ok()
+        .flatten()?;
+    Some((session_id, origin, sources))
+}
+
+fn next_segment_indices(
+    session_id: Uuid,
+    session_directory: &Path,
+    expected_origin_nanoseconds: u64,
+    expected_sources: &std::collections::HashSet<String>,
+    journal: &Arc<Mutex<Journal>>,
+) -> Result<HashMap<String, u64>, String> {
+    let mut next = HashMap::new();
+    {
+        let journal = journal
+            .lock()
+            .map_err(|_| "local journal lock unavailable")?;
+        for segment in journal
+            .session_segments(session_id)
+            .map_err(|error| error.to_string())?
+        {
+            if !expected_sources.contains(&segment.registration.source_id) {
+                return Err(
+                    "journaled macOS segment source is missing from the recovery marker".into(),
+                );
+            }
+            let index = segment
+                .registration
+                .segment_index
+                .checked_add(1)
+                .ok_or_else(|| "macOS segment index is exhausted".to_owned())?;
+            next.entry(segment.registration.source_id)
+                .and_modify(|prior: &mut u64| *prior = (*prior).max(index))
+                .or_insert(index);
+        }
+    }
+    let mut media = Vec::new();
+    let mut sidecars = Vec::new();
+    let mut pending_sidecars = Vec::new();
+    let mut recovery_sidecars = Vec::new();
+    let mut pending_recovery_sidecars = Vec::new();
+    collect_staged_files(
+        session_directory,
+        &mut media,
+        &mut sidecars,
+        &mut pending_sidecars,
+        &mut recovery_sidecars,
+        &mut pending_recovery_sidecars,
+    )?;
+    for recovery_path in recovery_sidecars {
+        let marker = read_segment_recovery_metadata(&recovery_path)?;
+        let matching_media = matching_recovery_media(&recovery_path, &media);
+        if matching_media.len() > 1 {
+            return Err("segment recovery sidecar matches multiple media files".into());
+        }
+        if let Some(media_path) = matching_media.first() {
+            validate_segment_recovery_metadata(
+                &marker,
+                &recovery_path,
+                media_path,
+                session_id,
+                expected_origin_nanoseconds,
+                expected_sources,
+            )?;
+            if marker.partial_media_present != Some(true) {
+                return Err(
+                    "recovery marker does not confirm its single matching partial media file"
+                        .into(),
+                );
+            }
+        } else {
+            validate_recovery_identity(
+                &marker,
+                &recovery_path,
+                session_id,
+                expected_origin_nanoseconds,
+                expected_sources,
+            )?;
+            if marker.partial_media_present != Some(false) {
+                return Err(
+                    "segment recovery sidecar has no matching media and does not prove its absence"
+                        .into(),
+                );
+            }
+        }
+        if marker.state != "interrupted" {
+            return Err("segment recovery sidecar is not reconciled".into());
+        }
+        let index = marker
+            .segment_index
+            .checked_add(1)
+            .ok_or_else(|| "macOS segment index is exhausted".to_owned())?;
+        next.entry(marker.source_id)
+            .and_modify(|prior: &mut u64| *prior = (*prior).max(index))
+            .or_insert(index);
+    }
+    if !pending_sidecars.is_empty() || !pending_recovery_sidecars.is_empty() {
+        return Err("macOS staging has incomplete metadata and cannot safely resume".into());
+    }
+    Ok(next)
 }
 
 fn recover_staged_segments(
@@ -2132,11 +3396,15 @@ fn recover_session_staging(
     let mut media_files = Vec::new();
     let mut sidecars = Vec::new();
     let mut pending_sidecars = Vec::new();
+    let mut recovery_sidecars = Vec::new();
+    let mut pending_recovery_sidecars = Vec::new();
     if let Err(error) = collect_staged_files(
         session_directory,
         &mut media_files,
         &mut sidecars,
         &mut pending_sidecars,
+        &mut recovery_sidecars,
+        &mut pending_recovery_sidecars,
     ) {
         set_failure(
             status,
@@ -2144,20 +3412,169 @@ fn recover_session_staging(
         );
         return;
     }
+    let expected_context = match capture_timeline_context(session_id, session_directory) {
+        Ok(context) => context,
+        Err(error) => {
+            if !media_files.is_empty()
+                || !sidecars.is_empty()
+                || !pending_sidecars.is_empty()
+                || !recovery_sidecars.is_empty()
+                || !pending_recovery_sidecars.is_empty()
+            {
+                set_failure(status, error);
+                return;
+            }
+            None
+        }
+    };
+    let (expected_origin, expected_sources) = match expected_context {
+        Some((origin, sources)) => (Some(origin), Some(sources)),
+        None => (None, None),
+    };
+    if !pending_recovery_sidecars.is_empty() {
+        let (Some(origin), Some(sources)) = (expected_origin, expected_sources.as_ref()) else {
+            set_failure(
+                status,
+                "recovery checkpoint temp has no trusted session identity; preserving it".into(),
+            );
+            return;
+        };
+        if let Err(error) =
+            reconcile_recovery_temps(&pending_recovery_sidecars, session_id, origin, sources)
+        {
+            set_failure(
+                status,
+                format!("could not reconcile recovery checkpoint temp: {error}"),
+            );
+            return;
+        }
+        media_files.clear();
+        sidecars.clear();
+        pending_sidecars.clear();
+        recovery_sidecars.clear();
+        pending_recovery_sidecars.clear();
+        if let Err(error) = collect_staged_files(
+            session_directory,
+            &mut media_files,
+            &mut sidecars,
+            &mut pending_sidecars,
+            &mut recovery_sidecars,
+            &mut pending_recovery_sidecars,
+        ) {
+            set_failure(
+                status,
+                format!("could not rescan recovered staging files: {error}"),
+            );
+            return;
+        }
+    }
+    if let (Some(origin), Some(sources)) = (expected_origin, expected_sources.as_ref()) {
+        let pending_media: Vec<PathBuf> = media_files
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".pending.mp4"))
+            })
+            .cloned()
+            .collect();
+        for pending_path in pending_media {
+            let recovery_path = match recovery_sidecar_path_for(&pending_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    set_failure(status, error);
+                    continue;
+                }
+            };
+            let prepared = read_segment_recovery_metadata(&recovery_path).and_then(|mut marker| {
+                validate_segment_recovery_metadata(
+                    &marker,
+                    &recovery_path,
+                    &pending_path,
+                    session_id,
+                    origin,
+                    sources,
+                )?;
+                prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path)
+            });
+            match prepared {
+                Ok(Some((final_path, _))) => {
+                    media_files.retain(|path| path != &pending_path);
+                    if !media_files.contains(&final_path) {
+                        media_files.push(final_path);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => set_failure(
+                    status,
+                    format!("could not salvage interrupted native MP4: {error}"),
+                ),
+            }
+        }
+    }
+    let mut matched_recovery_sidecars = std::collections::HashSet::new();
     let mut matched_sidecars = std::collections::HashSet::new();
+    let media_paths_for_recovery = media_files.clone();
+    for recovery_path in &recovery_sidecars {
+        if matching_recovery_media(recovery_path, &media_paths_for_recovery).len() > 1 {
+            set_failure(
+                status,
+                format!(
+                    "recovery sidecar matches multiple media files: {}",
+                    recovery_path.display()
+                ),
+            );
+            return;
+        }
+    }
     for media_path in media_files {
         let file_name = media_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         if file_name.ends_with(".pending.mp4") {
-            set_failure(
-                status,
-                format!(
-                    "unfinished native MP4 was preserved: {}",
-                    media_path.display()
+            let recovery_path = match recovery_sidecar_path_for(&media_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    set_failure(status, error);
+                    continue;
+                }
+            };
+            let (Some(origin), Some(expected_sources)) =
+                (expected_origin, expected_sources.as_ref())
+            else {
+                set_failure(
+                    status,
+                    "interrupted MP4 has no trusted session timeline origin".into(),
+                );
+                continue;
+            };
+            match read_segment_recovery_metadata(&recovery_path).and_then(|marker| {
+                validate_segment_recovery_metadata(
+                    &marker,
+                    &recovery_path,
+                    &media_path,
+                    session_id,
+                    origin,
+                    expected_sources,
+                )?;
+                account_interrupted_segment(
+                    session_id,
+                    Some(&media_path),
+                    &recovery_path,
+                    origin,
+                    expected_sources,
+                    journal,
+                )
+            }) {
+                Ok(()) => {
+                    matched_recovery_sidecars.insert(recovery_path);
+                }
+                Err(error) => set_failure(
+                    status,
+                    format!("unfinished native MP4 was preserved and not reconciled: {error}"),
                 ),
-            );
+            }
             continue;
         }
         let sidecar_path = match sidecar_path_for(&media_path) {
@@ -2168,6 +3585,41 @@ fn recover_session_staging(
             }
         };
         if !sidecar_path.is_file() {
+            if let (Some(origin), Some(expected_sources), Ok(recovery_path)) = (
+                expected_origin,
+                expected_sources.as_ref(),
+                recovery_sidecar_path_for(&media_path),
+            ) {
+                match read_segment_recovery_metadata(&recovery_path).and_then(|marker| {
+                    validate_segment_recovery_metadata(
+                        &marker,
+                        &recovery_path,
+                        &media_path,
+                        session_id,
+                        origin,
+                        expected_sources,
+                    )?;
+                    account_interrupted_segment(
+                        session_id,
+                        Some(&media_path),
+                        &recovery_path,
+                        origin,
+                        expected_sources,
+                        journal,
+                    )
+                }) {
+                    Ok(()) => {
+                        matched_recovery_sidecars.insert(recovery_path);
+                        continue;
+                    }
+                    Err(error) => set_failure(
+                        status,
+                        format!(
+                            "finalized MP4 without metadata was preserved and not reconciled: {error}"
+                        ),
+                    ),
+                }
+            }
             set_failure(
                 status,
                 format!(
@@ -2214,6 +3666,49 @@ fn recover_session_staging(
                 continue;
             }
         };
+        let recovery_path = recovery_sidecar_path_for(&media_path).ok();
+        if let Some(path) = recovery_path.as_ref().filter(|path| path.exists()) {
+            let (Some(origin), Some(expected_sources)) =
+                (expected_origin, expected_sources.as_ref())
+            else {
+                set_failure(
+                    status,
+                    "staged MP4 has no trusted session timeline origin".into(),
+                );
+                continue;
+            };
+            let marker = match read_segment_recovery_metadata(path) {
+                Ok(marker) => marker,
+                Err(error) => {
+                    set_failure(status, error);
+                    continue;
+                }
+            };
+            if validate_segment_recovery_metadata(
+                &marker,
+                path,
+                &media_path,
+                session_id,
+                origin,
+                expected_sources,
+            )
+            .is_err()
+                || !matches!(
+                    marker.state.as_str(),
+                    "active" | "salvage_ready" | "interrupted_pending_journal" | "interrupted"
+                )
+                || marker.source_id != sidecar.source_id
+                || marker.segment_index != sidecar.segment_index
+                || marker.started_at_ms != sidecar.started_at_ms
+                || (marker.state != "active" && marker.safe_end_timestamp_nanoseconds.is_none())
+            {
+                set_failure(
+                    status,
+                    "finalized MP4 and recovery sidecars do not match".into(),
+                );
+                continue;
+            }
+        }
         let imported = import_staged_pair(
             session_id,
             session_directory,
@@ -2236,6 +3731,28 @@ fn recover_session_staging(
                             state.imported_segments += 1;
                             state.coverage_records += 1;
                         });
+                        if let Some(path) = recovery_path.as_ref().filter(|path| path.exists()) {
+                            let marker = read_segment_recovery_metadata(path);
+                            if marker.is_ok_and(|marker| {
+                                marker.safe_end_timestamp_nanoseconds.is_some()
+                                    && marker.state != "active"
+                            }) {
+                                if let (Some(origin), Some(expected_sources)) =
+                                    (expected_origin, expected_sources.as_ref())
+                                {
+                                    if let Err(error) = account_interrupted_segment(
+                                        session_id, Some(&media_path), path, origin,
+                                        expected_sources, journal,
+                                    ) {
+                                        set_failure(status, format!("salvaged MP4 tail remains unreconciled: {error}"));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(path) = recovery_path.filter(|path| path.exists()) {
+                            matched_recovery_sidecars.insert(path);
+                        }
                         remove_imported_staging_pair(&resolved_media, &resolved_sidecar);
                     }
                     Err(error) => set_failure(
@@ -2249,6 +3766,40 @@ fn recover_session_staging(
             Err(error) => set_failure(
                 status,
                 format!("staged MP4/metadata pair was preserved and not imported: {error}"),
+            ),
+        }
+    }
+    for recovery_path in &recovery_sidecars {
+        if matched_recovery_sidecars.contains(recovery_path) {
+            continue;
+        }
+        let has_media =
+            !matching_recovery_media(recovery_path, &media_paths_for_recovery).is_empty();
+        if has_media {
+            continue;
+        }
+        let (Some(origin), Some(expected_sources)) = (expected_origin, expected_sources.as_ref())
+        else {
+            set_failure(
+                status,
+                "orphan recovery marker has no trusted session timeline".into(),
+            );
+            continue;
+        };
+        match account_interrupted_segment(
+            session_id,
+            None,
+            recovery_path,
+            origin,
+            expected_sources,
+            journal,
+        ) {
+            Ok(()) => {
+                matched_recovery_sidecars.insert(recovery_path.clone());
+            }
+            Err(error) => set_failure(
+                status,
+                format!("recovery marker without media was preserved and not reconciled: {error}"),
             ),
         }
     }
@@ -2268,6 +3819,26 @@ fn recover_session_staging(
             status,
             format!(
                 "incomplete segment metadata sidecar was preserved: {}",
+                sidecar.display()
+            ),
+        );
+    }
+    for sidecar in recovery_sidecars {
+        if !matched_recovery_sidecars.contains(&sidecar) {
+            set_failure(
+                status,
+                format!(
+                    "orphan segment recovery sidecar was preserved: {}",
+                    sidecar.display()
+                ),
+            );
+        }
+    }
+    for sidecar in pending_recovery_sidecars {
+        set_failure(
+            status,
+            format!(
+                "incomplete segment recovery sidecar was preserved: {}",
                 sidecar.display()
             ),
         );
@@ -2336,7 +3907,7 @@ fn recover_abandoned_capture(
             return Err("capture recovery marker has an invalid interruption timestamp".into())
         }
         None => {
-            let mut journal = journal
+            let journal = journal
                 .lock()
                 .map_err(|_| "local journal lock unavailable")?;
             let timestamp = journal
@@ -2422,6 +3993,24 @@ fn persist_capture_marker(
         .map_err(|error| format!("could not sync recovery marker directory: {error}"))
 }
 
+fn restore_marker_after_start_failure(
+    session_directory: &Path,
+    marker_path: &Path,
+    prior_marker: Option<&serde_json::Value>,
+) {
+    if contains_staged_artifacts(session_directory).unwrap_or(true) {
+        // Leave the current start marker unstopped so the next launch records
+        // an interruption before deciding whether staged media can be paired.
+        return;
+    }
+    if let Some(marker) = prior_marker {
+        let _ = persist_capture_marker(session_directory, marker);
+    } else {
+        let _ = fs::remove_file(marker_path);
+        let _ = File::open(session_directory).and_then(|directory| directory.sync_all());
+    }
+}
+
 fn remove_stale_capture_marker_temps(session_directory: &Path) -> Result<(), String> {
     for entry in fs::read_dir(session_directory)
         .map_err(|error| format!("could not inspect capture marker directory: {error}"))?
@@ -2445,6 +4034,8 @@ fn collect_staged_files(
     media_files: &mut Vec<PathBuf>,
     sidecars: &mut Vec<PathBuf>,
     pending_sidecars: &mut Vec<PathBuf>,
+    recovery_sidecars: &mut Vec<PathBuf>,
+    pending_recovery_sidecars: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     for entry in fs::read_dir(directory)
         .map_err(|error| format!("could not read {}: {error}", directory.display()))?
@@ -2453,12 +4044,23 @@ fn collect_staged_files(
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
         let path = entry.path();
         if file_type.is_dir() {
-            collect_staged_files(&path, media_files, sidecars, pending_sidecars)?;
+            collect_staged_files(
+                &path,
+                media_files,
+                sidecars,
+                pending_sidecars,
+                recovery_sidecars,
+                pending_recovery_sidecars,
+            )?;
         } else if file_type.is_file() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.ends_with(".metadata.json") {
                 sidecars.push(path);
+            } else if name.ends_with(".recovery.json") {
+                recovery_sidecars.push(path);
+            } else if name.ends_with(".recovery.pending") {
+                pending_recovery_sidecars.push(path);
             } else if name.ends_with(".metadata.pending")
                 || (name.starts_with(".capture-stop-") && name.ends_with(".pending"))
             {
@@ -2472,6 +4074,8 @@ fn collect_staged_files(
             if name.ends_with(".mp4")
                 || name.ends_with(".metadata.json")
                 || name.ends_with(".metadata.pending")
+                || name.ends_with(".recovery.json")
+                || name.ends_with(".recovery.pending")
             {
                 return Err(format!(
                     "staged evidence symlink requires manual reconciliation: {}",
@@ -2487,8 +4091,71 @@ fn contains_staged_artifacts(directory: &Path) -> Result<bool, String> {
     let mut media = Vec::new();
     let mut sidecars = Vec::new();
     let mut pending_sidecars = Vec::new();
-    collect_staged_files(directory, &mut media, &mut sidecars, &mut pending_sidecars)?;
-    Ok(!media.is_empty() || !sidecars.is_empty() || !pending_sidecars.is_empty())
+    let mut recovery_sidecars = Vec::new();
+    let mut pending_recovery_sidecars = Vec::new();
+    collect_staged_files(
+        directory,
+        &mut media,
+        &mut sidecars,
+        &mut pending_sidecars,
+        &mut recovery_sidecars,
+        &mut pending_recovery_sidecars,
+    )?;
+    if !sidecars.is_empty() || !pending_sidecars.is_empty() || !pending_recovery_sidecars.is_empty()
+    {
+        return Ok(true);
+    }
+    let Some((session_id, expected_origin, expected_sources)) =
+        session_directory_context(directory)
+    else {
+        return Ok(!media.is_empty() || !recovery_sidecars.is_empty());
+    };
+    let mut allowed_media = std::collections::HashSet::new();
+    let mut allowed_sidecars = std::collections::HashSet::new();
+    for recovery_path in &recovery_sidecars {
+        let Ok(marker) = read_segment_recovery_metadata(recovery_path) else {
+            return Ok(true);
+        };
+        if marker.state != "interrupted" {
+            return Ok(true);
+        }
+        let matching_media = matching_recovery_media(recovery_path, &media);
+        if matching_media.len() > 1 {
+            return Ok(true);
+        }
+        if let Some(media_path) = matching_media.first() {
+            if marker.partial_media_present != Some(true)
+                || validate_segment_recovery_metadata(
+                    &marker,
+                    recovery_path,
+                    media_path,
+                    session_id,
+                    expected_origin,
+                    &expected_sources,
+                )
+                .is_err()
+            {
+                return Ok(true);
+            }
+            allowed_media.insert((*media_path).clone());
+        } else if marker.partial_media_present != Some(false)
+            || validate_recovery_identity(
+                &marker,
+                recovery_path,
+                session_id,
+                expected_origin,
+                &expected_sources,
+            )
+            .is_err()
+        {
+            return Ok(true);
+        }
+        allowed_sidecars.insert(recovery_path.clone());
+    }
+    Ok(media.iter().any(|path| !allowed_media.contains(path))
+        || recovery_sidecars
+            .iter()
+            .any(|path| !allowed_sidecars.contains(path)))
 }
 
 fn record_unavailable(
@@ -2684,11 +4351,392 @@ mod recovery_tests {
     use super::*;
     use proctoring_client_core::Journal;
 
+    const TEST_ORIGIN_NS: u64 = 1_000_000_000;
+    const TEST_FIRST_NS: u64 = 2_234_000_000;
+    const TEST_SOURCE_ID: &str = "display:1";
+    const VIDEO_FRAGMENT: &[u8] =
+        include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-video.mp4");
+    const AUDIO_FRAGMENT: &[u8] =
+        include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-audio.mp4");
+
+    #[test]
+    fn native_import_rejects_overlong_capture_intervals_and_accepts_profile_fixtures() {
+        assert!(
+            validate_finalized_fmp4_window(VIDEO_FRAGMENT, TrackKind::Video, 1_000, 2_000).is_ok()
+        );
+        assert!(
+            validate_finalized_fmp4_window(AUDIO_FRAGMENT, TrackKind::Audio, 1_000, 2_000).is_ok()
+        );
+        assert!(
+            validate_finalized_fmp4_window(VIDEO_FRAGMENT, TrackKind::Video, 1_000, 31_000).is_ok()
+        );
+        assert!(
+            validate_finalized_fmp4_window(VIDEO_FRAGMENT, TrackKind::Video, 1_000, 31_001)
+                .is_err()
+        );
+        assert!(
+            validate_finalized_fmp4_window(VIDEO_FRAGMENT, TrackKind::Video, -1, 1_000).is_err()
+        );
+        assert!(
+            validate_finalized_fmp4_window(VIDEO_FRAGMENT, TrackKind::Video, 1_000, 1_000).is_err()
+        );
+    }
+
+    #[test]
+    fn native_audio_duration_allows_codec_padding_but_video_does_not() {
+        let audio_with_padding = fmp4::TrackDuration {
+            ticks: 30 * 48_000 + 2_048,
+            timescale: 48_000,
+            aac_sample_rate: Some(48_000),
+        };
+        assert!(validate_encoded_track_duration(TrackKind::Audio, audio_with_padding).is_ok());
+        assert!(validate_encoded_track_duration(
+            TrackKind::Audio,
+            fmp4::TrackDuration {
+                ticks: 30 * 48_000 + 2_049,
+                ..audio_with_padding
+            }
+        )
+        .is_err());
+
+        let video_over = fmp4::TrackDuration {
+            ticks: 30 * 10_240 + 1,
+            timescale: 10_240,
+            aac_sample_rate: None,
+        };
+        assert!(validate_encoded_track_duration(TrackKind::Video, video_over).is_err());
+    }
+
+    #[test]
+    fn interrupted_salvage_rejects_overlong_window_and_preserves_source_bytes() {
+        let directory = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let mut marker = recovery_marker(session_id);
+        marker.safe_byte_length = Some(VIDEO_FRAGMENT.len() as u64);
+        marker.safe_end_timestamp_nanoseconds = Some(TEST_ORIGIN_NS + 31_235_000_000);
+        let (recovery_path, _) = recovery_paths(&directory, &marker);
+        let pending_path = directory.join(&marker.pending_media_file_name);
+        fs::write(&pending_path, VIDEO_FRAGMENT).unwrap();
+        persist_segment_recovery_metadata(&recovery_path, &marker).unwrap();
+
+        assert!(
+            prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&pending_path).unwrap(), VIDEO_FRAGMENT);
+        assert!(!directory.join(&marker.final_media_file_name).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn interrupted_segment_salvage_uses_only_reported_prefix_and_is_replay_safe() {
+        let directory = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let mut marker = recovery_marker(session_id);
+        marker.safe_byte_length = Some(VIDEO_FRAGMENT.len() as u64);
+        marker.safe_end_timestamp_nanoseconds = Some(TEST_FIRST_NS + 2_000_000_000);
+        marker.last_accepted_timestamp_nanoseconds = TEST_FIRST_NS + 2_000_000_000;
+        let (recovery_path, _) = recovery_paths(&directory, &marker);
+        let pending_path = directory.join(&marker.pending_media_file_name);
+        let mut original_bytes = VIDEO_FRAGMENT.to_vec();
+        original_bytes.extend_from_slice(b"truncated fragment tail");
+        fs::write(&pending_path, &original_bytes).unwrap();
+        persist_segment_recovery_metadata(&recovery_path, &marker).unwrap();
+
+        let (final_path, metadata_path) =
+            prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path)
+                .unwrap()
+                .unwrap();
+        let salvaged = fs::read(&final_path).unwrap();
+        assert_eq!(salvaged, VIDEO_FRAGMENT);
+        assert_eq!(fmp4::validate(&salvaged, TrackKind::Video), Ok(()));
+        let preserved_path = directory.join(format!(".{}.interrupted-original", marker.object_id));
+        assert_eq!(fs::read(preserved_path).unwrap(), original_bytes);
+        let metadata: StagedSegmentMetadata =
+            serde_json::from_slice(&fs::read(metadata_path).unwrap()).unwrap();
+        assert_eq!(metadata.ended_at_ms, 3_234);
+        assert_eq!(marker.state, "salvage_ready");
+
+        // Recreate the crash window where the stable original was preserved
+        // but the pending name had not yet been cleaned up.
+        fs::write(&pending_path, &original_bytes).unwrap();
+        let replayed = prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.0, final_path);
+        assert_eq!(fs::read(final_path).unwrap(), VIDEO_FRAGMENT);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn interrupted_salvage_preflights_conflicting_existing_artifacts_before_writing() {
+        let directory = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let mut marker = recovery_marker(session_id);
+        marker.safe_byte_length = Some(VIDEO_FRAGMENT.len() as u64);
+        marker.safe_end_timestamp_nanoseconds = Some(TEST_FIRST_NS + 2_000_000_000);
+        let (recovery_path, _) = recovery_paths(&directory, &marker);
+        let pending_path = directory.join(&marker.pending_media_file_name);
+        let final_path = directory.join(&marker.final_media_file_name);
+        let metadata_path = sidecar_path_for(&final_path).unwrap();
+        let conflicting = b"preexisting conflicting artifact";
+        fs::write(&pending_path, VIDEO_FRAGMENT).unwrap();
+        fs::write(&metadata_path, b"conflicting metadata").unwrap();
+        persist_segment_recovery_metadata(&recovery_path, &marker).unwrap();
+
+        assert!(prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path).is_err());
+        assert!(!final_path.exists());
+        assert_eq!(fs::read(&metadata_path).unwrap(), b"conflicting metadata");
+
+        fs::write(&final_path, conflicting).unwrap();
+        assert!(prepare_interrupted_salvage(&mut marker, &pending_path, &recovery_path).is_err());
+        assert_eq!(fs::read(&final_path).unwrap(), conflicting);
+        assert_eq!(fs::read(&metadata_path).unwrap(), b"conflicting metadata");
+        assert_eq!(fs::read(&pending_path).unwrap(), VIDEO_FRAGMENT);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     fn scratch_dir() -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("proctoring-macos-recovery-{}", Uuid::new_v4()));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn write_capture_context(session_directory: &Path, session_id: Uuid) {
+        fs::write(
+            session_directory.join(".capture-started.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "sessionId": session_id,
+                "originNanoseconds": TEST_ORIGIN_NS,
+                "recordingDeadline": 10_000,
+                "sourceIds": [TEST_SOURCE_ID],
+                "stopped": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn recovery_marker(session_id: Uuid) -> SegmentRecoveryMetadata {
+        let object_id = Uuid::new_v4();
+        let object_name = object_id.to_string().to_uppercase();
+        SegmentRecoveryMetadata {
+            schema_version: 1,
+            state: "active".into(),
+            session_id,
+            object_id,
+            source_id: TEST_SOURCE_ID.into(),
+            segment_index: 7,
+            timeline_origin_nanoseconds: TEST_ORIGIN_NS,
+            first_timestamp_nanoseconds: TEST_FIRST_NS,
+            last_accepted_timestamp_nanoseconds: TEST_FIRST_NS,
+            started_at_ms: 1_234,
+            content_type: "video/mp4".into(),
+            pending_media_file_name: format!(".{object_name}.pending.mp4"),
+            final_media_file_name: format!("{object_name}.mp4"),
+            interruption_event_at_ms: None,
+            partial_media_present: None,
+            safe_byte_length: None,
+            safe_end_timestamp_nanoseconds: None,
+        }
+    }
+
+    fn recovery_paths(
+        session_directory: &Path,
+        marker: &SegmentRecoveryMetadata,
+    ) -> (PathBuf, PathBuf) {
+        let object_name = marker.object_id.to_string().to_uppercase();
+        (
+            session_directory.join(format!(".{object_name}.recovery.json")),
+            session_directory.join(format!(".{object_name}.recovery.pending")),
+        )
+    }
+
+    fn recovery_sources() -> std::collections::HashSet<String> {
+        [TEST_SOURCE_ID.to_owned()].into_iter().collect()
+    }
+
+    fn journal_for(scratch: &Path, session_id: Uuid) -> Arc<Mutex<Journal>> {
+        let mut journal = Journal::open_with_media_root(
+            scratch.join("journal.sqlite3"),
+            scratch.join("evidence"),
+        )
+        .unwrap();
+        journal.admit(session_id, 10_000, 20_000).unwrap();
+        journal
+            .append_event_next(session_id, "session.admitted", 1_000, b"{}")
+            .unwrap();
+        Arc::new(Mutex::new(journal))
+    }
+
+    #[test]
+    fn marker_only_interruption_records_unavailable_point_and_advances_source_index() {
+        let scratch = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let session_directory = scratch.join(session_id.to_string());
+        fs::create_dir_all(&session_directory).unwrap();
+        write_capture_context(&session_directory, session_id);
+        let journal = journal_for(&scratch, session_id);
+        let marker = recovery_marker(session_id);
+        let (stable_path, _) = recovery_paths(&session_directory, &marker);
+        fs::write(&stable_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        account_interrupted_segment(
+            session_id,
+            None,
+            &stable_path,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+            &journal,
+        )
+        .unwrap();
+
+        let marker = read_segment_recovery_metadata(&stable_path).unwrap();
+        assert_eq!(marker.state, "interrupted");
+        assert_eq!(marker.partial_media_present, Some(false));
+        let indices = next_segment_indices(
+            session_id,
+            &session_directory,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+            &journal,
+        )
+        .unwrap();
+        assert_eq!(indices.get(TEST_SOURCE_ID), Some(&8));
+        assert!(!contains_staged_artifacts(&session_directory).unwrap());
+
+        let local = journal.lock().unwrap();
+        let coverage = local.coverage_ranges(session_id).unwrap();
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].started_at_ms, 1_234);
+        assert_eq!(coverage[0].ended_at_ms, 1_235);
+        assert_eq!(coverage[0].state, CoverageState::Unavailable);
+        let event = local
+            .pending_session_events(session_id, 10)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "capture.interrupted")
+            .unwrap();
+        assert_eq!(event.payload["partialMediaPresent"], false);
+        assert_eq!(event.payload["startedAtMs"], 1_234);
+        assert_eq!(event.payload["endedAtMs"], 1_235);
+        drop(local);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn complete_recovery_temp_without_stable_marker_is_promoted() {
+        let scratch = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let session_directory = scratch.join(session_id.to_string());
+        fs::create_dir_all(&session_directory).unwrap();
+        write_capture_context(&session_directory, session_id);
+        let marker = recovery_marker(session_id);
+        let (stable_path, temp_path) = recovery_paths(&session_directory, &marker);
+        fs::write(&temp_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+
+        reconcile_recovery_temps(
+            std::slice::from_ref(&temp_path),
+            session_id,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+        )
+        .unwrap();
+
+        assert!(!temp_path.exists());
+        assert_eq!(
+            read_segment_recovery_metadata(&stable_path)
+                .unwrap()
+                .object_id,
+            marker.object_id
+        );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn partial_recovery_temp_is_removed_only_with_valid_stable_identity() {
+        let scratch = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let session_directory = scratch.join(session_id.to_string());
+        fs::create_dir_all(&session_directory).unwrap();
+        write_capture_context(&session_directory, session_id);
+        let marker = recovery_marker(session_id);
+        let (stable_path, temp_path) = recovery_paths(&session_directory, &marker);
+        fs::write(&stable_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        fs::write(&temp_path, br#"{"schemaVersion":1"#).unwrap();
+
+        reconcile_recovery_temps(
+            std::slice::from_ref(&temp_path),
+            session_id,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+        )
+        .unwrap();
+
+        assert!(!temp_path.exists());
+        assert_eq!(
+            read_segment_recovery_metadata(&stable_path).unwrap().state,
+            "active"
+        );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn incomplete_recovery_temp_without_stable_identity_fails_closed() {
+        let scratch = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let session_directory = scratch.join(session_id.to_string());
+        fs::create_dir_all(&session_directory).unwrap();
+        write_capture_context(&session_directory, session_id);
+        let marker = recovery_marker(session_id);
+        let (stable_path, temp_path) = recovery_paths(&session_directory, &marker);
+        fs::write(&temp_path, b"partial").unwrap();
+
+        let result = reconcile_recovery_temps(
+            std::slice::from_ref(&temp_path),
+            session_id,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+        );
+
+        assert!(result.is_err());
+        assert!(!stable_path.exists());
+        assert!(temp_path.exists());
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn recovery_temp_with_conflicting_segment_binding_fails_closed() {
+        let scratch = scratch_dir();
+        let session_id = Uuid::new_v4();
+        let session_directory = scratch.join(session_id.to_string());
+        fs::create_dir_all(&session_directory).unwrap();
+        write_capture_context(&session_directory, session_id);
+        let stable = recovery_marker(session_id);
+        let (stable_path, temp_path) = recovery_paths(&session_directory, &stable);
+        let mut conflicting = stable.clone();
+        conflicting.segment_index += 1;
+        fs::write(&stable_path, serde_json::to_vec(&stable).unwrap()).unwrap();
+        fs::write(&temp_path, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+
+        let result = reconcile_recovery_temps(
+            std::slice::from_ref(&temp_path),
+            session_id,
+            TEST_ORIGIN_NS,
+            &recovery_sources(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            read_segment_recovery_metadata(&stable_path)
+                .unwrap()
+                .segment_index,
+            7
+        );
+        assert!(temp_path.exists());
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2722,7 +4770,7 @@ mod recovery_tests {
         .unwrap();
 
         recover_abandoned_capture(session_id, &session_directory, &journal).unwrap();
-        let mut local = journal.lock().unwrap();
+        let local = journal.lock().unwrap();
         let first_sequence = local.final_event_sequence(session_id).unwrap();
         assert_eq!(first_sequence, 3);
         let events = local.pending_session_events(session_id, 10).unwrap();

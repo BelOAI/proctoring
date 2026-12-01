@@ -9,6 +9,7 @@ image:
   repository: ghcr.io/beloai/proctoring-server
   tag: ""
   digest: ""
+  requireDigest: false
   pullPolicy: IfNotPresent
 service:
   port: 8080

@@ -1,20 +1,23 @@
 # Native OCR runtime
 
 `proctoring-analysis-runtime::ocr` defines a pluggable native OCR boundary and
-an optional Tesseract CLI backend. The backend accepts encoded PNG/JPEG/PPM frames,
-checks image size and dimensions, permits only `eng`, `rus`, and `bel`, runs one
-OCR process at a time, bounds TSV output to 1 MiB, and kills a process that
-exceeds 15 seconds. It returns bounded word text and boxes with the Tesseract
-version and an aggregate SHA-256 derived from the selected traineddata hashes.
+an optional Tesseract C API backend. The backend dynamically loads the native
+shared library, accepts encoded PNG/JPEG/PPM frames, applies encoded-byte,
+decode-allocation, dimension, output-text, and word-count bounds, permits only
+`eng`, `rus`, and `bel`, and serializes inference through one native API slot.
+It returns word text and boxes with the Tesseract library version and an
+aggregate SHA-256 derived from the selected external traineddata hashes.
 
-No OCR executable or language data is bundled or published. A branded desktop
-package may enable this backend only after selecting an approved native
-Tesseract build and language-data set, checking each redistribution license,
-and pinning the artifacts. At runtime, `TESSERACT_PATH` selects the executable
-and `TESSDATA_PREFIX` may select the traineddata directory; absent or
-unsupported runtime/model data yields an explicit `unavailable` capability and
-result. Invalid images, process errors, or timeouts yield `failed`; capped
-results are marked `partial`.
+No Tesseract library or language data is bundled or published. A branded
+desktop package must provision an approved native Tesseract build and language
+data, review redistribution licenses, and pin the artifacts before enabling
+OCR. `TESSERACT_LIBRARY` may point to the shared library and `TESSDATA_PREFIX`
+may point to the traineddata directory. Missing runtime/model data yields an
+explicit `unavailable` capability and result; invalid images or API errors yield
+`failed`; clipped results yield `partial`. The C API has no safe per-call
+cancellation mechanism. A 15-second response deadline returns `failed`, while the
+single API slot remains occupied until the in-flight native call returns; no
+additional inference starts during that time.
 
 The Linux Wayland and Windows recorders sample display frames at most once per
 source every ten seconds. Linux uses one pending frame; Windows uses one
@@ -33,18 +36,14 @@ The analysis worker converts samples to PPM and appends `analysis.ocr` events
 to the local session journal.
 The event's `occurred_at_ms` matches the recording timeline; `capturedAtMs` is
 wall-clock capture time, and `timelineOffsetNs` records the monotonic media
-position for synchronized playback. If Tesseract or selected language data is
+position for synchronized playback. If the Tesseract library or selected language data is
 missing, sampled frames produce explicit `unavailable` results. Invalid frame
 data and runtime errors produce `failed` results. Queue overload produces a
 separate `analysis.ocr_overload` event with the per-source dropped count and
 latest dropped wall-clock/time-offset pair. OCR events include source, capture
 offset, bounding boxes, state, and runtime/model provenance. Linux shutdown
 joins at most one outstanding OCR job; Windows drains its bounded queue of up
-to four pending jobs plus one active job before finalization. Each inference
-has a 15-second deadline; first-use runtime discovery can run two commands with
-separate two-second deadlines and hashes up to 256 MiB per selected language
-file. Local filesystem and journal-lock time are also part of shutdown latency,
-so neither 15 seconds nor five times that interval is a hard stop-time bound.
+to four pending jobs plus one active job before finalization. Runtime discovery loads the configured library and hashes up to 256 MiB per selected language file. Local filesystem and journal-lock time are part of shutdown latency.
 
 Image bytes stay in native code and are never passed through Tauri IPC. OCR
 output is sampled extracted screen text with word boxes; it is not exhaustive

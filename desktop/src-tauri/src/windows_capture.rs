@@ -2,12 +2,14 @@
 
 use crate::DesktopState;
 use proctoring_analysis_runtime::gaze::{
-    CalibrationTarget, GazeCalibration, GazeCalibrationCollector, GazeCalibrationProgress,
+    CalibrationTarget, GazeBackendAvailability, GazeCalibration, GazeCalibrationCollector,
+    GazeCalibrationProgress, MediaPipeGazeBackend,
 };
 use proctoring_client_core::Journal;
 use proctoring_contracts::ProcessRiskPolicySpec;
 use proctoring_windows_capture::{
-    enumerate_cameras, enumerate_displays, CapturePacket, CaptureRuntime, LiveFrameTap,
+    enumerate_cameras, enumerate_displays, CapturePacket, CaptureRuntime, LiveAudioTap,
+    LiveFrameTap,
 };
 use serde::Serialize;
 use std::{
@@ -99,6 +101,8 @@ pub struct WindowsCaptureState {
     control: Mutex<ProbeControl>,
     recording: Mutex<RecordingControl>,
     live_tap: LiveFrameTap,
+    live_camera_tap: LiveFrameTap,
+    live_audio_tap: LiveAudioTap,
     gaze_calibration: Arc<Mutex<WindowsGazeCalibration>>,
 }
 
@@ -127,6 +131,7 @@ pub struct WindowsGazeCalibrationStatus {
     pub required_samples_per_target: usize,
     pub calibration_id: Option<String>,
     pub message: Option<String>,
+    pub backend_availability: GazeBackendAvailability,
 }
 
 impl WindowsGazeCalibration {
@@ -152,6 +157,7 @@ impl WindowsGazeCalibration {
                 .as_ref()
                 .map(|value| value.calibration_id().to_owned()),
             message: self.message.clone(),
+            backend_availability: MediaPipeGazeBackend::availability(),
         }
     }
 }
@@ -173,6 +179,8 @@ pub struct WindowsRecordingStatus {
     pub display_frames: u64,
     pub camera_frames: u64,
     pub audio_chunks: u64,
+    pub microphone_captured: bool,
+    pub system_audio_captured: bool,
     pub coverage_records: u64,
     pub unavailable_sources: u64,
     pub dropped_packets: u64,
@@ -189,6 +197,8 @@ impl Default for WindowsRecordingStatus {
             display_frames: 0,
             camera_frames: 0,
             audio_chunks: 0,
+            microphone_captured: false,
+            system_audio_captured: false,
             coverage_records: 0,
             unavailable_sources: 0,
             dropped_packets: 0,
@@ -262,6 +272,64 @@ pub(crate) fn take_live_frame_receiver(
     }
     drop(status);
     state.live_tap.take_receiver()
+}
+
+pub(crate) fn take_live_audio_receiver(
+    state: &WindowsCaptureState,
+    session_id: uuid::Uuid,
+    publish_microphone: bool,
+    publish_system_audio: bool,
+) -> Result<proctoring_windows_capture::LiveAudioReceiver, String> {
+    let recording = state
+        .recording
+        .lock()
+        .map_err(|_| "Windows recording control lock unavailable")?;
+    let status = recording
+        .status
+        .lock()
+        .map_err(|_| "Windows recording status lock unavailable")?;
+    let expected_session_id = session_id.to_string();
+    if status.state != "recording"
+        || status.session_id.as_deref() != Some(expected_session_id.as_str())
+    {
+        return Err("Live audio requires the matching active Windows recording.".into());
+    }
+    if (publish_microphone && !status.microphone_captured)
+        || (publish_system_audio && !status.system_audio_captured)
+    {
+        return Err("Live audio can only use sources selected for this recording.".into());
+    }
+    drop(status);
+    let mut sources = Vec::with_capacity(2);
+    if publish_microphone {
+        sources.push(proctoring_windows_capture::LiveAudioSource::Microphone);
+    }
+    if publish_system_audio {
+        sources.push(proctoring_windows_capture::LiveAudioSource::SystemAudio);
+    }
+    state.live_audio_tap.take_receiver(&sources)
+}
+
+pub(crate) fn take_live_camera_receiver(
+    state: &WindowsCaptureState,
+    session_id: uuid::Uuid,
+) -> Result<proctoring_windows_capture::LiveFrameReceiver, String> {
+    let recording = state
+        .recording
+        .lock()
+        .map_err(|_| "Windows recording control lock unavailable")?;
+    let status = recording
+        .status
+        .lock()
+        .map_err(|_| "Windows recording status lock unavailable")?;
+    let expected_session_id = session_id.to_string();
+    if status.state != "recording"
+        || status.session_id.as_deref() != Some(expected_session_id.as_str())
+    {
+        return Err("Live camera requires the matching active Windows recording.".into());
+    }
+    drop(status);
+    state.live_camera_tap.take_receiver()
 }
 
 #[tauri::command]
@@ -369,10 +437,14 @@ pub async fn windows_recording_start(
         .join("windows");
     let journal = Arc::clone(&desktop.journal);
     let live_tap = state.live_tap.clone();
+    let live_camera_tap = state.live_camera_tap.clone();
+    let live_audio_tap = state.live_audio_tap.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(WindowsRecordingStatus {
         state: "starting".into(),
         session_id: Some(session_id),
+        microphone_captured: microphone,
+        system_audio_captured: system_audio,
         ..WindowsRecordingStatus::default()
     }));
     let worker_status = Arc::clone(&status);
@@ -444,6 +516,8 @@ pub async fn windows_recording_start(
                 journal,
                 evidence_root,
                 live_tap,
+                live_camera_tap,
+                live_audio_tap,
                 process_risk_policy,
                 gaze_calibration,
                 worker_status,
@@ -480,6 +554,8 @@ pub fn windows_gaze_calibration_start(
     session_id: String,
     display_id: String,
 ) -> Result<WindowsGazeCalibrationStatus, String> {
+    MediaPipeGazeBackend::require_available()
+        .map_err(|reason| format!("Gaze calibration is unavailable: {reason}"))?;
     let session_uuid = uuid::Uuid::parse_str(&session_id)
         .map_err(|_| "Session identifier is invalid.".to_owned())?;
     let recording = state

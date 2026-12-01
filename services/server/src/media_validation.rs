@@ -43,6 +43,7 @@ struct Claim {
     content_type: String,
     size_bytes: i64,
     attempt: i32,
+    media_profile: Option<String>,
 }
 
 #[derive(Debug)]
@@ -106,7 +107,9 @@ async fn run_one(state: &ValidationState) -> Result<bool, String> {
     let Some(claim) = claim_one(state).await? else {
         return Ok(false);
     };
-    let outcome = if state.ffprobe_available {
+    let outcome = if claim.media_profile.as_deref() == Some(proctoring_contracts::fmp4::PROFILE)
+        || state.ffprobe_available
+    {
         let validation = validate_one(state, &claim);
         tokio::pin!(validation);
         loop {
@@ -140,9 +143,12 @@ async fn run_one(state: &ValidationState) -> Result<bool, String> {
 }
 
 async fn renew_lease(state: &ValidationState, claim: &Claim) -> Result<(), String> {
-    sqlx::query("UPDATE evidence_objects SET media_validation_lease_until=now()+interval '2 minutes',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending'")
+    // media_validation_attempts is the claim's fencing token. A worker that
+    // lost its lease must not extend a newer worker's claim.
+    sqlx::query("UPDATE evidence_objects SET media_validation_lease_until=now()+interval '2 minutes',updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending' AND media_validation_attempts=$3")
         .bind(claim.session_id)
         .bind(claim.object_id)
+        .bind(claim.attempt)
         .execute(&state.db)
         .await
         .map_err(|error| error.to_string())?;
@@ -173,8 +179,8 @@ fn probe_executable(path: &str) -> bool {
 }
 
 async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32)>(
-        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s USING(session_id) WHERE e.state='verified' AND e.media_validation_status='pending' AND s.storage_status='complete' AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts",
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32, Option<String>)>(
+        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s USING(session_id) WHERE e.state='verified' AND e.media_validation_status='pending' AND s.storage_status='complete' AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
     )
     .fetch_optional(&state.db)
     .await
@@ -186,6 +192,7 @@ async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
         content_type: row.3,
         size_bytes: row.4,
         attempt: row.5,
+        media_profile: row.6,
     }))
 }
 
@@ -292,7 +299,40 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
         let ffprobe = state.ffprobe.clone();
         let path = path.to_owned();
         let content_type = claim.content_type.clone();
-        move || run_ffprobe(&ffprobe, &path, &content_type)
+        let media_profile = claim.media_profile.clone();
+        move || {
+            use proctoring_contracts::fmp4::{self, TrackKind};
+            if media_profile.as_deref() == Some(fmp4::PROFILE) {
+                let kind = match content_type.as_str() {
+                    "video/mp4" => TrackKind::Video,
+                    "audio/mp4" => TrackKind::Audio,
+                    _ => return Outcome::Invalid("Unexpected fMP4 media type".into()),
+                };
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                let result = fs::File::open(&path).and_then(|file| {
+                    file.take(fmp4::MAX_OBJECT_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                });
+                if let Err(error) = result {
+                    return Outcome::Unavailable(format!("could not read fMP4 object: {error}"));
+                }
+                return match fmp4::inspect(&bytes, kind) {
+                    Ok(report)
+                        if report.duration.exceeds_milliseconds_with_aac_codec_padding(
+                            fmp4::MAX_OBJECT_DURATION_MS as u64,
+                        ) =>
+                    {
+                        Outcome::Invalid(
+                            "fMP4 media track exceeds the 30-second profile limit plus AAC-LC priming and final-frame padding".into(),
+                        )
+                    }
+                    Ok(_) => Outcome::Valid,
+                    Err(error) => Outcome::Invalid(error.into()),
+                };
+            }
+            run_ffprobe(&ffprobe, &path, &content_type)
+        }
     })
     .await
     {
@@ -413,8 +453,8 @@ fn run_ffprobe(ffprobe: &str, path: &Path, content_type: &str) -> Outcome {
 
 async fn defer_retry(state: &ValidationState, claim: &Claim, reason: &str) -> Result<(), String> {
     let delay = 2u64.saturating_pow(claim.attempt.min(8) as u32).min(300);
-    sqlx::query("UPDATE evidence_objects SET media_validation_lease_until=now()+make_interval(secs=>$3),media_validation_error=$4,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND media_validation_status='pending'")
-        .bind(claim.session_id).bind(claim.object_id).bind(delay as f64).bind(truncate_error(reason))
+    sqlx::query("UPDATE evidence_objects SET media_validation_lease_until=now()+make_interval(secs=>$3),media_validation_error=$4,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND media_validation_status='pending' AND media_validation_attempts=$5")
+        .bind(claim.session_id).bind(claim.object_id).bind(delay as f64).bind(truncate_error(reason)).bind(claim.attempt)
         .execute(&state.db).await.map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -426,8 +466,8 @@ async fn finish(
     reason: &str,
 ) -> Result<(), String> {
     let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
-    let updated = sqlx::query("UPDATE evidence_objects SET media_validation_status=$3,media_validation_error=NULLIF($4,''),media_validation_lease_until=NULL,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending'")
-        .bind(claim.session_id).bind(claim.object_id).bind(status).bind(truncate_error(reason))
+    let updated = sqlx::query("UPDATE evidence_objects SET media_validation_status=$3,media_validation_error=NULLIF($4,''),media_validation_lease_until=NULL,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending' AND media_validation_attempts=$5")
+        .bind(claim.session_id).bind(claim.object_id).bind(status).bind(truncate_error(reason)).bind(claim.attempt)
         .execute(&mut *tx).await.map_err(|error| error.to_string())?.rows_affected();
     if updated == 0 {
         tx.rollback().await.map_err(|error| error.to_string())?;

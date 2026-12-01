@@ -9,6 +9,40 @@ currently marked `not-reviewed` and `bundled: false`; the release gate must
 continue to reject a model bundle until rights, provenance, and platform
 qualification have been established.
 
+## Face Landmarker artifact provenance
+
+The exact upstream artifact referenced by the legacy toolkit is Google's
+MediaPipe Face Landmarker bundle at
+[`face_landmarker.task` (`float16/1`)](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task?generation=1683136941916318).
+Google's [Face Landmarker documentation](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker#models)
+and [Tasks Vision README](https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/tasks/web/vision/README.md)
+identify this versioned upstream URL. The official [Cloud Storage object metadata](https://storage.googleapis.com/storage/v1/b/mediapipe-models/o/face_landmarker%2Fface_landmarker%2Ffloat16%2F1%2Fface_landmarker.task?generation=1683136941916318)
+currently reports object generation `1683136941916318`, created
+`2023-05-03T18:02:21.960Z`, size 3,758,596 bytes, MD5
+`sOcnSQehZEQE/vZrKN1thQ==`, and CRC32C `2FSEdQ==`. The model version and
+object generation make the source artifact address reproducible. The Google
+metadata does not publish a SHA-256 or a model-source/build commit. The
+manifest's SHA-256 remains a legacy-registry value; it has not been checked
+against bytes in this worktree.
+
+License evidence is incomplete for redistribution. The [MediaPipe repository
+license](https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE) is
+Apache-2.0 for repository code; it does not by itself establish rights for the
+separately hosted model bundle or legacy WebAssembly runtime. Google's current
+[model table](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker#models)
+links to a community-hosted model card that labels the bundle Apache-2.0, but
+that is not a first-party license grant for this exact Google Storage object.
+The manifest therefore retains a null license identifier, `not-reviewed`
+status, and `bundled: false`. The specific missing evidence is an authoritative
+license/notice covering this exact `.task` artifact and the legacy runtime,
+including redistribution scope. No permission to redistribute is inferred.
+
+Sources: [Google task documentation](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker#models),
+[Google upstream Tasks Vision README](https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/tasks/web/vision/README.md),
+[Google Cloud Storage artifact metadata](https://storage.googleapis.com/storage/v1/b/mediapipe-models/o/face_landmarker%2Fface_landmarker%2Ffloat16%2F1%2Fface_landmarker.task?generation=1683136941916318),
+[Google MediaPipe repository license](https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE),
+and [community-hosted model card linked by Google's model table](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker).
+
 ## Reproduce an artifact bundle
 
 Use a private staging directory populated from an approved, immutable source

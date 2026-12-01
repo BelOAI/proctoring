@@ -1,32 +1,55 @@
-//! Native OCR boundary and bounded Tesseract CLI backend.
+//! Native OCR boundary and bounded Tesseract C API backend.
 //!
-//! No executable or traineddata is bundled. The backend uses the system's
-//! Tesseract runtime and records the binary version plus SHA-256 digests of the
+//! No runtime library or traineddata is bundled. The backend dynamically loads
+//! the system Tesseract runtime and records its version plus SHA-256 digests of the
 //! configured language data. Callers must invoke `recognize` on a bounded
 //! worker thread, never on a UI or async-runtime thread.
 
+use libloading::Library;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::{CStr, CString},
     fs::File,
-    io::{self, Read, Write},
+    io::Read,
+    os::raw::{c_char, c_int, c_void},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, TryLockError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_WORDS: usize = 10_000;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_PIXELS: u64 = 32_000_000;
-const PROCESS_DEADLINE: Duration = Duration::from_secs(15);
-const DISCOVERY_DEADLINE: Duration = Duration::from_secs(2);
-const MAX_DISCOVERY_OUTPUT: usize = 64 * 1024;
+const NATIVE_DEADLINE: Duration = Duration::from_secs(15);
 const ALLOWED_LANGUAGES: [&str; 3] = ["eng", "rus", "bel"];
-static OCR_PROCESS_SLOT: Mutex<()> = Mutex::new(());
+static OCR_API_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// A single permit covers the full lifetime of a native call, including the
+/// period after the caller's deadline has elapsed. This prevents timed-out
+/// requests from spawning an unbounded number of replacement threads while
+/// Tesseract is still working.
+struct OcrNativePermit;
+
+impl OcrNativePermit {
+    fn try_acquire() -> Option<Self> {
+        OCR_API_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for OcrNativePermit {
+    fn drop(&mut self) {
+        OCR_API_BUSY.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -95,7 +118,7 @@ pub trait NativeOcrBackend: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct TesseractOcrBackend {
-    executable: PathBuf,
+    library: PathBuf,
     tessdata_dir: PathBuf,
     version: String,
     languages: Vec<String>,
@@ -137,9 +160,7 @@ impl NativeOcrBackend for UnavailableOcrBackend {
 }
 
 impl TesseractOcrBackend {
-    /// Discover an installed Tesseract executable and validate the requested
-    /// language data. Language names are restricted to the toolkit's supported
-    /// English, Russian, and Belarusian configuration.
+    /// Discover a system Tesseract shared library and validate external language data.
     pub fn discover(languages: &[&str]) -> Result<Self, String> {
         if languages.is_empty()
             || languages
@@ -148,40 +169,33 @@ impl TesseractOcrBackend {
         {
             return Err("OCR languages must be a nonempty subset of eng, rus, and bel".into());
         }
-        let executable = std::env::var_os("TESSERACT_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("tesseract"));
-        let version_output = run_discovery_command(&executable, &["--version"])?;
-        let version_text = String::from_utf8_lossy(&version_output);
-        let version = version_text
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let library = discover_library()?;
+        let version = unsafe {
+            let lib = Library::new(&library)
+                .map_err(|e| format!("could not load Tesseract library: {e}"))?;
+            let get_version: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = lib
+                .get(b"TessVersion\0")
+                .map_err(|e| format!("Tesseract library is missing TessVersion: {e}"))?;
+            let ptr = get_version();
+            if ptr.is_null() {
+                return Err("Tesseract returned no runtime version".into());
+            }
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
         if version.is_empty() || version.len() > 128 {
             return Err("Tesseract did not return a valid runtime version".into());
         }
-        let language_output = run_discovery_command(&executable, &["--list-langs"])?;
-        let listing = String::from_utf8_lossy(&language_output);
-        let tessdata_dir = std::env::var_os("TESSDATA_PREFIX")
-            .map(PathBuf::from)
-            .or_else(|| parse_tessdata_dir(&listing))
-            .ok_or_else(|| "Tesseract did not report its tessdata directory".to_owned())?;
-        let listed_languages = listing.lines().map(str::trim).collect::<Vec<_>>();
-        let mut hashes = Vec::with_capacity(languages.len());
+        let tessdata_dir = discover_tessdata_dir().ok_or_else(|| {
+            "Tesseract traineddata directory was not found; set TESSDATA_PREFIX".to_owned()
+        })?;
         let mut selected_languages = languages
             .iter()
-            .map(|value| (*value).to_owned())
+            .map(|v| (*v).to_owned())
             .collect::<Vec<_>>();
         selected_languages.sort();
         selected_languages.dedup();
+        let mut hashes = Vec::new();
         for language in &selected_languages {
-            if !listed_languages.contains(&language.as_str()) {
-                return Err(format!(
-                    "Tesseract language data is unavailable for {language}"
-                ));
-            }
             let model_path = tessdata_dir.join(format!("{language}.traineddata"));
             if !model_path.is_file() {
                 return Err(format!("traineddata file is missing for {language}"));
@@ -189,13 +203,12 @@ impl TesseractOcrBackend {
             hashes.push(format!("{language}:{}", sha256_file(&model_path)?));
         }
         hashes.sort();
-        let model_sha256 = sha256_bytes(hashes.join("\n").as_bytes());
         Ok(Self {
-            executable,
+            library,
             tessdata_dir,
             version,
             languages: selected_languages,
-            model_sha256,
+            model_sha256: sha256_bytes(hashes.join("\n").as_bytes()),
         })
     }
 
@@ -223,136 +236,276 @@ impl NativeOcrBackend for TesseractOcrBackend {
     fn availability(&self) -> OcrAvailability {
         OcrAvailability::Available
     }
-
     fn recognize(&self, request: OcrRequest<'_>) -> OcrOutput {
         let provenance = self.provenance();
-        let _slot = match OCR_PROCESS_SLOT.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => {
-                return empty_output(
-                    request,
-                    OcrStatus::Unavailable,
-                    "native OCR process capacity is busy".into(),
-                    provenance,
-                );
-            }
-            Err(TryLockError::Poisoned(_)) => {
-                return empty_output(
-                    request,
-                    OcrStatus::Failed,
-                    "native OCR process gate is poisoned".into(),
-                    provenance,
-                );
-            }
-        };
         if let Err(reason) = validate_request(&request) {
             return empty_output(request, OcrStatus::Failed, reason, provenance);
         }
-        let dimensions = match image_dimensions(request.image) {
-            Ok(dimensions) => dimensions,
-            Err(reason) => return empty_output(request, OcrStatus::Failed, reason, provenance),
-        };
-        let language = self.languages.join("+");
-        let mut child = match Command::new(&self.executable)
-            .args([
-                "stdin",
-                "stdout",
-                "-l",
-                &language,
-                "--psm",
-                "6",
-                "--tessdata-dir",
-            ])
-            .arg(&self.tessdata_dir)
-            .arg("tsv")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => {
-                return empty_output(
-                    request,
-                    OcrStatus::Unavailable,
-                    format!("could not start Tesseract: {error}"),
-                    provenance,
-                );
-            }
-        };
-        let Some(mut stdin) = child.stdin.take() else {
+        let Some(permit) = OcrNativePermit::try_acquire() else {
             return empty_output(
                 request,
-                OcrStatus::Failed,
-                "Tesseract stdin pipe was unavailable".into(),
+                OcrStatus::Unavailable,
+                "native OCR API capacity is busy".into(),
                 provenance,
             );
         };
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return empty_output(
-                request,
-                OcrStatus::Failed,
-                "Tesseract stdout pipe was unavailable".into(),
-                provenance,
-            );
-        };
+        let backend = self.clone();
+        let source_id = request.source_id.to_owned();
+        let captured_at_ms = request.captured_at_ms;
         let image = request.image.to_vec();
-        let writer = thread::spawn(move || stdin.write_all(&image));
-        let reader = thread::spawn(move || read_limited(&mut stdout, MAX_OUTPUT_BYTES));
-        let deadline = Instant::now() + PROCESS_DEADLINE;
-        let process_success = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status.success()),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Some(false);
-                }
-            }
-        };
-        let write_result = writer
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("Tesseract image writer thread panicked")));
-        let (output, output_overflow) = reader.join().unwrap_or_else(|_| (Vec::new(), true));
-        if process_success.is_none() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("tesseract-api".into())
+            .spawn(move || {
+                let _permit = permit;
+                let worker_request = OcrRequest {
+                    source_id: &source_id,
+                    captured_at_ms,
+                    image: &image,
+                };
+                let output = recognize_with_backend(&backend, worker_request);
+                let _ = sender.send(output);
+            });
+        if let Err(error) = worker {
             return empty_output(
                 request,
-                OcrStatus::Failed,
-                "Tesseract exceeded its 15-second processing deadline".into(),
+                OcrStatus::Unavailable,
+                format!("could not start native OCR worker: {error}"),
                 provenance,
             );
         }
-        if output_overflow {
-            return empty_output(
-                request,
-                OcrStatus::Partial,
-                "Tesseract TSV output exceeded the 1-MiB result bound".into(),
-                provenance,
-            );
-        }
-        if write_result.is_err() || !process_success.unwrap_or(false) {
-            return empty_output(
-                request,
-                OcrStatus::Failed,
-                "Tesseract failed to read or process the image".into(),
-                provenance,
-            );
-        }
-        match parse_tsv(&output, request, provenance, dimensions) {
+        match receiver.recv_timeout(NATIVE_DEADLINE) {
             Ok(output) => output,
-            Err(reason) => empty_output(request, OcrStatus::Failed, reason, self.provenance()),
+            Err(mpsc::RecvTimeoutError::Timeout) => empty_output(
+                request,
+                OcrStatus::Failed,
+                "Tesseract exceeded its 15-second native inference deadline".into(),
+                provenance,
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => empty_output(
+                request,
+                OcrStatus::Failed,
+                "native OCR worker terminated unexpectedly".into(),
+                provenance,
+            ),
         }
     }
 }
 
+fn recognize_with_backend(backend: &TesseractOcrBackend, request: OcrRequest<'_>) -> OcrOutput {
+    let provenance = backend.provenance();
+    if let Err(reason) = validate_request(&request) {
+        return empty_output(request, OcrStatus::Failed, reason, provenance);
+    }
+    match recognize_native(backend, request, provenance.clone()) {
+        Ok(result) => result,
+        Err((status, reason)) => empty_output(request, status, reason, provenance),
+    }
+}
+
+/// Calls the stable Tesseract C API. All symbols are dynamically resolved so builds
+/// do not require Tesseract headers or link-time installation on desktop targets.
+fn recognize_native(
+    backend: &TesseractOcrBackend,
+    request: OcrRequest<'_>,
+    provenance: OcrProvenance,
+) -> Result<OcrOutput, (OcrStatus, String)> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(request.image))
+        .with_guessed_format()
+        .map_err(|e| {
+            (
+                OcrStatus::Failed,
+                format!("OCR image format could not be detected: {e}"),
+            )
+        })?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|e| {
+            (
+                OcrStatus::Failed,
+                format!("OCR image could not be decoded within configured bounds: {e}"),
+            )
+        })?
+        .to_rgb8();
+    let (width, height) = decoded.dimensions();
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+    {
+        return Err((
+            OcrStatus::Failed,
+            "OCR image dimensions exceed the 8192-pixel or 32-megapixel bounds".into(),
+        ));
+    }
+    unsafe {
+        type Create = unsafe extern "C" fn() -> *mut c_void;
+        type Init3 = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+        type SetPageSeg = unsafe extern "C" fn(*mut c_void, c_int);
+        type SetImage = unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int);
+        type Recognize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+        type GetIterator = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+        type GetText = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_char;
+        type Confidence = unsafe extern "C" fn(*mut c_void, c_int) -> f32;
+        type BoundingBox = unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+        ) -> bool;
+        type DeleteText = unsafe extern "C" fn(*mut c_char);
+        type IteratorDelete = unsafe extern "C" fn(*mut c_void);
+        type End = unsafe extern "C" fn(*mut c_void);
+        type Delete = unsafe extern "C" fn(*mut c_void);
+        type Next = unsafe extern "C" fn(*mut c_void, c_int) -> bool;
+        let lib = Library::new(&backend.library).map_err(|e| {
+            (
+                OcrStatus::Unavailable,
+                format!("could not load Tesseract runtime: {e}"),
+            )
+        })?;
+        macro_rules! sym {
+            ($n:literal, $t:ty) => {
+                *lib.get::<$t>(concat!($n, "\0").as_bytes()).map_err(|e| {
+                    (
+                        OcrStatus::Unavailable,
+                        format!("Tesseract C API symbol {} unavailable: {e}", $n),
+                    )
+                })?
+            };
+        }
+        let create = sym!("TessBaseAPICreate", Create);
+        let init = sym!("TessBaseAPIInit3", Init3);
+        let set_psm = sym!("TessBaseAPISetPageSegMode", SetPageSeg);
+        let set_image = sym!("TessBaseAPISetImage", SetImage);
+        let recognize = sym!("TessBaseAPIRecognize", Recognize);
+        let get_iter = sym!("TessBaseAPIGetIterator", GetIterator);
+        let get_text = sym!("TessResultIteratorGetUTF8Text", GetText);
+        let confidence = sym!("TessResultIteratorConfidence", Confidence);
+        let bbox = sym!("TessPageIteratorBoundingBox", BoundingBox);
+        let delete_text = sym!("TessDeleteText", DeleteText);
+        let iter_delete = sym!("TessResultIteratorDelete", IteratorDelete);
+        let end = sym!("TessBaseAPIEnd", End);
+        let delete = sym!("TessBaseAPIDelete", Delete);
+        let next = sym!("TessResultIteratorNext", Next);
+        let api = create();
+        if api.is_null() {
+            return Err((OcrStatus::Failed, "Tesseract API allocation failed".into()));
+        }
+        let datapath = CString::new(backend.tessdata_dir.to_string_lossy().as_bytes())
+            .map_err(|_| (OcrStatus::Failed, "invalid tessdata path".into()))?;
+        let language =
+            CString::new(backend.languages.join("+")).expect("validated language identifiers");
+        if init(api, datapath.as_ptr(), language.as_ptr()) != 0 {
+            delete(api);
+            return Err((
+                OcrStatus::Unavailable,
+                "Tesseract could not initialize the selected traineddata".into(),
+            ));
+        }
+        set_psm(api, 6);
+        let stride = i32::try_from(width as usize * 3)
+            .map_err(|_| (OcrStatus::Failed, "OCR image row size overflow".into()))?;
+        set_image(
+            api,
+            decoded.as_ptr(),
+            width as c_int,
+            height as c_int,
+            3,
+            stride,
+        );
+        if recognize(api, std::ptr::null_mut()) != 0 {
+            end(api);
+            delete(api);
+            return Err((OcrStatus::Failed, "Tesseract recognition failed".into()));
+        }
+        let iterator = get_iter(api);
+        if iterator.is_null() {
+            end(api);
+            delete(api);
+            return Err((
+                OcrStatus::Failed,
+                "Tesseract returned no result iterator".into(),
+            ));
+        }
+        let mut words = Vec::new();
+        let mut partial = false;
+        loop {
+            let text_ptr = get_text(iterator, 3);
+            if !text_ptr.is_null() {
+                let word = CStr::from_ptr(text_ptr).to_string_lossy().trim().to_owned();
+                delete_text(text_ptr);
+                if !word.is_empty() {
+                    if words.len() >= MAX_WORDS {
+                        partial = true;
+                        break;
+                    }
+                    let (mut l, mut t, mut r, mut b) = (0, 0, 0, 0);
+                    if bbox(iterator, 3, &mut l, &mut t, &mut r, &mut b)
+                        && l >= 0
+                        && t >= 0
+                        && r >= l
+                        && b >= t
+                        && r as u32 <= width
+                        && b as u32 <= height
+                    {
+                        words.push(OcrWord {
+                            text: word,
+                            confidence: confidence(iterator, 3).clamp(0.0, 100.0),
+                            left: l as u32,
+                            top: t as u32,
+                            width: (r - l) as u32,
+                            height: (b - t) as u32,
+                        });
+                    } else {
+                        partial = true;
+                    }
+                }
+            }
+            if !next(iterator, 3) {
+                break;
+            }
+        }
+        iter_delete(iterator);
+        end(api);
+        delete(api);
+        let mut joined = String::new();
+        for word in &words {
+            let extra = word.text.len() + usize::from(!joined.is_empty());
+            if joined.len().saturating_add(extra) > 48 * 1024 {
+                partial = true;
+                break;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(&word.text);
+        }
+        return Ok(OcrOutput {
+            source_id: request.source_id.to_owned(),
+            captured_at_ms: request.captured_at_ms,
+            status: if partial {
+                OcrStatus::Partial
+            } else {
+                OcrStatus::Complete
+            },
+            text: joined,
+            words,
+            provenance,
+            reason: partial.then(|| "OCR output was clipped or contained invalid boxes".into()),
+        });
+    }
+}
+
+#[cfg(test)]
 fn parse_tsv(
     tsv: &[u8],
     request: OcrRequest<'_>,
@@ -422,6 +575,7 @@ fn parse_tsv(
     })
 }
 
+#[cfg(test)]
 fn parse_nonnegative(value: &str) -> Result<u32, String> {
     value
         .parse::<i64>()
@@ -496,6 +650,7 @@ pub fn rgb_frame_to_ppm(
     Ok(output)
 }
 
+#[cfg(test)]
 fn image_dimensions(image: &[u8]) -> Result<(u32, u32), String> {
     let dimensions = if image.starts_with(b"\x89PNG\r\n\x1a\n")
         && image.len() >= 24
@@ -525,6 +680,7 @@ fn image_dimensions(image: &[u8]) -> Result<(u32, u32), String> {
     Ok(dimensions)
 }
 
+#[cfg(test)]
 fn ppm_dimensions(image: &[u8]) -> Option<(u32, u32)> {
     let mut cursor = 0;
     let mut tokens = Vec::with_capacity(4);
@@ -556,6 +712,7 @@ fn ppm_dimensions(image: &[u8]) -> Option<(u32, u32)> {
     Some((tokens[1].parse().ok()?, tokens[2].parse().ok()?))
 }
 
+#[cfg(test)]
 fn jpeg_dimensions(image: &[u8]) -> Option<(u32, u32)> {
     let mut offset = 2;
     while offset + 4 <= image.len() {
@@ -590,58 +747,43 @@ fn jpeg_dimensions(image: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn parse_tessdata_dir(listing: &str) -> Option<PathBuf> {
-    let first = listing.lines().next()?;
-    let path_start = first.find('"')? + 1;
-    let path_end = first[path_start..].find('"')? + path_start;
-    let path = PathBuf::from(&first[path_start..path_end]);
-    path.is_dir().then_some(path)
-}
-
-fn run_discovery_command(executable: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(executable)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not start Tesseract discovery command: {error}"))?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Tesseract discovery stdout pipe was unavailable".into());
-    };
-    let reader = thread::spawn(move || read_limited(&mut stdout, MAX_DISCOVERY_OUTPUT));
-    let deadline = Instant::now() + DISCOVERY_DEADLINE;
-    let success = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status.success()),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Tesseract discovery process failed: {error}"));
-            }
+fn discover_library() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("TESSERACT_LIBRARY").map(PathBuf::from) {
+        return path
+            .is_file()
+            .then_some(path)
+            .ok_or_else(|| "TESSERACT_LIBRARY does not name a file".into());
+    }
+    #[cfg(target_os = "windows")]
+    let names = ["tesseract55.dll", "tesseract54.dll", "tesseract.dll"];
+    #[cfg(target_os = "macos")]
+    let names = ["libtesseract.dylib", "libtesseract.5.dylib"];
+    #[cfg(target_os = "linux")]
+    let names = ["libtesseract.so.5", "libtesseract.so"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let names: [&str; 0] = [];
+    for name in names {
+        if unsafe { Library::new(name) }.is_ok() {
+            return Ok(PathBuf::from(name));
         }
-    };
-    let (output, overflow) = reader
-        .join()
-        .map_err(|_| "Tesseract discovery reader thread panicked".to_owned())?;
-    if success.is_none() {
-        return Err("Tesseract discovery exceeded its two-second deadline".into());
     }
-    if overflow {
-        return Err("Tesseract discovery output exceeded 64 KiB".into());
+    Err("Tesseract shared library unavailable; set TESSERACT_LIBRARY to its path".into())
+}
+fn discover_tessdata_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from) {
+        candidates.push(path.clone());
+        candidates.push(path.join("tessdata"));
     }
-    if !success.unwrap_or(false) {
-        return Err("Tesseract discovery command returned a failure status".into());
-    }
-    Ok(output)
+    candidates.extend([
+        PathBuf::from("/usr/share/tesseract-ocr/5/tessdata"),
+        PathBuf::from("/usr/share/tessdata"),
+        PathBuf::from("/opt/homebrew/share/tessdata"),
+        PathBuf::from("/usr/local/share/tessdata"),
+    ]);
+    candidates
+        .into_iter()
+        .find(|p| p.join("eng.traineddata").is_file())
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -678,23 +820,6 @@ fn hex(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     output
-}
-
-fn read_limited(reader: &mut impl Read, max: usize) -> (Vec<u8>, bool) {
-    let mut retained = Vec::with_capacity(max.min(16 * 1024));
-    let mut buffer = [0u8; 8192];
-    let mut overflow = false;
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(length) => {
-                let remaining = max.saturating_sub(retained.len());
-                retained.extend_from_slice(&buffer[..length.min(remaining)]);
-                overflow |= length > remaining;
-            }
-        }
-    }
-    (retained, overflow)
 }
 
 fn empty_output(
@@ -828,7 +953,7 @@ mod tests {
     #[test]
     fn provenance_tracks_the_selected_language_data_and_digest() {
         let backend = TesseractOcrBackend {
-            executable: PathBuf::from("tesseract"),
+            library: PathBuf::from("libtesseract.dylib"),
             tessdata_dir: PathBuf::from("/models"),
             version: "tesseract 5.test".into(),
             languages: vec!["rus".into()],
@@ -851,6 +976,8 @@ mod tests {
         assert_eq!(ppm_dimensions(&ppm), Some((1, 2)));
         assert_eq!(&ppm[b"P6\n1 2\n255\n".len()..], &[1, 2, 3, 7, 8, 9]);
         assert_eq!(image_dimensions(&ppm), Ok((1, 2)));
+        let decoded = image::load_from_memory(&ppm).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 2));
     }
 
     #[test]
@@ -873,17 +1000,24 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_recognition_returns_unavailable_without_starting_another_process() {
+    fn concurrent_recognition_returns_unavailable_without_using_the_api_slot() {
         let backend = TesseractOcrBackend {
-            executable: PathBuf::from("this-runtime-must-not-be-launched"),
+            library: PathBuf::from("libtesseract.dylib"),
             tessdata_dir: PathBuf::from("/models"),
             version: "tesseract 5.test".into(),
             languages: vec!["eng".into()],
             model_sha256: "c".repeat(64),
         };
-        let _held = OCR_PROCESS_SLOT.lock().unwrap();
-        let output = backend.recognize(request(&[]));
+        let held = OcrNativePermit::try_acquire().expect("test should reserve OCR worker slot");
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1u32.to_be_bytes());
+        let output = backend.recognize(request(&png));
         assert_eq!(output.status, OcrStatus::Unavailable);
         assert!(output.reason.unwrap().contains("capacity is busy"));
+        drop(held);
+        assert!(OcrNativePermit::try_acquire().is_some());
     }
 }

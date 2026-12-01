@@ -1,51 +1,47 @@
-# Native face-presence analysis
+# Native YuNet face presence
 
-`proctoring-analysis-runtime::face_presence` provides a Rust-owned, bounded
-face-presence result contract and an optional YuNet helper adapter. It records
-only the detection count, strongest confidence, state, source, timestamp, and
-model provenance. It does not retain or emit face crops, bounding boxes, or
-embeddings, and does not identify a person or make an adjudication.
+`proctoring-analysis-runtime::face_presence` provides a bounded face-presence
+result contract and an in-process OpenCV YuNet adapter. It records only the
+detection count, strongest confidence, state, source, timestamp, and model
+provenance. It does not retain or emit face crops, bounding boxes, or embeddings,
+and does not identify a person or make an adjudication.
 
-The adapter accepts one 320×320 BGR24 camera frame, checks its exact size,
-verifies the configured model file's SHA-256, then passes the bytes to one
-external native helper process. It serializes face inference through one global
-slot, uses a five-second deadline and 4 KiB stdout/stderr limits, and reports
-`unavailable` when the helper is missing, busy, or times out. Malformed helper
-output and invalid model results are explicit `failed` states. A frame with no
-detections is `not_detected`; it is never conflated with unavailable or failed
-analysis.
+The adapter accepts exactly one 320×320 BGR24 frame. Rust verifies the
+configured ONNX model's SHA-256 before loading the native shim, and the C ABI
+checks the frame length before constructing a borrowed OpenCV `Mat`. The frame
+pointer is used synchronously and is not retained. Inference is serialized on a
+bounded worker; missing native library/model, or a busy detector, remains an
+explicit `unavailable` result. Malformed native results are `failed`; a valid
+zero-face result is `not_detected`.
 
-The helper protocol is `beloai-face --describe`, followed by
-`beloai-face MODEL.onnx -`. The first call must return protocol version 1,
-detector `face_presence`, model identity, and 320×320 input dimensions. The
-second reads exactly 307,200 BGR bytes from stdin and writes one JSON line with
-`version`, `count`, `strongest_score`, and `qualified:false`. The adapter
-rejects incompatible protocol output and reports model identity/version/digest
-with each observation.
+The shim source is `crates/analysis-runtime/native/yunet_shim.cpp`. Build it
+against the deployment's OpenCV 4 development package with `objdetect` support:
 
-Set these variables in the branded desktop build/runtime environment:
+```sh
+c++ -std=c++17 -O2 -fPIC -shared \
+  $(pkg-config --cflags opencv4) \
+  crates/analysis-runtime/native/yunet_shim.cpp \
+  -o libbeloai_yunet.so $(pkg-config --libs opencv4)
+```
 
-- `PROCTORING_FACE_HELPER_PATH`: native helper executable; defaults to
-  `beloai-face` on `PATH`.
+On macOS use `-dynamiclib -o libbeloai_yunet.dylib`; on Windows build a DLL
+against the matching OpenCV SDK/runtime. The resulting shim and its OpenCV
+runtime are release artifacts. This repository does not bundle or download
+OpenCV or model bytes.
+
+Configure the branded desktop build/runtime environment with:
+
+- `PROCTORING_FACE_NATIVE_LIBRARY_PATH`: path to the platform shim library.
 - `PROCTORING_FACE_MODEL_PATH`: externally provisioned YuNet ONNX file.
-- `PROCTORING_FACE_MODEL_SHA256`: required lowercase or uppercase SHA-256
-  digest, verified before inference.
-- `PROCTORING_FACE_MODEL_VERSION`: required immutable model release version.
+- `PROCTORING_FACE_MODEL_SHA256`: required SHA-256 digest checked before load.
+- `PROCTORING_FACE_MODEL_VERSION`: immutable model release version.
 - `PROCTORING_FACE_MODEL_ID`: optional model identity; defaults to
   `opencv-zoo/yunet-2026may`.
 
-The upstream checkout documents this model as MIT licensed, but the toolkit
-does not bundle its weights or the legacy helper implementation. A replacement
-release must build or obtain a helper through its approved artifact pipeline,
-carry all applicable notices, and verify the pinned digest. No model bytes,
-participant fixtures, or legacy helper sources were copied here.
-
-The Windows Tauri recorder now samples selected-camera frames every five
-seconds, downsamples them into a one-item bounded queue, and persists timestamped
-observations through the local journal. Missing helper/model configuration,
-queue pressure, invalid frames, and helper failures remain explicit
-unavailable/failed observations. Other capture backends do not yet feed this
-adapter. Synthetic helper and frame-conversion tests validate protocol and
-bounds; they do not validate detector accuracy. No packaged helper/model has
-been selected, approved, or qualified, so production face analysis remains
-unavailable on all platforms until that release gate passes.
+The detector uses a 0.60 score threshold, 0.30 NMS threshold, 32 candidate
+limit, and 320×320 BGR input. The Windows recorder uses this native backend
+when configured. Other capture backends may persist unavailable status until
+their existing camera analysis path is wired to this backend. No model weights,
+participant fixtures, or legacy helper sources are included. The source tree
+alone does not qualify detector accuracy or make face analysis available; the
+released shim and model must be provisioned and validated by deployment.

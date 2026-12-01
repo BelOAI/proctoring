@@ -1,5 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
+{{- if .Values.image.requireDigest }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest) }}
+{{- fail "release chart requires image.digest to be a sha256 OCI digest" }}
+{{- end }}
+{{- end }}
 metadata:
   name: {{ .Release.Name }}
   labels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }

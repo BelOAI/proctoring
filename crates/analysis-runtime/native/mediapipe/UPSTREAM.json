@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/google-ai-edge/mediapipe.git",
+  "tag": "v1.2.3",
+  "commit": "1b9800ed7baddd397b888eaaaf0c841fe0358241",
+  "bazel_version": "7.7.0",
+  "target_linux_x86_64": "//mediapipe/tasks/c/vision/face_landmarker:libface_landmarker.so",
+  "target_macos_arm64": "//mediapipe/tasks/c/vision/face_landmarker:libface_landmarker.dylib"
+}

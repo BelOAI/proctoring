@@ -21,11 +21,16 @@ The toolkit server validates issuer, audience, signature, token lifetime,
 collection binding, and the required scope on each API request. The worker does not
 inspect or mint JWTs. Keep the JWT out of command-line arguments and logs.
 
-Install FFmpeg/ffprobe and an explicitly approved whisper.cpp CLI/model. Set
-`PROCTORING_WHISPER_MODEL_PATH` and `PROCTORING_WHISPER_MODEL_ID`; optionally
-set `PROCTORING_WHISPER_PATH`, `PROCTORING_FFMPEG_PATH`, and
-`PROCTORING_FFPROBE_PATH`. The model is hashed by the runtime and its digest is
-stored with each transcript. The worker does not download or bundle model data.
+Install the FFmpeg development libraries (libavcodec, libavformat, libavutil,
+and libswresample) and provide an explicitly approved whisper.cpp model. The
+worker uses dynamically linked libav APIs for in-process media decoding and the
+pinned `whisper-rs` bindings to run whisper.cpp in-process; no FFmpeg, ffprobe,
+or whisper executable is needed. Set `PROCTORING_WHISPER_MODEL_PATH`,
+`PROCTORING_WHISPER_MODEL_ID`, and `PROCTORING_WHISPER_MODEL_SHA256` to the
+approved model file, identifier, and its expected 64-character hexadecimal
+SHA-256. The runtime verifies the exact bytes against this required pin before
+passing them to whisper.cpp, and stores the verified digest with each
+transcript. The worker does not download or bundle model data.
 
 ## Run
 
@@ -34,6 +39,11 @@ Build from the repository root:
 ```sh
 cargo build --release -p proctoring-analysis-worker
 ```
+
+The default build enables the optional native ONNX Runtime speech-overlap
+adapter. Use `--no-default-features` to omit its `ort` binding and record an
+explicit unavailable speech-overlap state instead. Whisper transcription stays
+enabled through the in-process `whisper-rs` API in either build.
 
 Set these environment variables, then run
 `target/release/proctoring-analysis-worker`:
@@ -44,12 +54,20 @@ Set these environment variables, then run
 | `PROCTORING_ANALYSIS_TOKEN` | Host-issued JWT containing all three grants described above; it may be omitted only when rerunning an expired local queue for cleanup |
 | `PROCTORING_SESSION_ID` | UUID of one completed session |
 | `PROCTORING_ANALYZER_STATE_DIR` | Private directory for the durable per-session retry queue |
-| `PROCTORING_TRANSCRIPTION_TMPDIR` | Optional private temp directory; defaults to `<state-dir>/tmp` |
+| `PROCTORING_TRANSCRIPTION_TMPDIR` | Private temporary directory for in-process libav extraction; defaults to `<state-dir>/tmp` |
 | `PROCTORING_WHISPER_MODEL_PATH` | Existing local Whisper.cpp model file |
 | `PROCTORING_WHISPER_MODEL_ID` | Host-approved model identifier |
-| `PROCTORING_WHISPER_PATH` | Optional CLI path; defaults to `whisper-cli` on `PATH` |
-| `PROCTORING_FFMPEG_PATH` | Optional FFmpeg path; defaults to `ffmpeg` on `PATH` |
-| `PROCTORING_FFPROBE_PATH` | Optional ffprobe path; defaults to `ffprobe` on `PATH` |
+| `PROCTORING_WHISPER_MODEL_SHA256` | Required expected SHA-256 of the exact model file bytes (64 hexadecimal characters) |
+| `PROCTORING_ONNXRUNTIME_LIBRARY` | Existing native ONNX Runtime shared library for speech-overlap model inspection |
+| `PROCTORING_SPEECH_OVERLAP_MODEL_PATH` | Existing local ONNX model file; no download is performed |
+| `PROCTORING_SPEECH_OVERLAP_MODEL_ID` | Pinned model identifier |
+| `PROCTORING_SPEECH_OVERLAP_MODEL_VERSION` | Pinned model version |
+| `PROCTORING_SPEECH_OVERLAP_MODEL_SHA256` | Expected model digest |
+
+The speech-overlap adapter loads ONNX Runtime in-process and verifies/opens the
+configured model, but currently reports the detector unavailable: the pinned
+pyannote export's tensor contract and output semantics are not evidenced in
+this repository. It does not attempt inference until that contract is reviewed.
 
 ## Bounds and retry behavior
 
@@ -62,14 +80,21 @@ Set these environment variables, then run
   rerun to request a fresh playback URL after that error.
 - Processes known audio source IDs only. Captured coverage is intersected per
   source, gaps are skipped, and windows are at most 30 seconds.
-- Uses FFprobe and FFmpeg with deadlines, discards their diagnostic output, and
-  caps extracted WAV input to the Whisper adapter's one-megabyte limit.
+- Uses libavformat, libavcodec, and libswresample in-process, and caps each
+  extracted WAV input to the Whisper adapter's one-megabyte limit. A persistent
+  media-probe or per-window decode failure is retried across
+  three worker invocations. After the third failure, a durable local dead-letter
+  record prevents repeated extraction and queues explicit failed transcript and
+  finding intervals with deterministic IDs and toolchain provenance.
 - Retries transient API and signed-media GET failures up to four attempts with
   bounded exponential backoff, jitter, and a capped numeric `Retry-After`.
-  Authorization and other non-retryable client errors return immediately;
-  transcript/finding writes replay the same deterministic ID and payload.
-- Uses the existing bounded Whisper.cpp adapter, including model/runtime
-  provenance, one inference process at a time, and explicit partial,
+  Authorization and other non-retryable client errors return immediately and
+  do not count as media extraction failures. Queued transcript/finding writes
+  retain and replay the same deterministic ID and exact payload after transient
+  API failures; terminal extraction state is recorded only after both failed
+  result payloads are durable locally.
+- Uses the bounded in-process Whisper.cpp adapter, including model/runtime
+  provenance, one inference at a time, and explicit partial,
   unavailable, and failed states.
 - Saves each exact API payload in a SQLite WAL database with full synchronous
   commits before POST. Secure deletion and WAL truncation remove acknowledged

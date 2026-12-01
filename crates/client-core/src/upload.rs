@@ -15,10 +15,10 @@ use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    sync::Mutex,
+    sync::{Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -27,6 +27,75 @@ use uuid::Uuid;
 
 const PART_BYTES: u64 = 8 * 1024 * 1024;
 const DIRECT_LIMIT_BYTES: u64 = PART_BYTES;
+const SIGNED_URL_MIN_REMAINING_SECS: i64 = 30;
+const GLOBAL_UPLOAD_SLOTS: usize = 2;
+
+static UPLOAD_LIMITER: OnceLock<UploadLimiter> = OnceLock::new();
+
+#[derive(Default)]
+struct UploadLimiterState {
+    active: usize,
+    next_ticket: u64,
+    waiting: VecDeque<u64>,
+}
+
+struct UploadLimiter {
+    state: Mutex<UploadLimiterState>,
+    changed: Condvar,
+}
+
+impl UploadLimiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(UploadLimiterState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> UploadPermit<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.waiting.push_back(ticket);
+        loop {
+            if state.active < GLOBAL_UPLOAD_SLOTS && state.waiting.front() == Some(&ticket) {
+                state.waiting.pop_front();
+                state.active += 1;
+                // A second free slot may be available, so wake the next FIFO
+                // waiter rather than waiting for this transfer to finish.
+                self.changed.notify_all();
+                return UploadPermit { limiter: self };
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+struct UploadPermit<'a> {
+    limiter: &'a UploadLimiter,
+}
+
+impl Drop for UploadPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        self.limiter.changed.notify_all();
+    }
+}
+
+fn acquire_upload_slot() -> UploadPermit<'static> {
+    UPLOAD_LIMITER.get_or_init(UploadLimiter::new).acquire()
+}
 
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
@@ -67,6 +136,8 @@ pub enum UploadError {
     Protocol(String),
     #[error("upload operation deadline elapsed")]
     Deadline,
+    #[error("signed storage URL expired or was rejected after expiry")]
+    ExpiredUploadUrl,
     #[error("session cannot be completed while evidence segments remain unconfirmed")]
     PendingEvidence,
     #[error("upload worker panicked")]
@@ -78,7 +149,7 @@ pub enum UploadError {
 impl UploadError {
     fn retryable(&self) -> bool {
         match self {
-            Self::Http(_) | Self::Deadline => true,
+            Self::Http(_) | Self::Deadline | Self::ExpiredUploadUrl => true,
             Self::Status { status, .. } => *status == 408 || *status == 429 || *status >= 500,
             _ => false,
         }
@@ -194,6 +265,58 @@ pub fn upload_pending_batch(
     )
 }
 
+/// Claim and transfer one due object. Claiming under the journal lock makes
+/// independent upload workers safe to run against the same session.
+pub fn upload_next_ready(
+    journal: &Mutex<Journal>,
+    session_id: Uuid,
+    credential: &str,
+    config: &UploadConfig,
+) -> Result<Option<UploadReport>, UploadError> {
+    validate_api_base(&config.api_base)?;
+    let segment = {
+        let mut journal = lock_journal(journal)?;
+        let Some(segment) = journal.ready_uploads(session_id, 1)?.pop() else {
+            return Ok(None);
+        };
+        journal.mark_upload_started(segment.registration.object_id)?;
+        segment
+    };
+    let mut attempt = config.clone();
+    attempt.max_attempts = 1;
+    let (object_id, failure) = transfer_claimed(journal, &segment, credential, &attempt)?;
+    let mut report = UploadReport::default();
+    match failure {
+        Some(message) => report.failed.push((object_id, message)),
+        None => report.confirmed.push(object_id),
+    }
+    Ok(Some(report))
+}
+
+fn transfer_claimed(
+    journal: &Mutex<Journal>,
+    segment: &FinalizedSegment,
+    credential: &str,
+    config: &UploadConfig,
+) -> Result<(Uuid, Option<String>), UploadError> {
+    let id = segment.registration.object_id;
+    let result = upload_with_retries(segment, credential, config).and_then(|receipt| {
+        lock_journal(journal)?.confirm_upload(&receipt)?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok((id, None)),
+        Err(error) => {
+            let message = match error {
+                UploadError::Http(error) => error.without_url().to_string(),
+                error => error.to_string(),
+            };
+            lock_journal(journal)?.record_upload_failure(id, &message)?;
+            Ok((id, Some(message)))
+        }
+    }
+}
+
 fn upload_pending_limited(
     journal: &Mutex<Journal>,
     session_id: Uuid,
@@ -205,44 +328,57 @@ fn upload_pending_limited(
     validate_api_base(&config.api_base)?;
     let acknowledged_events =
         sync_event_batches(journal, session_id, credential, config, max_event_batches)?;
-    let segments = lock_journal(journal)?.pending_uploads(session_id)?;
     let width = config.max_concurrent.clamp(1, 2);
     let mut report = UploadReport::default();
+    let mut remaining = max_segments;
 
-    for batch in bounded_upload_batch(&segments, max_segments).chunks(width) {
+    while remaining > 0 {
+        // Claim only the batch about to be dispatched. Claiming the entire
+        // backlog up front can strand never-started rows in `uploading` if a
+        // later worker batch exits on a journal or thread error.
+        let batch = {
+            let mut journal = lock_journal(journal)?;
+            let segments = journal.ready_uploads(session_id, width.min(remaining))?;
+            for segment in &segments {
+                journal.mark_upload_started(segment.registration.object_id)?;
+            }
+            segments
+        };
+        if batch.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(batch.len());
         let mut jobs = Vec::with_capacity(batch.len());
-        for segment in batch {
-            lock_journal(journal)?.mark_upload_started(segment.registration.object_id)?;
+        for segment in &batch {
             jobs.push((segment.clone(), credential.to_owned()));
         }
         let outcomes = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|(segment, credential)| {
-                    let config = config.clone();
-                    scope.spawn(move || {
-                        let id = segment.registration.object_id;
-                        (id, upload_with_retries(&segment, &credential, &config))
-                    })
+                    let object_id = segment.registration.object_id;
+                    let mut config = config.clone();
+                    if max_event_batches.is_some() {
+                        config.max_attempts = 1;
+                    }
+                    (
+                        object_id,
+                        scope.spawn(move || {
+                            transfer_claimed(journal, &segment, &credential, &config)
+                        }),
+                    )
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| handle.join().map_err(|_| UploadError::WorkerPanic))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-
-        for (object_id, outcome) in outcomes {
-            match outcome {
-                Ok(receipt) => {
-                    lock_journal(journal)?.confirm_upload(&receipt)?;
-                    report.confirmed.push(object_id);
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    lock_journal(journal)?.record_upload_failure(object_id, &message)?;
-                    report.failed.push((object_id, message));
-                }
+                .map(|(object_id, handle)| join_transfer_worker(journal, object_id, handle.join()))
+                .collect::<Vec<_>>()
+        });
+        for outcome in outcomes {
+            let (object_id, failure) = outcome?;
+            match failure {
+                Some(message) => report.failed.push((object_id, message)),
+                None => report.confirmed.push(object_id),
             }
         }
     }
@@ -250,8 +386,31 @@ fn upload_pending_limited(
     Ok(report)
 }
 
-fn bounded_upload_batch<T>(segments: &[T], maximum: usize) -> &[T] {
-    &segments[..segments.len().min(maximum)]
+fn join_transfer_worker(
+    journal: &Mutex<Journal>,
+    object_id: Uuid,
+    outcome: thread::Result<Result<(Uuid, Option<String>), UploadError>>,
+) -> Result<(Uuid, Option<String>), UploadError> {
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let message = UploadError::WorkerPanic.to_string();
+            // A panic may have happened while a worker held the journal lock
+            // while committing its receipt. SQLite transactions roll back on
+            // unwind, so recover the poisoned mutex and durably release this
+            // claim for its normal backoff/retry path.
+            let mut guard = match journal.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    let guard = poisoned.into_inner();
+                    journal.clear_poison();
+                    guard
+                }
+            };
+            guard.record_upload_failure(object_id, &message)?;
+            Ok((object_id, Some(message)))
+        }
+    }
 }
 
 /// Explicitly close a session after all current evidence and lifecycle events
@@ -264,10 +423,23 @@ pub fn complete_session(
     config: &UploadConfig,
 ) -> Result<SessionManifestReceipt, UploadError> {
     let report = upload_pending(journal, session_id, credential, config)?;
-    if !report.failed.is_empty()
-        || !lock_journal(journal)?
-            .pending_uploads(session_id)?
-            .is_empty()
+    if !report.failed.is_empty() {
+        return Err(UploadError::PendingEvidence);
+    }
+    seal_received_session(journal, session_id, credential, config)
+}
+
+/// Seal only after every media object has a durable receipt. Desktop callers
+/// leave transfers to the same queue used during recording.
+pub fn seal_received_session(
+    journal: &Mutex<Journal>,
+    session_id: Uuid,
+    credential: &str,
+    config: &UploadConfig,
+) -> Result<SessionManifestReceipt, UploadError> {
+    if !lock_journal(journal)?
+        .pending_uploads_limit(session_id, 1)?
+        .is_empty()
     {
         return Err(UploadError::PendingEvidence);
     }
@@ -385,7 +557,13 @@ fn upload_with_retries(
         if Instant::now() >= deadline {
             return Err(last_error.unwrap_or(UploadError::Deadline));
         }
-        match upload_once(&client, segment, credential, config, deadline) {
+        // Hold a global slot only while doing network work. Release it before
+        // retry backoff so another ready session can use the capacity.
+        let attempt_result = {
+            let _upload_slot = acquire_upload_slot();
+            upload_once(&client, segment, credential, config, deadline)
+        };
+        match attempt_result {
             Ok(receipt) => return Ok(receipt),
             Err(error) if error.retryable() && attempt + 1 < attempts => {
                 let delay = retry_delay(attempt, segment.registration.object_id);
@@ -408,6 +586,11 @@ fn upload_once(
     config: &UploadConfig,
     deadline: Instant,
 ) -> Result<EvidenceReceipt, UploadError> {
+    // Verify the durable file against the journal before asking the server to
+    // allocate an object or issuing any storage credentials. This catches
+    // local corruption and stale path replacement without uploading bytes the
+    // server is guaranteed to reject.
+    verify_local_segment(segment)?;
     let session = segment.session_id;
     let object = segment.registration.object_id;
     let registered: EvidenceUpload = post_json(
@@ -446,6 +629,10 @@ fn upload_once(
             let url = registered.upload_url.as_deref().ok_or_else(|| {
                 UploadError::Protocol("uploading registration omitted upload_url".into())
             })?;
+            let expires_at = registered.expires_at.ok_or_else(|| {
+                UploadError::Protocol("uploading registration omitted URL expiry".into())
+            })?;
+            ensure_signed_url_fresh(Some(expires_at))?;
             let mut request = client.put(url);
             for (name, value) in &registered.required_headers {
                 request = request.header(name, value);
@@ -457,7 +644,7 @@ fn upload_once(
                 )
                 .timeout(remaining(deadline, config.request_timeout)?)
                 .body(Body::new(File::open(&segment.path)?));
-            ensure_success(request.send()?)?;
+            ensure_storage_success(request.send()?, expires_at)?;
         }
         post_json(
             client,
@@ -479,6 +666,31 @@ fn upload_once(
     Ok(receipt)
 }
 
+fn verify_local_segment(segment: &FinalizedSegment) -> Result<(), UploadError> {
+    let mut file = File::open(&segment.path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() != segment.registration.size_bytes as u64 {
+        return Err(UploadError::Protocol(
+            "local finalized segment size differs from its durable registration".into(),
+        ));
+    }
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    if hex::encode(digest.finalize()) != segment.registration.sha256 {
+        return Err(UploadError::Protocol(
+            "local finalized segment checksum differs from its durable registration".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn upload_multipart(
     client: &Client,
     segment: &FinalizedSegment,
@@ -494,7 +706,7 @@ fn upload_multipart(
         auth(client.post(&path), credential).timeout(remaining(deadline, config.request_timeout)?),
     )?;
     validate_multipart_status(&started, object, segment.registration.size_bytes)?;
-    if started.state == "completed" {
+    if started.state == "completed" || started.state == "completing" {
         return complete_multipart(client, segment, credential, config, deadline);
     }
     let status: MultipartStatus = send_json(
@@ -555,6 +767,7 @@ fn upload_multipart(
                 continue;
             }
         }
+        ensure_signed_url_fresh(Some(upload.expires_at))?;
         let mut request = client.put(&upload.upload_url);
         for (name, value) in upload.required_headers {
             request = request.header(name, value);
@@ -563,7 +776,7 @@ fn upload_multipart(
             .timeout(remaining(deadline, config.request_timeout)?)
             .body(bytes)
             .send()?;
-        ensure_success(response)?;
+        ensure_storage_success(response, upload.expires_at)?;
     }
 
     complete_multipart(client, segment, credential, config, deadline)
@@ -636,11 +849,26 @@ fn validate_multipart_status(
     if status.object_id != object_id
         || status.part_size_bytes != PART_BYTES as i64
         || status.expected_parts != expected
-        || (status.state != "active" && status.state != "completed")
+        || !matches!(status.state.as_str(), "active" | "completing" | "completed")
     {
         return Err(UploadError::Protocol(
             "multipart status conflicts with the registered segment".into(),
         ));
+    }
+    let mut seen_parts = HashMap::with_capacity(status.parts.len());
+    for part in &status.parts {
+        if part.part_number < 1 || part.part_number > expected {
+            return Err(UploadError::Protocol(
+                "multipart status contains an unexpected part number".into(),
+            ));
+        }
+        let offset = (part.part_number as u64 - 1) * PART_BYTES;
+        let expected_size = (size - offset).min(PART_BYTES) as i64;
+        if part.size_bytes != expected_size || seen_parts.insert(part.part_number, ()).is_some() {
+            return Err(UploadError::Protocol(
+                "multipart status contains a duplicate or incorrectly sized part".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -691,6 +919,35 @@ fn ensure_success(response: Response) -> Result<Response, UploadError> {
         status,
         message: message.chars().take(512).collect(),
     })
+}
+
+fn ensure_storage_success(response: Response, expires_at: i64) -> Result<Response, UploadError> {
+    let status = response.status();
+    if status.as_u16() == 410
+        || (matches!(status.as_u16(), 401 | 403) && !signed_url_is_fresh(expires_at))
+    {
+        return Err(UploadError::ExpiredUploadUrl);
+    }
+    ensure_success(response)
+}
+
+fn ensure_signed_url_fresh(expires_at: Option<i64>) -> Result<(), UploadError> {
+    match expires_at {
+        Some(expires_at) if signed_url_is_fresh(expires_at) => Ok(()),
+        Some(_) => Err(UploadError::ExpiredUploadUrl),
+        None => Err(UploadError::Protocol(
+            "uploading registration omitted URL expiry".into(),
+        )),
+    }
+}
+
+fn signed_url_is_fresh(expires_at: i64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    expires_at.saturating_sub(now) >= SIGNED_URL_MIN_REMAINING_SECS
 }
 
 fn auth(request: RequestBuilder, credential: &str) -> RequestBuilder {
@@ -750,15 +1007,138 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        sync::{Arc, mpsc},
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
     };
 
     #[test]
-    fn background_upload_batch_is_bounded_and_keeps_pending_order() {
-        let pending = vec![1, 2, 3, 4, 5];
-        assert_eq!(bounded_upload_batch(&pending, 2), &[1, 2]);
-        assert_eq!(pending, vec![1, 2, 3, 4, 5]);
-        assert_eq!(bounded_upload_batch(&pending, usize::MAX), &pending);
+    fn upload_limiter_caps_concurrent_callers_at_two() {
+        let limiter = Arc::new(UploadLimiter::new());
+        let barrier = Arc::new(Barrier::new(9));
+        let active = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let workers = (0..8)
+            .map(|_| {
+                let limiter = Arc::clone(&limiter);
+                let barrier = Arc::clone(&barrier);
+                let active = Arc::clone(&active);
+                let high_water = Arc::clone(&high_water);
+                thread::spawn(move || {
+                    barrier.wait();
+                    let _permit = limiter.acquire();
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    high_water.fetch_max(current, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(high_water.load(Ordering::SeqCst), GLOBAL_UPLOAD_SLOTS);
+    }
+
+    #[test]
+    fn local_segment_integrity_is_checked_before_upload() {
+        let dir = std::env::temp_dir().join(format!("proctoring-integrity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("segment.webm");
+        let original = b"original evidence";
+        std::fs::write(&path, original).unwrap();
+        let segment = FinalizedSegment {
+            session_id: Uuid::new_v4(),
+            registration: proctoring_contracts::EvidenceRegistration {
+                object_id: Uuid::new_v4(),
+                source_id: "display:1".into(),
+                segment_index: 0,
+                started_at_ms: 0,
+                ended_at_ms: 30_000,
+                size_bytes: original.len() as u64,
+                content_type: "video/webm".into(),
+                media_profile: None,
+                sha256: hex::encode(Sha256::digest(original)),
+                content_md5: String::new(),
+            },
+            path: path.clone(),
+        };
+        verify_local_segment(&segment).unwrap();
+
+        std::fs::write(&path, b"short").unwrap();
+        assert!(matches!(
+            verify_local_segment(&segment),
+            Err(UploadError::Protocol(message)) if message.contains("size")
+        ));
+
+        std::fs::write(&path, b"tampered evidence").unwrap();
+        assert!(matches!(
+            verify_local_segment(&segment),
+            Err(UploadError::Protocol(message)) if message.contains("checksum")
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn panicked_upload_worker_is_released_and_does_not_hide_sibling_result() {
+        let dir = std::env::temp_dir().join(format!("proctoring-upload-panic-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = Uuid::new_v4();
+        let failed_id = Uuid::new_v4();
+        let sibling_id = Uuid::new_v4();
+        let mut local_journal =
+            Journal::open_with_media_root(dir.join("journal.sqlite"), dir.join("media")).unwrap();
+        local_journal
+            .admit(session, 2_000_000_000, 2_100_000_000)
+            .unwrap();
+        for (object_id, source_id) in [(failed_id, "camera:0"), (sibling_id, "display:0")] {
+            local_journal
+                .finalize_segment(
+                    session,
+                    object_id,
+                    source_id,
+                    0,
+                    1_000,
+                    2_000,
+                    "application/octet-stream",
+                    std::io::Cursor::new(b"evidence"),
+                )
+                .unwrap();
+            local_journal.mark_upload_started(object_id).unwrap();
+        }
+        let journal = Mutex::new(local_journal);
+
+        let (failed, sibling) = thread::scope(|scope| {
+            let panicked = scope.spawn(|| {
+                let _guard = journal.lock().unwrap();
+                panic!("simulated upload worker panic while holding journal")
+            });
+            let succeeded = scope.spawn(|| Ok((sibling_id, None)));
+            (
+                join_transfer_worker(&journal, failed_id, panicked.join()).unwrap(),
+                join_transfer_worker(&journal, sibling_id, succeeded.join()).unwrap(),
+            )
+        });
+
+        assert_eq!(failed.0, failed_id);
+        assert_eq!(failed.1.as_deref(), Some("upload worker panicked"));
+        assert_eq!(sibling, (sibling_id, None));
+        let guard = journal.lock().unwrap();
+        let (state, error): (String, Option<String>) = guard
+            .db
+            .query_row(
+                "SELECT state,last_error FROM local_segments WHERE object_id=?1",
+                [failed_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "finalized");
+        assert_eq!(error.as_deref(), Some("upload worker panicked"));
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -826,6 +1206,49 @@ mod tests {
         assert!(validate_api_base("http://127.0.0.1:8080/v1").is_ok());
         assert!(validate_api_base("http://proctoring.example/v1").is_err());
         assert!(validate_api_base("https://user:pass@proctoring.example/v1").is_err());
+    }
+
+    #[test]
+    fn multipart_status_rejects_duplicate_or_malformed_part_receipts() {
+        let object_id = Uuid::new_v4();
+        let status = |parts| MultipartStatus {
+            object_id,
+            state: "active".into(),
+            part_size_bytes: PART_BYTES as i64,
+            expected_parts: 2,
+            parts,
+        };
+        let part = |part_number, size_bytes| MultipartPart {
+            part_number,
+            size_bytes,
+            etag: "etag".into(),
+        };
+        let size = PART_BYTES + 1;
+
+        assert!(
+            validate_multipart_status(
+                &status(vec![part(1, PART_BYTES as i64), part(2, 1)]),
+                object_id,
+                size,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_multipart_status(
+                &status(vec![part(1, PART_BYTES as i64), part(1, PART_BYTES as i64)]),
+                object_id,
+                size,
+            ),
+            Err(UploadError::Protocol(message)) if message.contains("duplicate")
+        ));
+        assert!(matches!(
+            validate_multipart_status(&status(vec![part(2, PART_BYTES as i64)]), object_id, size),
+            Err(UploadError::Protocol(message)) if message.contains("incorrectly sized")
+        ));
+        assert!(matches!(
+            validate_multipart_status(&status(vec![part(3, 1)]), object_id, size),
+            Err(UploadError::Protocol(message)) if message.contains("unexpected part number")
+        ));
     }
 
     #[test]
@@ -966,12 +1389,12 @@ mod tests {
     }
 
     #[test]
-    fn direct_upload_registers_puts_and_confirms_receipt() {
+    fn scheduled_upload_registers_closed_fmp4_and_commits_receipt() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let session = Uuid::new_v4();
         let object = Uuid::new_v4();
-        let media = b"bounded media segment".to_vec();
+        let media = include_bytes!("../../contracts/tests/fixtures/fmp4-video.mp4");
         let sha256 = hex::encode(Sha256::digest(&media));
         let expected_md5 = STANDARD.encode(Md5::digest(&media));
         let expected_sha256 = sha256.clone();
@@ -988,6 +1411,16 @@ mod tests {
                     .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
                     .unwrap_or_default()
                     .to_owned();
+                if step == 0 {
+                    let body = request.split_once("\r\n\r\n").unwrap().1;
+                    let metadata: EvidenceRegistration = serde_json::from_str(body).unwrap();
+                    assert_eq!(
+                        metadata.media_profile.as_deref(),
+                        Some(proctoring_contracts::fmp4::PROFILE)
+                    );
+                    assert_eq!(metadata.sha256, expected_sha256);
+                    assert_eq!(metadata.size_bytes, media_size as u64);
+                }
                 let response = match step {
                     0 => format!(
                         "{{\"object_id\":\"{object}\",\"state\":\"uploading\",\"upload_url\":\"http://{address}/put\",\"expires_at\":9999999999,\"required_headers\":{{}}}}"
@@ -1016,6 +1449,112 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("proctoring-upload-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        let mut journal =
+            Journal::open_with_media_root(dir.join("journal.sqlite"), dir.join("media")).unwrap();
+        journal
+            .admit(session, 2_000_000_000, 2_100_000_000)
+            .unwrap();
+        let segment = journal
+            .finalize_segment(
+                session,
+                object,
+                "display:1",
+                0,
+                1,
+                1001,
+                "video/mp4",
+                &media[..],
+            )
+            .unwrap();
+        assert_eq!(segment.registration.content_md5, expected_md5);
+        let journal = Mutex::new(journal);
+        let mut config = UploadConfig::new(format!("http://{address}/v1"));
+        config.request_timeout = Duration::from_secs(2);
+        config.operation_timeout = Duration::from_secs(5);
+        config.max_attempts = 1;
+        let report = upload_next_ready(&journal, session, "session-token", &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.confirmed, vec![object]);
+        let journal = journal.lock().unwrap();
+        assert_eq!(journal.segment_receipt(object).unwrap().state, "confirmed");
+        assert_eq!(
+            journal.local_sessions().unwrap()[0].status,
+            "admitted",
+            "transfer must not seal the recording"
+        );
+        assert!(
+            segment.path.exists(),
+            "confirmation alone must not remove local media"
+        );
+        assert_eq!(segment.registration.sha256, sha256);
+        let requests: Vec<_> = rx.try_iter().collect();
+        server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].0.starts_with("POST /v1/sessions/"));
+        assert!(requests[1].0.starts_with("PUT /put "));
+        assert!(requests[2].0.contains("/complete "));
+        assert_eq!(requests[0].1, "authorization: Bearer session-token");
+        assert!(requests[1].1.is_empty());
+        assert_eq!(requests[2].1, "authorization: Bearer session-token");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expired_direct_upload_url_is_reregistered_within_bounded_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let media = b"evidence survives a stale upload URL".to_vec();
+        let sha256 = hex::encode(Sha256::digest(&media));
+        let expected_sha256 = sha256.clone();
+        let media_size = media.len();
+        let expected_object = object;
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_test_request(&mut stream);
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let response = match step {
+                    0 => format!(
+                        "{{\"object_id\":\"{expected_object}\",\"state\":\"uploading\",\"upload_url\":\"http://{address}/stale\",\"expires_at\":1,\"required_headers\":{{}}}}"
+                    ),
+                    1 => {
+                        let expires_at = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                            + 300;
+                        format!(
+                            "{{\"object_id\":\"{expected_object}\",\"state\":\"uploading\",\"upload_url\":\"http://{address}/put\",\"expires_at\":{expires_at},\"required_headers\":{{}}}}"
+                        )
+                    }
+                    2 => String::new(),
+                    _ => format!(
+                        "{{\"object_id\":\"{expected_object}\",\"state\":\"verified\",\"size_bytes\":{media_size},\"sha256\":\"{expected_sha256}\",\"integrity_verification\":{{\"object_size\":\"provider_verified\",\"storage_checksum\":{{\"method\":\"provider_sha256_full_object\",\"value\":\"{expected_sha256}\"}},\"whole_object_sha256\":\"provider_verified\"}},\"verified_at\":1,\"media_validation_status\":\"pending\",\"review_status\":\"pending\"}}"
+                    ),
+                };
+                let (content_type, content) = if step == 2 {
+                    ("application/octet-stream", response.as_bytes())
+                } else {
+                    ("application/json", response.as_bytes())
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    content.len()
+                )
+                .unwrap();
+                stream.write_all(content).unwrap();
+                requests.push(line);
+            }
+            requests
+        });
+
+        let dir = std::env::temp_dir().join(format!("proctoring-expired-url-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("segment.bin");
         std::fs::write(&path, &media).unwrap();
         let segment = FinalizedSegment {
@@ -1028,27 +1567,25 @@ mod tests {
                 ended_at_ms: 20,
                 size_bytes: media.len() as u64,
                 content_type: "application/octet-stream".into(),
+                media_profile: None,
                 sha256: sha256.clone(),
-                content_md5: expected_md5,
+                content_md5: STANDARD.encode(Md5::digest(&media)),
             },
             path,
         };
         let mut config = UploadConfig::new(format!("http://{address}/v1"));
         config.request_timeout = Duration::from_secs(2);
         config.operation_timeout = Duration::from_secs(5);
-        config.max_attempts = 1;
+        config.max_attempts = 2;
         let receipt = upload_with_retries(&segment, "session-token", &config).unwrap();
         assert_eq!(receipt.object_id, object);
         assert_eq!(receipt.sha256, sha256);
-        let requests: Vec<_> = rx.try_iter().collect();
-        server.join().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].0.starts_with("POST /v1/sessions/"));
-        assert!(requests[1].0.starts_with("PUT /put "));
-        assert!(requests[2].0.contains("/complete "));
-        assert_eq!(requests[0].1, "authorization: Bearer session-token");
-        assert!(requests[1].1.is_empty());
-        assert_eq!(requests[2].1, "authorization: Bearer session-token");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("POST /v1/sessions/"));
+        assert!(requests[1].starts_with("POST /v1/sessions/"));
+        assert!(requests[2].starts_with("PUT /put "));
+        assert!(requests[3].contains("/complete "));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1117,7 +1654,7 @@ mod tests {
                 0,
                 1_000,
                 31_000,
-                "video/mp4",
+                "application/octet-stream",
                 std::io::Cursor::new(media),
             )
             .unwrap();
@@ -1142,6 +1679,18 @@ mod tests {
                 .state,
             "finalized"
         );
+        let deferred = upload_pending_batch(&recovered, session, "session-token", &config).unwrap();
+        assert!(deferred.confirmed.is_empty() && deferred.failed.is_empty());
+        // Advance the persisted retry schedule without sleeping in the test.
+        recovered
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE local_segments SET upload_retry_at=unixepoch()-1 WHERE object_id=?1",
+                [object.to_string()],
+            )
+            .unwrap();
         let second = upload_pending_batch(&recovered, session, "session-token", &config).unwrap();
         assert_eq!(second.confirmed, vec![object]);
         assert!(second.failed.is_empty());
@@ -1154,6 +1703,89 @@ mod tests {
                 .state,
             "confirmed"
         );
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_multipart_completion_is_recovered_from_completed_upload_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let media = vec![7_u8; PART_BYTES as usize + 1];
+        let sha256 = hex::encode(Sha256::digest(&media));
+        let size = media.len() as u64;
+        let integrity =
+            proctoring_contracts::EvidenceIntegrityVerification::multipart_part_md5_etag("aabb-2");
+        let receipt = proctoring_contracts::EvidenceReceipt {
+            object_id: object,
+            state: EvidenceState::Verified,
+            size_bytes: size,
+            sha256: sha256.clone(),
+            integrity_verification: integrity,
+            verified_at: Some(1),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        };
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let server = thread::spawn(move || {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_test_request(&mut stream);
+                let line = request.lines().next().unwrap_or_default();
+                let body = if step == 0 {
+                    assert!(line.ends_with("/multipart HTTP/1.1"));
+                    format!(
+                        "{{\"object_id\":\"{object}\",\"state\":\"completed\",\"part_size_bytes\":{PART_BYTES},\"expected_parts\":2,\"parts\":[]}}"
+                    )
+                } else {
+                    assert!(line.ends_with("/multipart/complete HTTP/1.1"));
+                    receipt_json.clone()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("proctoring-multipart-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal =
+            Journal::open_with_media_root(dir.join("journal.sqlite"), dir.join("media")).unwrap();
+        journal
+            .admit(session, 2_000_000_000, 2_100_000_000)
+            .unwrap();
+        let segment = journal
+            .finalize_segment(
+                session,
+                object,
+                "display:1",
+                0,
+                1,
+                1001,
+                "application/octet-stream",
+                std::io::Cursor::new(media),
+            )
+            .unwrap();
+        let client = Client::builder().build().unwrap();
+        let config = UploadConfig::new(format!("http://{address}/v1"));
+
+        let recovered = upload_multipart(
+            &client,
+            &segment,
+            "session-token",
+            &config,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(recovered.object_id, object);
+        assert_eq!(recovered.sha256, sha256);
         server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1179,7 +1811,7 @@ mod tests {
                 0,
                 1_000,
                 31_000,
-                "video/mp4",
+                "application/octet-stream",
                 std::io::Cursor::new(b"proposed media"),
             )
             .unwrap();

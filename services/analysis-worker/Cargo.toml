@@ -10,9 +10,10 @@ name = "proctoring-analysis-worker"
 path = "src/main.rs"
 
 [dependencies]
-proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+proctoring-analysis-runtime = { path = "../../crates/analysis-runtime", features = ["native-whisper"] }
 proctoring-contracts = { path = "../../crates/contracts" }
 hex = "0.4"
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format", "codec", "software-resampling"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
@@ -20,3 +21,7 @@ serde_json = "1"
 sha2 = "0.10"
 uuid.workspace = true
 zeroize = "1"
+
+[features]
+default = ["native-speech-onnx"]
+native-speech-onnx = ["proctoring-analysis-runtime/native-speech-onnx"]

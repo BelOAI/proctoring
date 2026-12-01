@@ -4,17 +4,21 @@
 
 use crate::{
     live_publisher::{self, PublisherGrant},
-    macos_capture::{MacCaptureEngine, MacLiveFrame},
+    macos_capture::{MacCaptureEngine, MacLiveAudio, MacLiveFrame},
     macos_capture_runtime::{MacCaptureState, MacLiveFrameFeed},
 };
 use livekit::{
     options::TrackPublishOptions,
     prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions, TrackSource},
     webrtc::{
+        audio_frame::AudioFrame,
+        audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource},
         video_frame::{I420Buffer, VideoFrame, VideoRotation},
         video_source::{native::NativeVideoSource, RtcVideoSource, VideoResolution},
     },
 };
+use proctoring_client_core::live_audio::{LiveAudioFrameAssembler, PcmSampleFormat};
+use proctoring_contracts::LiveMediaSource;
 use serde::Serialize;
 use std::{
     sync::{
@@ -29,6 +33,7 @@ use tokio::runtime::Builder;
 use uuid::Uuid;
 
 const TARGET_FPS: Duration = Duration::from_millis(100);
+const CAMERA_TARGET_FPS: Duration = Duration::from_millis(100);
 const RENEW_EVERY: Duration = Duration::from_secs(15);
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_WIDTH: u32 = 1280;
@@ -95,6 +100,12 @@ pub struct MacLivePublisherStatus {
     pub message: String,
     pub published_frames: u64,
     pub dropped_frames: u64,
+    pub published_audio_frames: u64,
+    pub dropped_audio_chunks: u64,
+    pub published_camera_frames: u64,
+    pub dropped_camera_frames: u64,
+    pub published_system_audio_frames: u64,
+    pub dropped_system_audio_chunks: u64,
 }
 
 impl MacLivePublisherStatus {
@@ -110,6 +121,12 @@ impl MacLivePublisherStatus {
             message: "Live display is off. Camera and audio are not published.".into(),
             published_frames: 0,
             dropped_frames: 0,
+            published_audio_frames: 0,
+            dropped_audio_chunks: 0,
+            published_camera_frames: 0,
+            dropped_camera_frames: 0,
+            published_system_audio_frames: 0,
+            dropped_system_audio_chunks: 0,
         }
     }
 }
@@ -143,7 +160,13 @@ pub async fn mac_live_publisher_start(
     state: State<'_, MacLivePublisherState>,
     capture: State<'_, MacCaptureState>,
     session_id: String,
+    publish_microphone: Option<bool>,
+    publish_camera: Option<bool>,
+    publish_system_audio: Option<bool>,
 ) -> Result<MacLivePublisherStatus, String> {
+    let publish_microphone = publish_microphone.unwrap_or(false);
+    let publish_camera = publish_camera.unwrap_or(false);
+    let publish_system_audio = publish_system_audio.unwrap_or(false);
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     if state
@@ -174,12 +197,92 @@ pub async fn mac_live_publisher_start(
         }
     }
 
+    let capabilities = if publish_microphone || publish_camera || publish_system_audio {
+        Some(crate::auth::fetch_session_capabilities(session_id).await?)
+    } else {
+        None
+    };
+    if let Some(capabilities) = capabilities.as_ref() {
+        if capabilities.session_id != session_id
+            || (publish_microphone
+                && !capabilities
+                    .live_media_policy
+                    .allowed_sources
+                    .contains(&LiveMediaSource::Microphone))
+            || (publish_camera
+                && !capabilities
+                    .live_media_policy
+                    .allowed_sources
+                    .contains(&LiveMediaSource::Camera))
+            || (publish_system_audio
+                && !capabilities
+                    .live_media_policy
+                    .allowed_sources
+                    .contains(&LiveMediaSource::SystemAudio))
+        {
+            return Err(
+                "The host live-media policy does not allow the requested sources for this session."
+                    .into(),
+            );
+        }
+    }
+    if publish_microphone {
+        let capabilities = capabilities
+            .as_ref()
+            .expect("policy fetched for opted-in audio");
+        live_publisher::record_microphone_consent(
+            session_id,
+            capabilities.live_media_policy.version,
+        )
+        .await?;
+    } else {
+        live_publisher::revoke_microphone_consent(session_id).await?;
+    }
+    if publish_camera {
+        let capabilities = capabilities
+            .as_ref()
+            .expect("policy fetched for opted-in camera");
+        live_publisher::record_camera_consent(session_id, capabilities.live_media_policy.version)
+            .await?;
+    } else {
+        live_publisher::revoke_camera_consent(session_id).await?;
+    }
+    if publish_system_audio {
+        let capabilities = capabilities
+            .as_ref()
+            .expect("policy fetched for opted-in system audio");
+        live_publisher::record_system_audio_consent(
+            session_id,
+            capabilities.live_media_policy.version,
+        )
+        .await?;
+    } else {
+        live_publisher::revoke_system_audio_consent(session_id).await?;
+    }
     reservation.grant_obtained = true;
     let grant = live_publisher::request_publisher_grant(session_id, lease_id, false).await?;
+    if !grant_matches_choice(
+        &grant.publish_sources,
+        publish_microphone,
+        publish_camera,
+        publish_system_audio,
+    ) {
+        return Err(
+            "The publisher grant did not match the participant's live-media choice.".into(),
+        );
+    }
     if generation != state.generation.load(Ordering::Acquire) {
         return Err("macOS live publisher start was canceled.".into());
     }
-    let feed = match capture.start_live_frame_feed(session_id).await {
+    let feed = match capture
+        .start_live_frame_feed(
+            session_id,
+            publish_microphone,
+            publish_camera,
+            publish_system_audio,
+        )
+        .await
+    {
         Ok(feed) => feed,
         Err(error) => return Err(error),
     };
@@ -194,10 +297,33 @@ pub async fn mac_live_publisher_start(
         room: Some(grant.room.clone()),
         expires_at: Some(grant.expires_at),
         transport: "livekit-rust",
-        source: "screencapturekit-display-only",
-        message: "Connecting a display-only track. Camera and audio are not published.".into(),
+        source: mac_live_source_name(publish_microphone, publish_camera, publish_system_audio),
+        message: format!(
+            "Connecting display{}{}{}.",
+            if publish_microphone {
+                " and consented microphone"
+            } else {
+                ""
+            },
+            if publish_camera {
+                " and consented camera"
+            } else {
+                ""
+            },
+            if publish_system_audio {
+                " and consented system audio"
+            } else {
+                ""
+            }
+        ),
         published_frames: 0,
         dropped_frames: 0,
+        published_audio_frames: 0,
+        dropped_audio_chunks: 0,
+        published_camera_frames: 0,
+        dropped_camera_frames: 0,
+        published_system_audio_frames: 0,
+        dropped_system_audio_chunks: 0,
     }));
     let (stop, stop_rx) = mpsc::channel();
     let worker_status = Arc::clone(&status);
@@ -207,8 +333,18 @@ pub async fn mac_live_publisher_start(
         .expect("live frame feed was installed before worker start");
     let worker = match thread::Builder::new()
         .name("proctoring-macos-livekit".into())
-        .spawn(move || run_publisher(session_id, grant, feed, stop_rx, worker_status))
-    {
+        .spawn(move || {
+            run_publisher(
+                session_id,
+                grant,
+                feed,
+                publish_microphone,
+                publish_camera,
+                publish_system_audio,
+                stop_rx,
+                worker_status,
+            )
+        }) {
         Ok(worker) => worker,
         Err(error) => {
             return Err(format!(
@@ -241,6 +377,23 @@ pub async fn mac_live_publisher_start(
     });
     reservation.committed = true;
     Ok(result)
+}
+
+fn mac_live_source_name(
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
+) -> &'static str {
+    match (publish_microphone, publish_camera, publish_system_audio) {
+        (false, false, false) => "screencapturekit-display-only",
+        (true, false, false) => "screencapturekit-display-and-microphone",
+        (false, true, false) => "screencapturekit-display-and-camera",
+        (true, true, false) => "screencapturekit-display-microphone-and-camera",
+        (false, false, true) => "screencapturekit-display-and-system-audio",
+        (true, false, true) => "screencapturekit-display-microphone-and-system-audio",
+        (false, true, true) => "screencapturekit-display-camera-and-system-audio",
+        (true, true, true) => "screencapturekit-display-microphone-camera-and-system-audio",
+    }
 }
 
 #[command]
@@ -296,6 +449,9 @@ fn run_publisher(
     session_id: Uuid,
     mut grant: PublisherGrant,
     feed: MacLiveFrameFeed,
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
     stop: mpsc::Receiver<()>,
     status: Arc<Mutex<MacLivePublisherStatus>>,
 ) {
@@ -345,9 +501,64 @@ fn run_publisher(
         release_best_effort(session_id, grant.lease_id);
         return;
     }
+    let first_camera_frame = if publish_camera {
+        let deadline = Instant::now() + FIRST_FRAME_DEADLINE;
+        let Some(receiver) = feed.camera_receiver.as_ref() else {
+            set_failed(&status, "The bounded macOS camera feed was not installed.");
+            finish_feed(&feed);
+            release_best_effort(session_id, grant.lease_id);
+            return;
+        };
+        loop {
+            if stop_requested(&stop) {
+                finish_feed(&feed);
+                release_best_effort(session_id, grant.lease_id);
+                set_stopped(&status);
+                return;
+            }
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(frame) if valid_camera_frame(&frame) => break Some(frame),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    set_failed(
+                        &status,
+                        "The bounded macOS camera feed disconnected during startup.",
+                    );
+                    finish_feed(&feed);
+                    release_best_effort(session_id, grant.lease_id);
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    set_failed(
+                        &status,
+                        "No bounded AVFoundation camera frame arrived before startup deadline.",
+                    );
+                    finish_feed(&feed);
+                    release_best_effort(session_id, grant.lease_id);
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    } else {
+        None
+    };
     let resolution = bounded_resolution(first_frame.width, first_frame.height);
     let display_source_id = first_frame.source_id.clone();
-    let mut connected = match runtime.block_on(connect_room(&grant, &resolution)) {
+    let camera_resolution = first_camera_frame
+        .as_ref()
+        .map(|frame| bounded_resolution(frame.width, frame.height));
+    let camera_source_id = first_camera_frame
+        .as_ref()
+        .map(|frame| frame.source_id.clone());
+    let mut connected = match runtime.block_on(connect_room(
+        &grant,
+        &resolution,
+        publish_microphone,
+        publish_camera,
+        publish_system_audio,
+        camera_resolution.as_ref(),
+    )) {
         Ok(room) => room,
         Err(_) => {
             set_failed(
@@ -363,8 +574,20 @@ fn run_publisher(
     let mut next_renewal = Instant::now() + RENEW_EVERY;
     let mut published = 0_u64;
     let mut dropped = first_frame.dropped_before;
+    let mut published_audio = 0_u64;
+    let mut dropped_audio = 0_u64;
+    let mut published_camera = 0_u64;
+    let mut dropped_camera = first_camera_frame
+        .as_ref()
+        .map_or(0, |frame| frame.dropped_before);
+    let mut published_system_audio = 0_u64;
+    let mut dropped_system_audio = 0_u64;
+    let mut last_camera_sent = Instant::now() - CAMERA_TARGET_FPS;
+    let mut audio_assembler = LiveAudioFrameAssembler::default();
+    let mut system_audio_assembler = LiveAudioFrameAssembler::default();
     let mut pending = Some(first_frame);
-    loop {
+    let mut pending_camera = first_camera_frame;
+    'publisher: loop {
         if stop_requested(&stop) || !feed.enabled.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
@@ -382,9 +605,28 @@ fn run_publisher(
                 true,
             )) {
                 Ok(next_grant) => {
+                    if !grant_matches_choice(
+                        &next_grant.publish_sources,
+                        publish_microphone,
+                        publish_camera,
+                        publish_system_audio,
+                    ) {
+                        set_failed(
+                            &status,
+                            "Renewed macOS publisher grant changed the selected media sources.",
+                        );
+                        break;
+                    }
                     let _ = runtime.block_on(connected.0.close());
                     grant = next_grant;
-                    match runtime.block_on(connect_room(&grant, &resolution)) {
+                    match runtime.block_on(connect_room(
+                        &grant,
+                        &resolution,
+                        publish_microphone,
+                        publish_camera,
+                        publish_system_audio,
+                        camera_resolution.as_ref(),
+                    )) {
                         Ok(next_room) => connected = next_room,
                         Err(_) => {
                             set_failed(
@@ -402,6 +644,151 @@ fn run_publisher(
                         "No active authorized viewers remain, or the macOS publisher grant was revoked.",
                     );
                     break;
+                }
+            }
+        }
+        if publish_camera {
+            dropped_camera =
+                dropped_camera.saturating_add(feed.camera_dropped.swap(0, Ordering::AcqRel));
+            let Some(receiver) = feed.camera_receiver.as_ref() else {
+                set_failed(&status, "The bounded macOS camera feed disappeared.");
+                break;
+            };
+            for _ in 0..2 {
+                let frame = match pending_camera.take() {
+                    Some(frame) => Some(frame),
+                    None => match receiver.try_recv() {
+                        Ok(frame) => Some(frame),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            set_failed(&status, "The bounded macOS camera feed disconnected.");
+                            break 'publisher;
+                        }
+                    },
+                };
+                let Some(frame) = frame else {
+                    break;
+                };
+                dropped_camera = dropped_camera.saturating_add(frame.dropped_before);
+                if !valid_camera_frame(&frame)
+                    || Some(frame.source_id.as_str()) != camera_source_id.as_deref()
+                    || MacCaptureEngine::host_time_nanoseconds()
+                        .saturating_sub(frame.timestamp_nanoseconds)
+                        > 1_000_000_000
+                    || last_camera_sent.elapsed() < CAMERA_TARGET_FPS
+                {
+                    dropped_camera = dropped_camera.saturating_add(1);
+                    continue;
+                }
+                let Some(camera_resolution) = camera_resolution.as_ref() else {
+                    dropped_camera = dropped_camera.saturating_add(1);
+                    continue;
+                };
+                if let (Some(buffer), Some(source)) = (
+                    bgra_to_i420(&frame, camera_resolution),
+                    connected.3.as_ref(),
+                ) {
+                    let mut live_frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+                    live_frame.timestamp_us =
+                        (frame.timestamp_nanoseconds / 1_000).min(i64::MAX as u64) as i64;
+                    if source.capture_frame(&live_frame) {
+                        published_camera = published_camera.saturating_add(1);
+                        last_camera_sent = Instant::now();
+                    } else {
+                        dropped_camera = dropped_camera.saturating_add(1);
+                    }
+                } else {
+                    dropped_camera = dropped_camera.saturating_add(1);
+                }
+            }
+        }
+        if let Some(receiver) = feed.audio_receiver.as_ref() {
+            dropped_audio =
+                dropped_audio.saturating_add(feed.audio_dropped.swap(0, Ordering::AcqRel));
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(chunk) => {
+                        dropped_audio = dropped_audio.saturating_add(chunk.dropped_before);
+                        if let Some(source) = connected.2.as_ref() {
+                            let frames = match microphone_frames(&mut audio_assembler, &chunk) {
+                                Ok(frames) => frames,
+                                Err(()) => {
+                                    dropped_audio = dropped_audio.saturating_add(1);
+                                    continue;
+                                }
+                            };
+                            for frame in frames {
+                                let audio_frame = AudioFrame {
+                                    data: frame.samples.to_vec().into(),
+                                    sample_rate: 48_000,
+                                    num_channels: 1,
+                                    samples_per_channel: 480,
+                                };
+                                if runtime.block_on(source.capture_frame(&audio_frame)).is_ok() {
+                                    published_audio = published_audio.saturating_add(1);
+                                } else {
+                                    dropped_audio = dropped_audio.saturating_add(1);
+                                }
+                            }
+                        } else {
+                            dropped_audio = dropped_audio.saturating_add(1);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        set_failed(
+                            &status,
+                            "The bounded macOS microphone live tap disconnected.",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(receiver) = feed.system_audio_receiver.as_ref() {
+            dropped_system_audio = dropped_system_audio
+                .saturating_add(feed.system_audio_dropped.swap(0, Ordering::AcqRel));
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(chunk) => {
+                        dropped_system_audio =
+                            dropped_system_audio.saturating_add(chunk.dropped_before);
+                        if let Some(source) = connected.4.as_ref() {
+                            let frames =
+                                match microphone_frames(&mut system_audio_assembler, &chunk) {
+                                    Ok(frames) => frames,
+                                    Err(()) => {
+                                        dropped_system_audio =
+                                            dropped_system_audio.saturating_add(1);
+                                        continue;
+                                    }
+                                };
+                            for frame in frames {
+                                let audio_frame = AudioFrame {
+                                    data: frame.samples.to_vec().into(),
+                                    sample_rate: 48_000,
+                                    num_channels: 1,
+                                    samples_per_channel: 480,
+                                };
+                                if runtime.block_on(source.capture_frame(&audio_frame)).is_ok() {
+                                    published_system_audio =
+                                        published_system_audio.saturating_add(1);
+                                } else {
+                                    dropped_system_audio = dropped_system_audio.saturating_add(1);
+                                }
+                            }
+                        } else {
+                            dropped_system_audio = dropped_system_audio.saturating_add(1);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        set_failed(
+                            &status,
+                            "The bounded macOS system-audio live tap disconnected.",
+                        );
+                        break 'publisher;
+                    }
                 }
             }
         }
@@ -453,7 +840,30 @@ fn run_publisher(
                 current.state = "publishing";
                 current.published_frames = published;
                 current.dropped_frames = dropped;
-                current.message = "Publishing ScreenCaptureKit display video only. Camera and audio are not published.".into();
+                current.published_audio_frames = published_audio;
+                current.dropped_audio_chunks = dropped_audio;
+                current.published_camera_frames = published_camera;
+                current.dropped_camera_frames = dropped_camera;
+                current.published_system_audio_frames = published_system_audio;
+                current.dropped_system_audio_chunks = dropped_system_audio;
+                current.message = format!(
+                    "Publishing ScreenCaptureKit display{}{}{}.",
+                    if publish_microphone {
+                        " and consented microphone audio"
+                    } else {
+                        ""
+                    },
+                    if publish_camera {
+                        " and consented camera video"
+                    } else {
+                        ""
+                    },
+                    if publish_system_audio {
+                        " and consented system audio"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
     }
@@ -463,12 +873,33 @@ fn run_publisher(
     set_stopped(&status);
 }
 
-type ConnectedRoom = (Room, NativeVideoSource);
+type ConnectedRoom = (
+    Room,
+    NativeVideoSource,
+    Option<NativeAudioSource>,
+    Option<NativeVideoSource>,
+    Option<NativeAudioSource>,
+);
 
 async fn connect_room(
     grant: &PublisherGrant,
     resolution: &VideoResolution,
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
+    camera_resolution: Option<&VideoResolution>,
 ) -> Result<ConnectedRoom, ()> {
+    if !grant_matches_choice(
+        &grant.publish_sources,
+        publish_microphone,
+        publish_camera,
+        publish_system_audio,
+    ) {
+        return Err(());
+    }
+    if publish_camera != camera_resolution.is_some() {
+        return Err(());
+    }
     let (room, events) = Room::connect(
         &grant.livekit_url,
         grant.token.as_str(),
@@ -492,7 +923,124 @@ async fn connect_room(
         )
         .await
         .map_err(|_| ())?;
-    Ok((room, source))
+    let microphone = if publish_microphone {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 0);
+        let track = livekit::prelude::LocalAudioTrack::create_audio_track(
+            "proctoring-microphone",
+            RtcAudioSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Audio(track),
+                TrackPublishOptions {
+                    source: TrackSource::Microphone,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else {
+        None
+    };
+    let camera = if let Some(resolution) = camera_resolution {
+        let source = NativeVideoSource::new(resolution.clone(), false);
+        let track = LocalVideoTrack::create_video_track(
+            "proctoring-camera",
+            RtcVideoSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Video(track),
+                TrackPublishOptions {
+                    source: TrackSource::Camera,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else {
+        None
+    };
+    let system_audio = if publish_system_audio {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 0);
+        let track = livekit::prelude::LocalAudioTrack::create_audio_track(
+            "proctoring-system-audio",
+            RtcAudioSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Audio(track),
+                TrackPublishOptions {
+                    source: TrackSource::ScreenshareAudio,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else {
+        None
+    };
+    Ok((room, source, microphone, camera, system_audio))
+}
+
+fn grant_matches_choice(
+    sources: &[String],
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
+) -> bool {
+    let mut actual = sources.to_vec();
+    actual.sort_unstable();
+    let mut expected = vec!["screen_share".to_owned()];
+    if publish_microphone {
+        expected.push("microphone".to_owned());
+    }
+    if publish_camera {
+        expected.push("camera".to_owned());
+    }
+    if publish_system_audio {
+        expected.push("screen_share_audio".to_owned());
+    }
+    expected.sort_unstable();
+    actual == expected
+}
+
+fn valid_camera_frame(frame: &MacLiveFrame) -> bool {
+    let row = frame.bytes_per_row as usize;
+    let height = frame.height as usize;
+    let width = frame.width as usize;
+    frame.source_id.starts_with("camera:")
+        && width > 0
+        && height > 0
+        && width <= 8_192
+        && height <= 8_192
+        && row >= width.saturating_mul(4)
+        && row.saturating_mul(height) == frame.pixels.len()
+        && frame.pixels.len() <= 32 * 1024 * 1024
+}
+
+fn microphone_frames(
+    assembler: &mut LiveAudioFrameAssembler,
+    chunk: &MacLiveAudio,
+) -> Result<Vec<proctoring_client_core::live_audio::TimedMonoFrame>, ()> {
+    assembler
+        .push(
+            chunk.timestamp_nanoseconds,
+            chunk.sample_rate,
+            chunk.channels,
+            chunk.bits_per_sample,
+            if chunk.is_float {
+                PcmSampleFormat::Float
+            } else {
+                PcmSampleFormat::Integer
+            },
+            chunk.block_align,
+            &chunk.samples,
+        )
+        .map_err(|_| ())
 }
 
 fn valid_bgra(frame: &MacLiveFrame) -> bool {
@@ -570,6 +1118,74 @@ fn finish_feed(feed: &MacLiveFrameFeed) {
         .store(false, std::sync::atomic::Ordering::Release);
 }
 
+#[cfg(test)]
+mod live_microphone_tests {
+    use super::grant_matches_choice;
+
+    #[test]
+    fn publisher_grant_must_match_explicit_microphone_choice() {
+        assert!(grant_matches_choice(
+            &["screen_share".into()],
+            false,
+            false,
+            false
+        ));
+        assert!(!grant_matches_choice(
+            &["screen_share".into(), "microphone".into()],
+            false,
+            false,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &["microphone".into(), "screen_share".into()],
+            true,
+            false,
+            false
+        ));
+        assert!(!grant_matches_choice(
+            &["screen_share".into(), "microphone".into(), "camera".into()],
+            true,
+            false,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &["screen_share".into(), "camera".into()],
+            false,
+            true,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &["camera".into(), "microphone".into(), "screen_share".into()],
+            true,
+            true,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &["screen_share".into(), "screen_share_audio".into()],
+            false,
+            false,
+            true
+        ));
+        assert!(!grant_matches_choice(
+            &["screen_share".into(), "screen_share_audio".into()],
+            false,
+            false,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &[
+                "camera".into(),
+                "microphone".into(),
+                "screen_share".into(),
+                "screen_share_audio".into()
+            ],
+            true,
+            true,
+            true
+        ));
+    }
+}
+
 fn stop_requested(stop: &mpsc::Receiver<()>) -> bool {
     matches!(
         stop.try_recv(),
@@ -603,7 +1219,7 @@ fn set_stopped(status: &Arc<Mutex<MacLivePublisherStatus>>) {
     if let Ok(mut current) = status.lock() {
         if current.state != "failed" {
             current.state = "idle";
-            current.message = "Live display stopped. Camera and audio were not published.".into();
+            current.message = "Live publisher stopped.".into();
         }
     }
 }

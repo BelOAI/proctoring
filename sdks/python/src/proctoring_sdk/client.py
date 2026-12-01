@@ -5,7 +5,9 @@ from typing import Any, AsyncContextManager, Literal, Protocol
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .generated.openapi_models import EvidenceIntegrityVerification
 
 
 class Contract(BaseModel):
@@ -30,13 +32,36 @@ class Session(Contract):
     review_status: Literal["pending", "in_review", "complete"]
 
 
+LiveMediaSource = Literal["screen_share", "microphone", "camera", "system_audio"]
+
+
+class LiveMediaPolicy(Contract):
+    version: int = Field(gt=0)
+    allowed_sources: list[LiveMediaSource]
+
+
+class LiveMediaConsentRequest(Contract):
+    source: LiveMediaSource
+    policy_version: int = Field(gt=0)
+
+
+class LiveMediaConsentReceipt(Contract):
+    session_id: str
+    source: LiveMediaSource
+    policy_version: int = Field(gt=0)
+    accepted_at_ms: int = Field(gt=0)
+
+
 class SessionCapabilities(Contract):
     session_id: str
+    media_profile: Literal["fmp4-v1"] | None = None
     allowed_operations: list[str]
     capture_policy_version: int
     recording_deadline: int
     upload_deadline: int
     retention_deadline: int
+    process_risk_policy: dict[str, Any] | None = None
+    live_media_policy: LiveMediaPolicy
 
 
 class SessionEvent(Contract):
@@ -54,6 +79,7 @@ class EvidenceRegistration(Contract):
     ended_at_ms: int = Field(gt=0)
     size_bytes: int = Field(gt=0, le=5 * 1024**3)
     content_type: str
+    media_profile: Literal["fmp4-v1"] | None = None
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     content_md5: str
 
@@ -65,6 +91,8 @@ class EvidenceUpload(Contract):
     expires_at: int | None = None
     required_headers: dict[str, str]
 
+    integrity_verification: EvidenceIntegrityVerification | None = None
+
 
 class EvidenceReceipt(Contract):
     object_id: str
@@ -75,6 +103,8 @@ class EvidenceReceipt(Contract):
     media_validation_status: Literal["pending", "valid", "invalid", "unavailable"]
     review_status: Literal["pending", "in_review", "complete"]
 
+    integrity_verification: EvidenceIntegrityVerification | None = None
+
 
 class MultipartPart(Contract):
     part_number: int
@@ -84,7 +114,7 @@ class MultipartPart(Contract):
 
 class MultipartStatus(Contract):
     object_id: str
-    state: Literal["active", "completed"]
+    state: Literal["active", "completing", "completed"]
     part_size_bytes: int
     expected_parts: int
     parts: list[MultipartPart]
@@ -127,6 +157,7 @@ class ManifestReceipt(Contract):
 class ReviewAnnotationCreate(Contract):
     annotation_id: str
     at_ms: int = Field(ge=0)
+    ended_at_ms: int | None = Field(default=None, ge=0)
     text: str = Field(min_length=1, max_length=2000)
 
 
@@ -149,10 +180,13 @@ class PlaybackItem(Contract):
     ended_at_ms: int
     size_bytes: int
     content_type: str
+    media_profile: Literal["fmp4-v1"] | None = None
     sha256: str
     media_validation_status: Literal["pending", "valid", "invalid", "unavailable"]
-    url: str
-    expires_at: int
+    url: str | None = None
+    expires_at: int | None = None
+
+    integrity_verification: EvidenceIntegrityVerification | None = None
 
 
 class PlaybackPage(Contract):
@@ -187,10 +221,10 @@ class AuditPage(Contract):
 
 
 class ChangeEvent(Contract):
-    cursor: int = Field(ge=0)
+    cursor: int = Field(gt=0)
     session_id: str
-    revision: int
-    event_type: str
+    revision: int = Field(gt=0)
+    event_type: str = Field(min_length=1, max_length=96)
     payload: dict[str, Any]
 
 
@@ -213,6 +247,7 @@ class LiveLeaseGrant(Contract):
     lease_id: str
     session_id: str
     role: Literal["viewer", "publisher"]
+    publish_sources: list[Literal["camera", "microphone", "screen_share", "screen_share_audio"]]
     room: str
     participant_identity: str
     livekit_url: str
@@ -326,8 +361,13 @@ class ProctoringClient:
     async def session(self, session_id: str, credential: str) -> Session:
         return Session.model_validate(await self._request("GET", f"/sessions/{quote(session_id, safe='')}", credential))
 
-    async def capabilities(self, session_id: str, credential: str) -> SessionCapabilities:
-        result = await self._request("GET", f"/sessions/{quote(session_id, safe='')}/capabilities", credential)
+    async def capabilities(
+        self, session_id: str, credential: str, *, media_profile: Literal["fmp4-v1"] | None = None
+    ) -> SessionCapabilities:
+        path = f"/sessions/{quote(session_id, safe='')}/capabilities"
+        if media_profile is not None:
+            path += "?" + urlencode({"media_profile": media_profile})
+        result = await self._request("GET", path, credential)
         return SessionCapabilities.model_validate(result)
 
     async def acquire_live_viewer(self, session_id: str, lease_id: str) -> LiveLeaseGrant:
@@ -349,6 +389,17 @@ class ProctoringClient:
         result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/live-view/publisher",
                                      credential, {"lease_id": lease_id})
         return LiveLeaseGrant.model_validate(result)
+
+    async def consent_live_media_source(self, session_id: str, credential: str,
+                                        consent: LiveMediaConsentRequest) -> LiveMediaConsentReceipt:
+        result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/live-view/consents",
+                                     credential, consent.model_dump())
+        return LiveMediaConsentReceipt.model_validate(result)
+
+    async def revoke_live_media_consent(self, session_id: str, source: LiveMediaSource,
+                                        credential: str) -> None:
+        await self._request("DELETE", f"/sessions/{quote(session_id, safe='')}/live-view/consents/"
+                            f"{quote(source, safe='')}", credential)
 
     async def renew_live_publisher(self, session_id: str, lease_id: str,
                                    credential: str) -> LiveLeaseGrant:
@@ -404,7 +455,7 @@ class ProctoringClient:
 
     async def register_evidence(self, session_id: str, credential: str, manifest: EvidenceRegistration) -> EvidenceUpload:
         result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/evidence", credential,
-                                     manifest.model_dump())
+                                     manifest.model_dump(exclude_none=True))
         return EvidenceUpload.model_validate(result)
 
     async def upload_evidence(self, session_id: str, credential: str, manifest: EvidenceRegistration,
@@ -502,7 +553,23 @@ class ProctoringClient:
         if after < 0 or not 1 <= limit <= 500:
             raise ValueError("invalid change-feed cursor or page size")
         result = await self._request("GET", f"/changes?collection_id={quote(collection_id, safe='')}&after={after}&limit={limit}", self.host_token)
-        return ChangePage.model_validate(result)
+        return self._validated_change_page(result, collection_id, after, limit)
+
+    @staticmethod
+    def _validated_change_page(result: Any, collection_id: str, after: int, limit: int) -> ChangePage:
+        try:
+            page = ChangePage.model_validate(result)
+        except ValidationError as error:
+            raise ProctoringError(502, "invalid_change_page", "Change feed returned an invalid page shape") from error
+        if (page.collection_id != collection_id or page.next_cursor < after
+                or len(page.items) > limit or (not page.items and page.next_cursor != after)):
+            raise ProctoringError(502, "invalid_change_page", "Change feed returned an invalid cursor page")
+        cursor = after
+        for event in page.items:
+            if event.cursor <= cursor or event.cursor > page.next_cursor:
+                raise ProctoringError(502, "invalid_change_page", "Change feed returned an invalid event cursor")
+            cursor = event.cursor
+        return page
 
     async def watch_changes(
         self,
@@ -534,11 +601,16 @@ class ProctoringClient:
             "",
         ))
         headers = {"Authorization": f"Bearer {self.host_token}"}
+        cursor = after
         async with connect(url, headers) as websocket:
             async for raw in websocket:
                 try:
                     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-                    yield ChangePage.model_validate(json.loads(text))
+                    page = self._validated_change_page(json.loads(text), collection_id, cursor, limit)
+                    if not page.items:
+                        raise ProctoringError(502, "invalid_change_page", "Change notification page must contain events")
+                    cursor = page.next_cursor
+                    yield page
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                     raise ProctoringError(502, "invalid_change_notification", "Change notification was not valid JSON") from error
 

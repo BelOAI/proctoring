@@ -61,6 +61,16 @@ public enum CaptureEvent: Sendable {
     case coverage(CaptureCoverage)
 }
 
+func captureSourceIDsForAVDevices(cameraID: String?, microphoneID: String?) -> [String] {
+    [cameraID.map { "camera:\($0)" }, microphoneID.map { "microphone:\($0)" }].compactMap { $0 }
+}
+
+func captureSourceIDsForDisplayStream(displayID: UInt32, capturesSystemAudio: Bool) -> [String] {
+    var sourceIDs = ["display:\(displayID)"]
+    if capturesSystemAudio { sourceIDs.append("systemAudio:\(displayID)") }
+    return sourceIDs
+}
+
 public enum CaptureFailure: Error, LocalizedError {
     case permissionDenied(String)
     case displayUnavailable(UInt32)
@@ -429,16 +439,17 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
 
 extension CaptureCoordinator: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let cameraSourceID = "camera:\(withStateLock { cameraID } ?? "default")"
+        let microphoneSourceID = "microphone:\(withStateLock { microphoneID } ?? "default")"
         do {
             if output is AVCaptureVideoDataOutput {
-                let camera = withStateLock { cameraID } ?? "default"
-                enqueue(.sample(try videoSample(sampleBuffer, source: .camera, sourceID: "camera:\(camera)")), sourceID: "camera:\(camera)")
+                enqueue(.sample(try videoSample(sampleBuffer, source: .camera, sourceID: cameraSourceID)), sourceID: cameraSourceID)
             } else {
-                let id = "microphone:\(withStateLock { microphoneID } ?? "default")"
-                enqueue(.sample(try audioSample(sampleBuffer, sourceID: id)), sourceID: id)
+                enqueue(.sample(try audioSample(sampleBuffer, sourceID: microphoneSourceID)), sourceID: microphoneSourceID)
             }
         } catch {
-            enqueueCoverage(.sourceInterrupted(sourceID: "avfoundation", atNanoseconds: hostTimeNow(), reason: error.localizedDescription))
+            let sourceID = output is AVCaptureVideoDataOutput ? cameraSourceID : microphoneSourceID
+            enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: hostTimeNow(), reason: error.localizedDescription))
         }
     }
 }
@@ -466,8 +477,12 @@ extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
             return displayID
         }
         guard !withStateLock({ stopped }) else { return }
-        let id = displayID.map { "display:\($0)" } ?? "display:unknown"
-        enqueueCoverage(.sourceInterrupted(sourceID: id, atNanoseconds: hostTimeNow(), reason: error.localizedDescription))
+        let timestamp = hostTimeNow()
+        let reason = error.localizedDescription
+        let sourceIDs = displayID.map(displaySourceIDs) ?? ["display:unknown"]
+        for sourceID in sourceIDs {
+            enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: timestamp, reason: reason))
+        }
         guard let displayID else { return }
         Task { await recoverDisplay(displayID) }
     }
@@ -477,13 +492,33 @@ extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
         let interrupted = center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: avSession, queue: nil) { [weak self] note in
             guard let self else { return }
             let reason = note.userInfo.map { "capture session interrupted (\($0.count) context fields)" } ?? "capture session interrupted"
-            self.enqueueCoverage(.sourceInterrupted(sourceID: "camera+microphone", atNanoseconds: self.hostTimeNow(), reason: reason))
+            let timestamp = self.hostTimeNow()
+            for sourceID in self.currentAVCaptureSourceIDs() {
+                self.enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: timestamp, reason: reason))
+            }
         }
         let recovered = center.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: avSession, queue: nil) { [weak self] _ in
             guard let self else { return }
-            self.enqueueCoverage(.sourceRecovered(sourceID: "camera+microphone", atNanoseconds: self.hostTimeNow()))
+            let timestamp = self.hostTimeNow()
+            for sourceID in self.currentAVCaptureSourceIDs() {
+                self.enqueueCoverage(.sourceRecovered(sourceID: sourceID, atNanoseconds: timestamp))
+            }
         }
         interruptionObservers = [interrupted, recovered]
+    }
+
+    private func currentAVCaptureSourceIDs() -> [String] {
+        withStateLock {
+            captureSourceIDsForAVDevices(cameraID: cameraID, microphoneID: microphoneID)
+        }
+    }
+
+    private func systemAudioIsAttached(to displayID: UInt32) -> Bool {
+        withStateLock { selectedDisplayIDs.min() == displayID }
+    }
+
+    private func displaySourceIDs(_ displayID: UInt32) -> [String] {
+        captureSourceIDsForDisplayStream(displayID: displayID, capturesSystemAudio: systemAudioIsAttached(to: displayID))
     }
 
     private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -504,7 +539,11 @@ extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
                 try await Task.sleep(for: .milliseconds(250 * attempt))
                 let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 guard let display = shareable.displays.first(where: { $0.displayID == displayID }) else {
-                    enqueueCoverage(.sourceUnavailable(sourceID: "display:\(displayID)", atNanoseconds: hostTimeNow(), reason: "display disconnected during recovery"))
+                    let timestamp = hostTimeNow()
+                    let reason = "display disconnected during recovery"
+                    for sourceID in displaySourceIDs(displayID) {
+                        enqueueCoverage(.sourceUnavailable(sourceID: sourceID, atNanoseconds: timestamp, reason: reason))
+                    }
                     return
                 }
                 try await startDisplay(display, recovered: true)
@@ -512,7 +551,10 @@ extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
                 return
             } catch {
                 if attempt == 5 {
-                    enqueueCoverage(.sourceUnavailable(sourceID: "display:\(displayID)", atNanoseconds: hostTimeNow(), reason: error.localizedDescription))
+                    let timestamp = hostTimeNow()
+                    for sourceID in displaySourceIDs(displayID) {
+                        enqueueCoverage(.sourceUnavailable(sourceID: sourceID, atNanoseconds: timestamp, reason: error.localizedDescription))
+                    }
                 }
             }
         }

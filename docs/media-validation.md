@@ -10,13 +10,18 @@ the probe finishes. `MEDIA_VALIDATION_WORKERS` defaults to 1 and is bounded to
 
 Configure `mediaValidation.workers`, `mediaValidation.ffprobePath`, and
 `mediaValidation.tmpdir` in the Helm values. Set the executable path to the
-approved ffprobe binary. The worker probes each
-MP4 with allocation, probe-size, stream-count, output-size, and 15-second
+approved ffprobe binary for legacy MP4 evidence. For `fmp4-v1`, the worker
+checks initialization, complete fragment pairs, sample bounds and the first
+video IDR using the shared parser. It also checks zero-based, continuous track
+timing and limits presentation duration to 30 seconds plus at most two AAC-LC
+access units for encoder priming and final-frame padding (video gets no padding
+allowance). Those objects are
+capped at 64 MiB and can be validated without ffprobe. The worker probes each
+legacy MP4 with allocation, probe-size, stream-count, output-size, and 15-second
 process limits. It checks that ffprobe can parse the container and find the
-audio or video stream declared by the registered content type. If ffprobe is
-missing, the process times out, storage is unavailable after bounded retries,
-or scratch space cannot be used, the object reports `unavailable`; it is never
-marked valid without a successful probe. Malformed containers, mismatched size,
+audio or video stream declared by the registered content type. If the legacy
+probe is missing or times out, storage is unavailable after bounded retries,
+or scratch space cannot be used, the object reports `unavailable`. Malformed containers, mismatched size,
 unsupported types, and missing expected streams report `invalid`.
 
 Per-object status is `pending`, `valid`, `invalid`, or `unavailable`. A completed

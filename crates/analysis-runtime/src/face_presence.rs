@@ -1,20 +1,20 @@
-//! Bounded native face-presence analysis through a configured YuNet helper.
+//! Bounded in-process face-presence analysis through a configured YuNet shim.
 //!
 //! This module stores only count/state/confidence, never face crops, boxes, or
-//! embeddings. The ONNX artifact and native helper are external release inputs;
+//! embeddings. The ONNX artifact and OpenCV shim are external release inputs;
 //! the toolkit neither downloads nor redistributes model bytes. Run `analyze`
 //! on a dedicated bounded worker, never on a UI or async-runtime thread.
 
-use serde::{Deserialize, Serialize};
+use libloading::Library;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::{CString, c_char, c_void},
     fs::File,
-    io::{self, Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    ptr::NonNull,
     sync::{Mutex, TryLockError},
-    thread,
-    time::{Duration, Instant},
 };
 
 const FRAME_WIDTH: u32 = 320;
@@ -22,12 +22,9 @@ const FRAME_HEIGHT: u32 = 320;
 const FRAME_BYTES: usize = FRAME_WIDTH as usize * FRAME_HEIGHT as usize * 3;
 const MAX_CAPTURE_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_HELPER_OUTPUT: usize = 4096;
-const HELPER_DEADLINE: Duration = Duration::from_secs(5);
-const HELPER_DISCOVERY_DEADLINE: Duration = Duration::from_secs(2);
 const YUNET_MODEL_ID: &str = "opencv-zoo/yunet-2026may";
 
-static FACE_PROCESS_SLOT: Mutex<()> = Mutex::new(());
+static FACE_NATIVE_SLOT: Mutex<()> = Mutex::new(());
 
 /// Convert one bounded BGRA capture frame to a 320×320 BGR detector sample.
 /// Aspect ratio is preserved with black letterboxing; the source frame is
@@ -207,7 +204,7 @@ impl FacePresenceAnalyzer {
                         FacePresenceState::Failed,
                         None,
                         None,
-                        Some("face helper returned an invalid bounded result".into()),
+                        Some("face detector returned an invalid bounded result".into()),
                         provenance,
                     ));
                 }
@@ -310,56 +307,50 @@ fn sanitize_reason(reason: String) -> String {
         .collect()
 }
 
-#[derive(Clone)]
-pub struct YuNetCliBackend {
-    helper: PathBuf,
-    model: PathBuf,
+pub struct YuNetNativeBackend {
+    library: Library,
+    detector: NonNull<c_void>,
     provenance: FacePresenceProvenance,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HelperDescription {
-    version: u32,
-    detector: String,
-    model: String,
-    input_width: u32,
-    input_height: u32,
+// The OpenCV handle is accessed only while FACE_NATIVE_SLOT is held.
+unsafe impl Send for YuNetNativeBackend {}
+unsafe impl Sync for YuNetNativeBackend {}
+
+impl Drop for YuNetNativeBackend {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(destroy) = self
+                .library
+                .get::<unsafe extern "C" fn(*mut c_void)>(b"beloai_yunet_destroy\0")
+            {
+                destroy(self.detector.as_ptr());
+            }
+        }
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HelperResult {
-    version: u32,
-    count: u8,
-    strongest_score: f32,
-    qualified: bool,
-}
-
-impl YuNetCliBackend {
-    /// Load the external first-party helper and model selected by deployment.
-    /// The model digest is mandatory and verified before any frame is sent.
+impl YuNetNativeBackend {
+    /// Load the external OpenCV shim and configured model. Model bytes are
+    /// never downloaded or bundled; the configured digest is checked first.
     pub fn discover_from_env() -> Result<Self, String> {
-        let helper = std::env::var_os("PROCTORING_FACE_HELPER_PATH")
+        let library = std::env::var_os("PROCTORING_FACE_NATIVE_LIBRARY_PATH")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("beloai-face"));
+            .ok_or_else(|| "PROCTORING_FACE_NATIVE_LIBRARY_PATH is not configured".to_owned())?;
         let model = std::env::var_os("PROCTORING_FACE_MODEL_PATH")
             .map(PathBuf::from)
             .ok_or_else(|| "PROCTORING_FACE_MODEL_PATH is not configured".to_owned())?;
-        let expected_sha256 = std::env::var("PROCTORING_FACE_MODEL_SHA256")
-            .map_err(|_| "PROCTORING_FACE_MODEL_SHA256 is not configured".to_owned())?
-            .to_ascii_lowercase();
-        let model_version = std::env::var("PROCTORING_FACE_MODEL_VERSION")
+        let digest = std::env::var("PROCTORING_FACE_MODEL_SHA256")
+            .map_err(|_| "PROCTORING_FACE_MODEL_SHA256 is not configured".to_owned())?;
+        let version = std::env::var("PROCTORING_FACE_MODEL_VERSION")
             .map_err(|_| "PROCTORING_FACE_MODEL_VERSION is not configured".to_owned())?;
-        let model_id =
-            std::env::var("PROCTORING_FACE_MODEL_ID").unwrap_or_else(|_| YUNET_MODEL_ID.to_owned());
-        Self::discover(helper, model, model_id, model_version, &expected_sha256)
+        let id =
+            std::env::var("PROCTORING_FACE_MODEL_ID").unwrap_or_else(|_| YUNET_MODEL_ID.into());
+        Self::discover(library, model, id, version, &digest)
     }
 
-    /// Construct from explicit deployment configuration. The helper and model
-    /// are external artifacts and are never downloaded or bundled here.
     pub fn discover(
-        helper: PathBuf,
+        library_path: PathBuf,
         model: PathBuf,
         model_id: String,
         model_version: String,
@@ -372,9 +363,7 @@ impl YuNetCliBackend {
         {
             return Err("face model identity configuration is invalid".into());
         }
-        if expected_sha256.len() != 64
-            || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("face model SHA-256 configuration is invalid".into());
         }
         let metadata = std::fs::metadata(&model)
@@ -386,20 +375,28 @@ impl YuNetCliBackend {
         if model_sha256 != expected_sha256.to_ascii_lowercase() {
             return Err("configured face model digest does not match".into());
         }
-        let description = describe_helper(&helper)?;
-        if description.version != 1
-            || description.detector != "face_presence"
-            || description.model != model_id
-            || description.input_width != FRAME_WIDTH
-            || description.input_height != FRAME_HEIGHT
-        {
-            return Err("configured face helper is incompatible".into());
+        let library = unsafe { Library::new(library_path) }
+            .map_err(|_| "configured face native library is unavailable".to_owned())?;
+        let create = unsafe {
+            library.get::<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> i32>(
+                b"beloai_yunet_create\0",
+            )
         }
+        .map_err(|_| "configured face native library is incompatible".to_owned())?;
+        let model_path = CString::new(model.as_os_str().to_string_lossy().as_bytes())
+            .map_err(|_| "configured face model path is invalid".to_owned())?;
+        let mut detector = std::ptr::null_mut();
+        if unsafe { create(model_path.as_ptr(), &mut detector) } != 0 {
+            return Err("configured face model could not initialize".into());
+        }
+        drop(create);
+        let detector = NonNull::new(detector)
+            .ok_or_else(|| "configured face model could not initialize".to_owned())?;
         Ok(Self {
-            helper,
-            model,
+            library,
+            detector,
             provenance: FacePresenceProvenance {
-                component_id: "proctoring.native.face-presence.yunet-helper",
+                component_id: "proctoring.native.face-presence.opencv-yunet",
                 component_version: "1",
                 model_id: Some(model_id),
                 model_version: Some(model_version),
@@ -410,68 +407,57 @@ impl YuNetCliBackend {
     }
 }
 
-impl FacePresenceBackend for YuNetCliBackend {
+impl FacePresenceBackend for YuNetNativeBackend {
     fn provenance(&self) -> FacePresenceProvenance {
         self.provenance.clone()
     }
 
-    fn detect(&self, bgr_320x320: &[u8]) -> Result<FaceDetectionSummary, FaceBackendError> {
-        if bgr_320x320.len() != FRAME_BYTES {
+    fn detect(&self, frame: &[u8]) -> Result<FaceDetectionSummary, FaceBackendError> {
+        if frame.len() != FRAME_BYTES {
             return Err(FaceBackendError::Failed("invalid BGR frame size".into()));
         }
-        let _slot = match FACE_PROCESS_SLOT.try_lock() {
+        let _slot = match FACE_NATIVE_SLOT.try_lock() {
             Ok(slot) => slot,
-            Err(TryLockError::WouldBlock) => {
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
                 return Err(FaceBackendError::Unavailable(
                     "face detector capacity is busy".into(),
                 ));
             }
-            Err(TryLockError::Poisoned(_)) => {
-                return Err(FaceBackendError::Unavailable(
-                    "face detector capacity is unavailable".into(),
-                ));
-            }
         };
-        let mut command = Command::new(&self.helper);
-        command
-            .arg(&self.model)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        command
-            .env("OMP_NUM_THREADS", "1")
-            .env("OPENCV_FOR_THREADS_NUM", "1");
-        let output = match run_helper(&mut command, Some(bgr_320x320), HELPER_DEADLINE) {
-            Ok(output) => output,
-            Err(error) => {
-                return Err(match error {
-                    HelperError::Unavailable(reason) => FaceBackendError::Unavailable(reason),
-                    HelperError::Failed(reason) => FaceBackendError::Failed(reason),
-                });
-            }
-        };
-        if !output.status.success() {
-            return Err(FaceBackendError::Unavailable(
-                "face helper inference failed".into(),
-            ));
+        let detect = unsafe {
+            self.library.get::<unsafe extern "C" fn(
+                *mut c_void,
+                *const u8,
+                usize,
+                *mut u8,
+                *mut f32,
+            ) -> i32>(b"beloai_yunet_detect\0")
         }
-        let result: HelperResult = serde_json::from_slice(&output.stdout)
-            .map_err(|_| FaceBackendError::Failed("face helper output is malformed".into()))?;
-        if result.version != 1 || result.count > 32 || result.qualified {
+        .map_err(|_| FaceBackendError::Unavailable("face native library is incompatible".into()))?;
+        let mut count = 0u8;
+        let mut strongest = 0.0f32;
+        let status = unsafe {
+            detect(
+                self.detector.as_ptr(),
+                frame.as_ptr(),
+                frame.len(),
+                &mut count,
+                &mut strongest,
+            )
+        };
+        if status != 0
+            || count > 32
+            || !strongest.is_finite()
+            || !(0.0..=1.0).contains(&strongest)
+            || (count == 0 && strongest != 0.0)
+        {
             return Err(FaceBackendError::Failed(
-                "face helper output is incompatible".into(),
+                "face native detector returned an invalid result".into(),
             ));
         }
-        let strongest_score = if result.count == 0 {
-            None
-        } else {
-            Some(result.strongest_score)
-        };
         Ok(FaceDetectionSummary {
-            count: result.count,
-            strongest_score,
+            count,
+            strongest_score: (count > 0).then_some(strongest),
         })
     }
 }
@@ -499,123 +485,6 @@ fn sha256_file(path: &Path, expected_size: u64) -> Result<String, String> {
         return Err("configured face model changed while hashing".into());
     }
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn describe_helper(helper: &Path) -> Result<HelperDescription, String> {
-    let mut command = Command::new(helper);
-    command
-        .arg("--describe")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = run_helper(&mut command, None, HELPER_DISCOVERY_DEADLINE)
-        .map_err(|_| "configured face helper is unavailable".to_owned())?;
-    if !output.status.success() {
-        return Err("configured face helper is unavailable".into());
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| "configured face helper description is invalid".to_owned())
-}
-
-#[derive(Debug)]
-struct HelperOutput {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-}
-
-#[derive(Debug)]
-enum HelperError {
-    Unavailable(String),
-    Failed(String),
-}
-
-fn run_helper(
-    command: &mut Command,
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<HelperOutput, HelperError> {
-    let mut child = command
-        .spawn()
-        .map_err(|_| HelperError::Unavailable("face helper could not be started".into()))?;
-    let stdin = child.stdin.take();
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HelperError::Failed("face helper stdout is unavailable".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| HelperError::Failed("face helper stderr is unavailable".into()))?;
-    let input = input.map(<[u8]>::to_vec);
-    let writer = thread::spawn(move || -> io::Result<()> {
-        if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            stdin.write_all(&input)?;
-        }
-        Ok(())
-    });
-    let reader = thread::spawn(move || read_limited(stdout, MAX_HELPER_OUTPUT));
-    let error_reader = thread::spawn(move || read_limited(stderr, MAX_HELPER_OUTPUT));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HelperError::Unavailable(
-                    "face helper exceeded its time limit".into(),
-                ));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HelperError::Unavailable(
-                    "face helper process failed".into(),
-                ));
-            }
-        }
-    };
-    if writer.join().is_err() {
-        return Err(HelperError::Failed(
-            "face helper input worker stopped".into(),
-        ));
-    }
-    let stdout = reader
-        .join()
-        .map_err(|_| HelperError::Failed("face helper output worker stopped".into()))?
-        .map_err(|_| HelperError::Failed("face helper output exceeded its bound".into()))?;
-    let _stderr = error_reader
-        .join()
-        .map_err(|_| HelperError::Failed("face helper error worker stopped".into()))?
-        .map_err(|_| HelperError::Failed("face helper error output exceeded its bound".into()))?;
-    Ok(HelperOutput { status, stdout })
-}
-
-fn read_limited(mut reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(max_bytes.min(4096));
-    let mut buffer = [0u8; 2048];
-    loop {
-        let remaining = max_bytes.saturating_add(1).saturating_sub(output.len());
-        if remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "output limit exceeded",
-            ));
-        }
-        let read_size = remaining.min(buffer.len());
-        let read = reader.read(&mut buffer[..read_size])?;
-        if read == 0 {
-            break;
-        }
-        output.extend_from_slice(&buffer[..read]);
-        if output.len() > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "output limit exceeded",
-            ));
-        }
-    }
-    Ok(output)
 }
 
 #[cfg(test)]
@@ -759,64 +628,25 @@ mod tests {
     }
 
     #[test]
-    fn external_helper_protocol_is_bounded_and_uses_only_a_configured_model() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let directory =
-                std::env::temp_dir().join(format!("face-helper-test-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&directory);
-            std::fs::create_dir_all(&directory).unwrap();
-            let helper = directory.join("beloai-face");
-            let model = directory.join("model.onnx");
-            std::fs::write(&model, b"synthetic-model-artifact").unwrap();
-            let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--describe\" ]; then echo '{{\"version\":1,\"detector\":\"face_presence\",\"model\":\"opencv-zoo/yunet-2026may\",\"input_width\":320,\"input_height\":320}}'; exit 0; fi\n[ \"$(wc -c)\" -eq 307200 ] || exit 3\necho '{{\"version\":1,\"count\":1,\"strongest_score\":0.9,\"qualified\":false}}'\n"
-            );
-            std::fs::write(&helper, script).unwrap();
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let digest = sha256_file(&model, 24).unwrap();
-            assert!(
-                YuNetCliBackend::discover(
-                    helper.clone(),
-                    model.clone(),
-                    YUNET_MODEL_ID.to_owned(),
-                    "1.0.0".into(),
-                    &"0".repeat(64),
-                )
-                .is_err()
-            );
-            let backend = YuNetCliBackend::discover(
-                helper,
-                model,
-                YUNET_MODEL_ID.to_owned(),
-                "1.0.0".into(),
-                &digest,
-            )
-            .unwrap();
-            let result = backend.detect(&vec![0; FRAME_BYTES]).unwrap();
-            assert_eq!(result.count, 1);
-            assert_eq!(result.strongest_score, Some(0.9));
-            assert_eq!(
-                backend.provenance().model_sha256.as_deref(),
-                Some(digest.as_str())
-            );
-            let _ = std::fs::remove_dir_all(directory);
-        }
-    }
-
-    #[test]
-    fn oversized_child_output_is_rejected() {
-        #[cfg(unix)]
-        {
-            let mut command = Command::new("/bin/sh");
-            command
-                .arg("-c")
-                .arg("head -c 5000 /dev/zero")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let error = run_helper(&mut command, None, Duration::from_secs(2)).unwrap_err();
-            assert!(matches!(error, HelperError::Failed(_)));
-        }
+    fn model_digest_and_size_are_checked_before_native_library_load() {
+        let directory =
+            std::env::temp_dir().join(format!("face-native-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let model = directory.join("model.onnx");
+        std::fs::write(&model, b"synthetic-model-artifact").unwrap();
+        let result = YuNetNativeBackend::discover(
+            directory.join("missing-native-library"),
+            model.clone(),
+            YUNET_MODEL_ID.into(),
+            "1.0.0".into(),
+            &"0".repeat(64),
+        );
+        assert!(
+            result
+                .err()
+                .is_some_and(|error| error == "configured face model digest does not match")
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

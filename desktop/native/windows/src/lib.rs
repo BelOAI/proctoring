@@ -21,6 +21,8 @@ use std::{
 };
 mod camera;
 pub use camera::{CameraDevice, enumerate_cameras};
+mod fmp4_encoder;
+pub use fmp4_encoder::{Fmp4Encoder, Fmp4EncoderError};
 mod activity;
 pub use activity::{
     ProcessBasenameSnapshot, WindowsActivityError, WindowsInputSampler,
@@ -54,6 +56,8 @@ const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_AUDIO_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const LIVE_FRAME_QUEUE_CAPACITY: usize = 2;
+const LIVE_AUDIO_QUEUE_CAPACITY: usize = 10;
+const MAX_LIVE_AUDIO_PACKET_BYTES: usize = 256 * 1024;
 
 /// One raw display frame sent only to an explicitly attached publisher.
 /// Pixels remain inside Rust and are never exposed through Tauri IPC.
@@ -67,6 +71,266 @@ pub struct LiveDisplayFrame {
     pub pixel_format: String,
     pub pixels: Vec<u8>,
     pub dropped_before: u64,
+}
+
+/// Timestamped copy of the selected microphone packet. It is allocated only
+/// when an authorized live-audio receiver is attached.
+#[derive(Clone, Debug)]
+pub struct LiveAudioChunk {
+    pub source: LiveAudioSource,
+    pub timestamp_ns: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub sample_type: AudioSampleType,
+    pub block_align: u32,
+    pub samples: Vec<u8>,
+    pub dropped_before: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveAudioSource {
+    Microphone,
+    SystemAudio,
+}
+
+impl LiveAudioSource {
+    fn capture_source_id(self) -> &'static str {
+        match self {
+            Self::Microphone => "windows.wasapi.microphone.default-capture",
+            Self::SystemAudio => "windows.wasapi.system-loopback.default-render",
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct LiveAudioTap(Arc<LiveAudioTapInner>);
+
+#[derive(Default)]
+struct LiveAudioTapInner {
+    sender: Mutex<Option<(u64, Vec<LiveAudioSource>, SyncSender<LiveAudioChunk>)>>,
+    generation: AtomicU64,
+    dropped: AtomicU64,
+    attached: AtomicBool,
+}
+
+pub struct LiveAudioReceiver {
+    receiver: Receiver<LiveAudioChunk>,
+    tap: LiveAudioTap,
+    generation: u64,
+}
+
+impl LiveAudioTap {
+    pub fn take_receiver(
+        &self,
+        sources: &[LiveAudioSource],
+    ) -> Result<LiveAudioReceiver, String> {
+        if sources.is_empty()
+            || sources.iter().any(|source| sources.iter().filter(|item| *item == source).count() > 1)
+        {
+            return Err("Select one or more unique Windows live audio sources.".into());
+        }
+        let mut current = self
+            .0
+            .sender
+            .lock()
+            .map_err(|_| "Windows live audio tap is unavailable")?;
+        if current.is_some() {
+            return Err("A Windows live audio receiver is already attached.".into());
+        }
+        let (sender, receiver) = mpsc::sync_channel(LIVE_AUDIO_QUEUE_CAPACITY);
+        let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.0.dropped.store(0, Ordering::Release);
+        *current = Some((generation, sources.to_vec(), sender));
+        self.0.attached.store(true, Ordering::Release);
+        Ok(LiveAudioReceiver {
+            receiver,
+            tap: self.clone(),
+            generation,
+        })
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut current) = self.0.sender.lock() {
+            *current = None;
+            self.0.attached.store(false, Ordering::Release);
+        }
+    }
+
+    fn publish(&self, chunk: &CapturePacket) {
+        if !self.0.attached.load(Ordering::Acquire) {
+            return;
+        }
+        let CapturePacket::AudioChunk {
+            source_id,
+            timestamp_ns,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            sample_type,
+            block_align,
+            samples,
+            dropped_before,
+        } = chunk
+        else {
+            return;
+        };
+        let Some(source) = [LiveAudioSource::Microphone, LiveAudioSource::SystemAudio]
+            .into_iter()
+            .find(|source| source.capture_source_id() == source_id)
+        else {
+            return;
+        };
+        if samples.len() > MAX_LIVE_AUDIO_PACKET_BYTES {
+            self.0
+                .dropped
+                .fetch_add(dropped_before.saturating_add(1), Ordering::AcqRel);
+            return;
+        }
+        let current = match self.0.sender.try_lock() {
+            Ok(current) => current,
+            Err(_) => {
+                self.0
+                    .dropped
+                    .fetch_add(dropped_before.saturating_add(1), Ordering::AcqRel);
+                return;
+            }
+        };
+        let Some((_, selected_sources, sender)) = current.as_ref() else {
+            return;
+        };
+        if !selected_sources.contains(&source) {
+            return;
+        }
+        let chunk = LiveAudioChunk {
+            source,
+            timestamp_ns: *timestamp_ns,
+            sample_rate: *sample_rate,
+            channels: *channels,
+            bits_per_sample: *bits_per_sample,
+            sample_type: *sample_type,
+            block_align: *block_align,
+            samples: samples.clone(),
+            dropped_before: dropped_before.saturating_add(self.0.dropped.swap(0, Ordering::AcqRel)),
+        };
+        match sender.try_send(chunk) {
+            Ok(()) => {}
+            Err(TrySendError::Full(chunk)) => {
+                self.0
+                    .dropped
+                    .fetch_add(chunk.dropped_before.saturating_add(1), Ordering::AcqRel);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+impl LiveAudioReceiver {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<LiveAudioChunk, mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    pub fn try_recv(&self) -> Result<LiveAudioChunk, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.tap.0.sender.lock().is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == self.generation)
+        })
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.tap.0.dropped.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl Drop for LiveAudioReceiver {
+    fn drop(&mut self) {
+        if let Ok(mut current) = self.tap.0.sender.lock()
+            && current
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == self.generation)
+        {
+            *current = None;
+            self.tap.0.attached.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_audio_tap_tests {
+    use super::*;
+
+    #[test]
+    fn microphone_tap_overflow_is_nonblocking_bounded_and_counted() {
+        let tap = LiveAudioTap::default();
+        let receiver = tap.take_receiver(&[LiveAudioSource::Microphone]).unwrap();
+        for index in 0..=LIVE_AUDIO_QUEUE_CAPACITY {
+            tap.publish(&CapturePacket::AudioChunk {
+                source_id: "windows.wasapi.microphone.default-capture".into(),
+                timestamp_ns: index as u64,
+                sample_rate: 48_000,
+                channels: 1,
+                bits_per_sample: 16,
+                sample_type: AudioSampleType::PcmInteger,
+                block_align: 2,
+                samples: vec![0; 960],
+                dropped_before: 0,
+            });
+        }
+        assert_eq!(receiver.take_dropped(), 1);
+        assert_eq!(
+            receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns,
+            0
+        );
+        let mut queued = 1;
+        while receiver.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, LIVE_AUDIO_QUEUE_CAPACITY);
+        tap.close();
+        assert!(!receiver.is_active());
+    }
+
+    #[test]
+    fn system_audio_is_published_only_when_that_recorded_source_is_selected() {
+        let tap = LiveAudioTap::default();
+        let receiver = tap.take_receiver(&[LiveAudioSource::SystemAudio]).unwrap();
+        tap.publish(&CapturePacket::AudioChunk {
+            source_id: "windows.wasapi.microphone.default-capture".into(),
+            timestamp_ns: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            sample_type: AudioSampleType::PcmInteger,
+            block_align: 4,
+            samples: vec![0; 1_920],
+            dropped_before: 0,
+        });
+        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        tap.publish(&CapturePacket::AudioChunk {
+            source_id: "windows.wasapi.system-loopback.default-render".into(),
+            timestamp_ns: 2,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            sample_type: AudioSampleType::PcmInteger,
+            block_align: 4,
+            samples: vec![0; 1_920],
+            dropped_before: 0,
+        });
+        let chunk = receiver.try_recv().unwrap();
+        assert_eq!(chunk.source, LiveAudioSource::SystemAudio);
+        assert_eq!(chunk.timestamp_ns, 2);
+        tap.close();
+        assert!(!receiver.is_active());
+    }
 }
 
 #[derive(Default, Clone)]
@@ -88,7 +352,7 @@ pub struct LiveFrameReceiver {
 }
 
 impl LiveFrameTap {
-    fn is_attached(&self) -> bool {
+    pub fn is_attached(&self) -> bool {
         self.0.attached.load(Ordering::Acquire)
     }
 
@@ -147,6 +411,17 @@ impl LiveFrameTap {
         }
     }
 
+    /// Publish an already bounded frame from the separate camera worker. The
+    /// caller owns source selection and consent; this tap stays inert until a
+    /// receiver is attached after server authorization.
+    pub fn publish_frame(&self, frame: LiveDisplayFrame) {
+        if frame.pixels.len() > MAX_FRAME_BYTES {
+            self.0.dropped.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        self.publish(frame);
+    }
+
     fn detach_current(&self) {
         if let Ok(mut current) = self.0.sender.lock() {
             *current = None;
@@ -202,6 +477,36 @@ impl LiveFrameReceiver {
 impl Drop for LiveFrameReceiver {
     fn drop(&mut self) {
         self.tap.detach(self.generation);
+    }
+}
+
+#[cfg(test)]
+mod live_frame_tap_tests {
+    use super::*;
+
+    #[test]
+    fn camera_frame_tap_is_inert_without_receiver_and_bounds_queue() {
+        let tap = LiveFrameTap::default();
+        let frame = |timestamp_ns| LiveDisplayFrame {
+            source_id: "windows.camera.selected".into(),
+            timestamp_ns,
+            width: 2,
+            height: 2,
+            row_pitch: 8,
+            pixel_format: "BGRA8".into(),
+            pixels: vec![0; 16],
+            dropped_before: 0,
+        };
+        tap.publish_frame(frame(1));
+        let receiver = tap.take_receiver().unwrap();
+        for timestamp in 2..=LIVE_FRAME_QUEUE_CAPACITY as u64 + 2 {
+            tap.publish_frame(frame(timestamp));
+        }
+        assert_eq!(receiver.take_dropped(), 1);
+        assert_eq!(receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns, 2);
+        assert_eq!(receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns, 3);
+        tap.close();
+        assert!(!receiver.is_active());
     }
 }
 
@@ -435,6 +740,7 @@ pub struct CaptureRuntime {
     drops: Arc<DropCounters>,
     display_drops: Vec<(String, Arc<AtomicU64>)>,
     live_tap: LiveFrameTap,
+    live_audio_tap: LiveAudioTap,
     clock_origin: Instant,
 }
 
@@ -461,12 +767,13 @@ impl CaptureRuntime {
         system_audio: bool,
         microphone: bool,
     ) -> Result<Self, CaptureError> {
-        Self::start_with_camera_and_live_tap(
+        Self::start_with_camera_and_live_taps(
             display_device_names,
             camera_device_id,
             system_audio,
             microphone,
             LiveFrameTap::default(),
+            LiveAudioTap::default(),
         )
     }
 
@@ -478,6 +785,24 @@ impl CaptureRuntime {
         system_audio: bool,
         microphone: bool,
         live_tap: LiveFrameTap,
+    ) -> Result<Self, CaptureError> {
+        Self::start_with_camera_and_live_taps(
+            display_device_names,
+            camera_device_id,
+            system_audio,
+            microphone,
+            live_tap,
+            LiveAudioTap::default(),
+        )
+    }
+
+    pub fn start_with_camera_and_live_taps(
+        display_device_names: &[String],
+        camera_device_id: Option<&str>,
+        system_audio: bool,
+        microphone: bool,
+        live_tap: LiveFrameTap,
+        live_audio_tap: LiveAudioTap,
     ) -> Result<Self, CaptureError> {
         if display_device_names.is_empty() {
             return Err(CaptureError::NoDisplaysSelected);
@@ -578,6 +903,7 @@ impl CaptureRuntime {
             drops,
             display_drops,
             live_tap,
+            live_audio_tap,
             clock_origin,
         })
     }
@@ -588,6 +914,10 @@ impl CaptureRuntime {
 
     pub fn elapsed_ns(&self) -> u64 {
         elapsed_ns(self.clock_origin)
+    }
+
+    pub fn publish_live_audio(&self, packet: &CapturePacket) {
+        self.live_audio_tap.publish(packet);
     }
 
     /// Read accumulated queue-overflow counts. The caller should turn nonzero
@@ -639,6 +969,7 @@ impl CaptureRuntime {
     fn stop_sources(&mut self) -> Result<(), CaptureError> {
         self.stop.store(true, Ordering::Relaxed);
         self.live_tap.close();
+        self.live_audio_tap.close();
         let mut first_error = None;
         while let Some(control) = self.display_controls.pop() {
             if let Err(error) = control.stop() {

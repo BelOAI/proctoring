@@ -16,7 +16,7 @@ jobs:
         include:
           - target: macOS arm64
             runner: macos-15
-            command: swift test -c release --package-path desktop/native/macos
+            command: ""
           - target: macOS x64
             runner: macos-15
             command: swift build -c release --package-path desktop/native/macos --triple x86_64-apple-macosx13.0
@@ -29,13 +29,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.manifest != ''
+        if: matrix.manifest != '' || matrix.target == 'macOS arm64'
       - name: Install Linux capture development dependencies
         if: matrix.target == 'Linux x64'
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev pkg-config
       - name: Build or test native package
         if: matrix.command != ''
         run: ${{ matrix.command }}
+      - name: Test macOS capture and export synthetic fMP4 objects
+        if: matrix.target == 'macOS arm64'
+        env:
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
+        run: swift test -c release --package-path desktop/native/macos
+      - name: Validate macOS exports against shared fMP4 contract
+        if: matrix.target == 'macOS arm64'
+        env:
+          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
+        run: cargo test --locked -p proctoring-contracts validates_exported_native_macos_objects_when_requested
       - name: Test Rust capture crate
         if: matrix.manifest != ''
         run: cargo test --locked --manifest-path ${{ matrix.manifest }}
@@ -52,7 +63,7 @@ jobs:
         working-directory: sdks/react-review
       - run: npm run typecheck
         working-directory: sdks/react-review
-      - run: npm run build
+      - run: npm test
         working-directory: sdks/react-review
       - name: Pack React review SDK
         run: |
@@ -70,6 +81,8 @@ jobs:
         working-directory: sdks/typescript
       - run: npm run contract:check
         working-directory: sdks/typescript
+      - run: npm test
+        working-directory: sdks/typescript
       - run: npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,DOM src/index.ts
         working-directory: sdks/typescript
       - name: Pack TypeScript SDK
@@ -83,10 +96,14 @@ jobs:
           version: "0.8.17"
       - name: Build Python wheel and source distribution
         run: uv build --directory sdks/python --out-dir "$RUNNER_TEMP/proctoring-packages"
+      - name: Test Python SDK change-feed validation
+        run: uv run --locked --directory sdks/python python -m unittest discover -s tests -p 'test_*.py'
       - run: bash scripts/check-contracts.sh
       - run: python -m compileall -q sdks/python/src
       - run: python scripts/models/verify_manifest.py docs/model-manifest.json
       - run: python -m unittest discover -s scripts/models -p 'test_*.py'
+      - name: Test signed desktop updater configuration
+        run: python -m unittest discover -s desktop/scripts -p 'test_*.py'
       - name: Test load harness target and credential safeguards
         run: python -W error::ResourceWarning -m unittest discover -s scripts -p 'test_*.py'
       - run: ruby -ryaml -e 'YAML.load_file("docs/openapi.yaml")'
@@ -120,6 +137,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Swift FFI symbol tool
+        if: runner.os == 'macOS'
+        run: rustup component add llvm-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -140,7 +160,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev pkg-config
+          sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci
@@ -151,6 +171,8 @@ jobs:
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
       - name: Compile native shell
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Run platform-specific desktop recovery tests
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
       - name: Build unsigned installer package (macOS/Linux)
         if: runner.os != 'Windows'
         shell: bash
@@ -222,6 +244,61 @@ jobs:
           path: desktop/${{ matrix.installer_path }}
           if-no-files-found: error
           retention-days: 5
+  desktop-toolkit-bundle:
+    name: Verify extracted desktop toolkit bundle
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Clang 22 and desktop build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-22 libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+      - name: Package and extract the versioned desktop toolkit
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          fi
+          python3 scripts/package-desktop-toolkit.py "$version" "$GITHUB_SHA" "$RUNNER_TEMP/desktop-dist"
+          tar -xzf "$RUNNER_TEMP/desktop-dist/proctoring-desktop-toolkit-$version.tar.gz" -C "$RUNNER_TEMP"
+          echo "root=$RUNNER_TEMP/proctoring-desktop-toolkit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Verify extracted file provenance
+        env:
+          BUNDLE_ROOT: ${{ steps.package.outputs.root }}
+        run: python3 "$BUNDLE_ROOT/scripts/verify_desktop_toolkit.py" "$BUNDLE_ROOT"
+      - name: Install bundled frontend dependencies
+        working-directory: ${{ steps.package.outputs.root }}/desktop
+        run: npm ci
+      - name: Build bundled frontend
+        working-directory: ${{ steps.package.outputs.root }}/desktop
+        run: npm run build
+      - name: Resolve the extracted Cargo graph
+        env:
+          BUNDLE_ROOT: ${{ steps.package.outputs.root }}
+        run: cargo metadata --locked --format-version 1 --manifest-path "$BUNDLE_ROOT/desktop/src-tauri/Cargo.toml" >/dev/null
+      - name: Compile the extracted Tauri desktop
+        env:
+          BUNDLE_ROOT: ${{ steps.package.outputs.root }}
+        run: cargo check --locked --manifest-path "$BUNDLE_ROOT/desktop/src-tauri/Cargo.toml"
+      - name: Test the extracted desktop recovery paths
+        env:
+          BUNDLE_ROOT: ${{ steps.package.outputs.root }}
+        run: cargo test --locked --manifest-path "$BUNDLE_ROOT/desktop/src-tauri/Cargo.toml" --lib
   rust:
     runs-on: ubuntu-latest
     services:
@@ -244,11 +321,54 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install native analysis build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --locked
+      - name: Build and test the packaged Rust library bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          bundle_dir="$(mktemp -d)"
+          trap 'rm -rf "$bundle_dir"' EXIT
+          python3 scripts/package-rust-libraries.py "$version" "$GITHUB_SHA" "$bundle_dir"
+          tar -xzf "$bundle_dir/proctoring-rust-libraries-$version.tar.gz" -C "$bundle_dir"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --offline --manifest-path "$bundle_dir/proctoring-rust-libraries/Cargo.toml"
       - name: Verify PostgreSQL migrations and operational schema
         run: cargo test --locked -p proctoring-server --test migration_acceptance -- --exact migrations_apply_and_preserve_operational_invariants
+  platform-entitlements:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: platform_entitlements_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d platform_entitlements_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PLATFORM_ENTITLEMENTS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/platform_entitlements_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/platform-entitlements -> target
+      - run: cargo fmt --manifest-path services/platform-entitlements/Cargo.toml -- --check
+      - run: cargo test --locked --manifest-path services/platform-entitlements/Cargo.toml
+      - run: cargo build --locked --release --manifest-path services/platform-entitlements/Cargo.toml
+      - name: Build Platform entitlement API image
+        run: docker build --file services/platform-entitlements/Dockerfile .
   chart:
     runs-on: ubuntu-latest
     steps:

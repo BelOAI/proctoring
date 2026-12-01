@@ -50,6 +50,10 @@ export type AuditEvent = components["schemas"]["AuditEvent"];
 export type AuditPage = components["schemas"]["AuditPage"];
 export type LiveLeaseRole = components["schemas"]["LiveLeaseGrant"]["role"];
 export type LiveLeaseGrant = components["schemas"]["LiveLeaseGrant"];
+export type LiveMediaSource = components["schemas"]["LiveMediaSource"];
+export type LiveMediaPolicy = components["schemas"]["LiveMediaPolicy"];
+export type LiveMediaConsentRequest = components["schemas"]["LiveMediaConsentRequest"];
+export type LiveMediaConsentReceipt = components["schemas"]["LiveMediaConsentReceipt"];
 export type AnalysisProvenance = components["schemas"]["AnalysisProvenance"];
 export type TranscriptStatus = components["schemas"]["TranscriptSegmentCreate"]["status"];
 export type TranscriptSegmentCreate = components["schemas"]["TranscriptSegmentCreate"];
@@ -64,12 +68,47 @@ export type ReviewTechnicalEvent = components["schemas"]["ReviewTechnicalEvent"]
 export type ReviewTechnicalEventPage = components["schemas"]["ReviewTechnicalEventPage"];
 
 export class ProctoringApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
 }
 
-async function* changePages(url: string, token: () => Promise<string>, factory: AuthenticatedWebSocketFactory): AsyncGenerator<ChangePage> {
+const MAX_BUFFERED_CHANGE_PAGES = 8;
+
+function parseChangePage(value: unknown, collectionId: string, after: number, limit: number): ChangePage {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ProctoringApiError(502, "invalid_change_page", "Change feed returned an invalid page");
+  }
+  const page = value as Partial<ChangePage>;
+  if (page.collection_id !== collectionId || !Array.isArray(page.items)
+      || !Number.isSafeInteger(page.next_cursor) || (page.next_cursor as number) < after
+      || page.items.length > limit || (page.items.length === 0 && page.next_cursor !== after)) {
+    throw new ProctoringApiError(502, "invalid_change_page", "Change feed returned an invalid page");
+  }
+  let cursor = after;
+  for (const item of page.items) {
+    if (typeof item !== "object" || item === null
+        || !Number.isSafeInteger(item.cursor) || item.cursor <= cursor
+        || !Number.isSafeInteger(item.revision) || item.revision < 1
+        || typeof item.session_id !== "string" || typeof item.event_type !== "string" || !item.event_type || item.event_type.length > 96
+        || typeof item.payload !== "object" || item.payload === null || Array.isArray(item.payload)
+        || item.cursor > (page.next_cursor as number)) {
+      throw new ProctoringApiError(502, "invalid_change_page", "Change feed returned an invalid event cursor or shape");
+    }
+    cursor = item.cursor;
+  }
+  return page as ChangePage;
+}
+
+async function* changePages(url: string, collectionId: string, after: number, limit: number, token: () => Promise<string>, factory: AuthenticatedWebSocketFactory): AsyncGenerator<ChangePage> {
   const socket = factory(url, `Bearer ${await token()}`);
   const queue: ChangePage[] = [];
+  let receivedCursor = after;
   let failure: Error | undefined;
   let closed = socket.readyState >= 2;
   let wake: (() => void) | undefined;
@@ -78,9 +117,15 @@ async function* changePages(url: string, token: () => Promise<string>, factory: 
     try {
       const data = (event as MessageEvent).data;
       if (typeof data !== "string") throw new Error("Expected a text change notification");
-      const page = JSON.parse(data) as ChangePage;
-      if (!page || !Array.isArray(page.items) || !Number.isInteger(page.next_cursor)) throw new Error("Invalid change notification shape");
-      queue.push(page);
+      const page = parseChangePage(JSON.parse(data), collectionId, receivedCursor, limit);
+      if (!page.items.length) throw new ProctoringApiError(502, "invalid_change_page", "Change notifications must contain events");
+      if (queue.length >= MAX_BUFFERED_CHANGE_PAGES) {
+        failure = new ProctoringApiError(502, "change_feed_overloaded", "Change notifications exceeded the SDK buffer; reconnect from the last committed cursor");
+        try { socket.close(1013, "change feed consumer is behind"); } catch { /* connection may already be closed */ }
+      } else {
+        queue.push(page);
+        receivedCursor = page.next_cursor;
+      }
     } catch (error) {
       failure = error instanceof Error ? error : new Error("Invalid change notification");
     }
@@ -126,8 +171,8 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
   return {
     admit: (entitlementId: string, idempotencyKey: string) => call<AdmissionResponse>("/sessions/admit", hostToken, "POST", { entitlement_id: entitlementId, idempotency_key: idempotencyKey }),
     session: (sessionId: string, credential: string) => call<SessionSnapshot>(`/sessions/${encodeURIComponent(sessionId)}`, async () => credential),
-    capabilities: (sessionId: string, credential: string) =>
-      call<SessionCapabilities>(`/sessions/${encodeURIComponent(sessionId)}/capabilities`, async () => credential),
+    capabilities: (sessionId: string, credential: string, mediaProfile?: SessionCapabilities["media_profile"]) =>
+      call<SessionCapabilities>(`/sessions/${encodeURIComponent(sessionId)}/capabilities${mediaProfile ? `?media_profile=${encodeURIComponent(mediaProfile)}` : ""}`, async () => credential),
     acquireLiveViewer: (sessionId: string, leaseId: string) =>
       call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases`, hostToken, "POST", { lease_id: leaseId }),
     renewLiveViewer: (sessionId: string, leaseId: string) =>
@@ -152,6 +197,10 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
       call<AutomatedFinding>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings`, hostToken, "POST", finding),
     acquireLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
       call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/publisher`, async () => credential, "POST", { lease_id: leaseId }),
+    consentLiveMediaSource: (sessionId: string, credential: string, request: LiveMediaConsentRequest) =>
+      call<LiveMediaConsentReceipt>(`/sessions/${encodeURIComponent(sessionId)}/live-view/consents`, async () => credential, "POST", request),
+    revokeLiveMediaConsent: (sessionId: string, source: LiveMediaSource, credential: string) =>
+      call<void>(`/sessions/${encodeURIComponent(sessionId)}/live-view/consents/${encodeURIComponent(source)}`, async () => credential, "DELETE"),
     renewLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
       call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/publisher/${encodeURIComponent(leaseId)}/renew`, async () => credential, "POST"),
     releaseLivePublisher: (sessionId: string, leaseId: string, credential: string) =>
@@ -206,15 +255,19 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
       return call<AuditPage>(`/audit?session_id=${encodeURIComponent(sessionId)}&after=${after}&limit=${limit}`, hostToken);
     },
     revoke: (sessionId: string, reason: string) => call<void>(`/sessions/${encodeURIComponent(sessionId)}/revoke`, hostToken, "POST", { reason }),
-    changes: (collectionId: string, after = 0, limit = 100) => call<ChangePage>(`/changes?collection_id=${encodeURIComponent(collectionId)}&after=${after}&limit=${limit}`, hostToken),
+    changes: (collectionId: string, after = 0, limit = 100) => {
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid change-feed cursor or page size");
+      return call<unknown>(`/changes?collection_id=${encodeURIComponent(collectionId)}&after=${after}&limit=${limit}`, hostToken)
+        .then(page => parseChangePage(page, collectionId, after, limit));
+    },
     watchChanges: (collectionId: string, factory: AuthenticatedWebSocketFactory, after = 0, limit = 100): AsyncIterable<ChangePage> => {
-      if (!Number.isInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError("Invalid WebSocket change-feed cursor or page size");
+      if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError("Invalid WebSocket change-feed cursor or page size");
       const endpoint = new URL(`${root}/changes/ws`);
       endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : endpoint.protocol === "http:" ? "ws:" : endpoint.protocol;
       endpoint.searchParams.set("collection_id", collectionId);
       endpoint.searchParams.set("after", String(after));
       endpoint.searchParams.set("limit", String(limit));
-      return changePages(endpoint.toString(), hostToken, factory);
+      return changePages(endpoint.toString(), collectionId, after, limit, hostToken, factory);
     },
   };
 }

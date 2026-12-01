@@ -21,6 +21,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod live_audio;
 pub mod upload;
 
 const MAX_SEGMENT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -52,6 +53,8 @@ pub enum JournalError {
     CleanupNotAuthorized,
     #[error("segment exceeds the configured 5 GiB single-object limit")]
     SegmentTooLarge,
+    #[error("MP4 segment does not pass the fMP4-v1 media check")]
+    InvalidFmp4,
     #[error("local segment is not finalized and cannot be uploaded")]
     SegmentNotFinalized,
     #[error("a prior write was interrupted; preserve it and record an explicit coverage gap")]
@@ -89,6 +92,11 @@ pub struct LocalSession {
     pub created_at: i64,
     pub recording_deadline: i64,
     pub upload_deadline: i64,
+    pub pending_segments: i64,
+    pub confirmed_segments: i64,
+    pub waiting_retry_segments: i64,
+    pub interrupted_segments: i64,
+    pub last_upload_error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -105,6 +113,7 @@ pub struct QueuedEvent {
 pub struct Journal {
     db: Connection,
     media_root: PathBuf,
+    on_segment_ready: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Journal {
@@ -123,7 +132,15 @@ impl Journal {
     ) -> Result<Self, JournalError> {
         let media_root = media_root.as_ref().to_path_buf();
         fs::create_dir_all(&media_root)?;
+        if fs::symlink_metadata(&media_root)?.file_type().is_symlink() {
+            return Err(JournalError::InvalidMetadata(
+                "evidence directory must not be a symlink",
+            ));
+        }
+        set_private_directory(&media_root)?;
         let media_root = fs::canonicalize(media_root)?;
+        let path = path.as_ref();
+        prepare_private_database(path)?;
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -167,6 +184,12 @@ impl Journal {
             );
             CREATE INDEX IF NOT EXISTS local_segments_pending
               ON local_segments(session_id, state, started_at_ms);
+            CREATE TABLE IF NOT EXISTS local_upload_source_turn (
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              source_id TEXT NOT NULL,
+              turn INTEGER NOT NULL,
+              PRIMARY KEY(session_id,source_id)
+            );
             CREATE TABLE IF NOT EXISTS local_coverage (
               id TEXT PRIMARY KEY,
               session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -220,6 +243,37 @@ impl Journal {
                 [],
             )?;
         }
+        let has_media_profile: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_segments') WHERE name='media_profile')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_media_profile {
+            db.execute(
+                "ALTER TABLE local_segments ADD COLUMN media_profile TEXT",
+                [],
+            )?;
+        }
+        let has_retry_at: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_segments') WHERE name='upload_retry_at')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_retry_at {
+            db.execute(
+                "ALTER TABLE local_segments ADD COLUMN upload_retry_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // Background polling asks for due finalized objects repeatedly. Keep
+        // retry scheduling indexed so old deferred rows do not force a scan
+        // of the full evidence backlog on every poll.
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS local_segments_upload_due
+             ON local_segments(session_id,upload_retry_at,started_at_ms,source_id,segment_index)
+             WHERE state='finalized'",
+            [],
+        )?;
         // Upgrade the original Tauri foundation journal in place. Its local
         // drafts and queued events remain visible after adopting client-core.
         let has_legacy_sessions: bool = db
@@ -249,9 +303,18 @@ impl Journal {
             "UPDATE outbox SET occurred_at_ms=created_at*1000 WHERE occurred_at_ms=0",
             [],
         )?;
-        let journal = Self { db, media_root };
+        let journal = Self {
+            db,
+            media_root,
+            on_segment_ready: None,
+        };
         journal.recover_after_restart()?;
         Ok(journal)
+    }
+
+    /// Install a nonblocking wakeup called after a finalized object is committed.
+    pub fn set_segment_ready_callback(&mut self, callback: impl Fn() + Send + Sync + 'static) {
+        self.on_segment_ready = Some(Box::new(callback));
     }
 
     pub fn admit(
@@ -306,12 +369,23 @@ impl Journal {
             created_at,
             recording_deadline: 0,
             upload_deadline: i64::MAX,
+            pending_segments: 0,
+            confirmed_segments: 0,
+            waiting_retry_segments: 0,
+            interrupted_segments: 0,
+            last_upload_error: None,
         })
     }
 
     pub fn local_sessions(&self) -> Result<Vec<LocalSession>, JournalError> {
         let mut query = self.db.prepare(
-            "SELECT id,status,created_at,recording_deadline,upload_deadline FROM sessions ORDER BY created_at DESC LIMIT 100",
+            "SELECT s.id,s.status,s.created_at,s.recording_deadline,s.upload_deadline,
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('finalized','uploading')),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='interrupted'),
+                (SELECT e.last_error FROM local_segments e WHERE e.session_id=s.id AND e.last_error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
+             FROM sessions s ORDER BY s.created_at DESC,s.id LIMIT 100",
         )?;
         let rows = query.query_map([], |row| {
             Ok(LocalSession {
@@ -320,6 +394,54 @@ impl Journal {
                 created_at: row.get(2)?,
                 recording_deadline: row.get(3)?,
                 upload_deadline: row.get(4)?,
+                pending_segments: row.get(5)?,
+                confirmed_segments: row.get(6)?,
+                waiting_retry_segments: row.get(7)?,
+                interrupted_segments: row.get(8)?,
+                last_upload_error: row.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Return every completed session so startup can retry receipt-gated
+    /// credential cleanup after a crash between confirmation and keyring
+    /// deletion. The UI's recent-session limit must not limit cleanup.
+    pub fn completed_session_ids(&self) -> Result<Vec<String>, JournalError> {
+        let mut query = self
+            .db
+            .prepare("SELECT id FROM sessions WHERE status='completed' ORDER BY created_at,id")?;
+        let rows = query.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<Vec<String>, _>>().map_err(Into::into)
+    }
+
+    /// Return every session that may still need background synchronization.
+    /// The UI list is intentionally capped, but applying that cap to the
+    /// scheduler can permanently starve older admitted recordings.
+    pub fn active_sync_sessions(&self) -> Result<Vec<LocalSession>, JournalError> {
+        let mut query = self.db.prepare(
+            "SELECT s.id,s.status,s.created_at,s.recording_deadline,s.upload_deadline,
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('finalized','uploading')),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
+                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='interrupted'),
+                (SELECT e.last_error FROM local_segments e WHERE e.session_id=s.id AND e.last_error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
+             FROM sessions s
+             WHERE s.status IN ('admitted','recording','uploading')
+             ORDER BY s.created_at,s.id",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(LocalSession {
+                id: row.get(0)?,
+                status: row.get(1)?,
+                created_at: row.get(2)?,
+                recording_deadline: row.get(3)?,
+                upload_deadline: row.get(4)?,
+                pending_segments: row.get(5)?,
+                confirmed_segments: row.get(6)?,
+                waiting_retry_segments: row.get(7)?,
+                interrupted_segments: row.get(8)?,
+                last_upload_error: row.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -331,6 +453,21 @@ impl Journal {
                 "SELECT count(*) FROM outbox WHERE acknowledged=0",
                 [],
                 |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Aggregate upload totals across the full local journal, independent of
+    /// the UI's paginated session list.
+    pub fn upload_totals(&self) -> Result<(i64, i64), JournalError> {
+        self.db
+            .query_row(
+                "SELECT
+                    COALESCE(sum(CASE WHEN state IN ('finalized','uploading') THEN 1 ELSE 0 END),0),
+                    COALESCE(sum(CASE WHEN state IN ('confirmed','deleted') THEN 1 ELSE 0 END),0)
+                 FROM local_segments",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(Into::into)
     }
@@ -624,10 +761,14 @@ impl Journal {
             tx.commit()?;
         }
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut file_options = OpenOptions::new();
+        file_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file_options.mode(0o600);
+        }
+        let mut file = file_options.open(&temp_path)?;
         let mut sha = Sha256::new();
         let mut md5 = Md5::new();
         let mut size = 0u64;
@@ -652,6 +793,24 @@ impl Journal {
         }
         file.sync_all()?;
         drop(file);
+        // Persist the profile before the rename so that recovery retains the
+        // exact registration if the process stops between rename and commit.
+        let is_fmp4 = match identify_fmp4(&temp_path, size, content_type) {
+            Ok(is_fmp4) => is_fmp4,
+            Err(error) => {
+                self.db.execute(
+                    "UPDATE local_segments SET state='interrupted',last_error='MP4 failed fMP4-v1 validation; source bytes preserved locally',updated_at=unixepoch() WHERE object_id=?1 AND state='writing'",
+                    [object_id.to_string()],
+                )?;
+                return Err(error);
+            }
+        };
+        if is_fmp4 {
+            self.db.execute(
+                "UPDATE local_segments SET media_profile=?2 WHERE object_id=?1 AND state='writing'",
+                params![object_id.to_string(), proctoring_contracts::fmp4::PROFILE],
+            )?;
+        }
         fs::rename(&temp_path, &final_path)?;
         sync_directory(&self.media_root)?;
         let sha256 = hex::encode(sha.finalize());
@@ -662,6 +821,9 @@ impl Journal {
             params![object_id.to_string(), size as i64, sha256, content_md5],
         )?;
         tx.commit()?;
+        if let Some(notify) = &self.on_segment_ready {
+            notify();
+        }
         self.segment_registration(object_id)?
             .ok_or(JournalError::SegmentNotFound)
     }
@@ -714,13 +876,59 @@ impl Journal {
     }
 
     pub fn pending_uploads(&self, session_id: Uuid) -> Result<Vec<FinalizedSegment>, JournalError> {
+        self.pending_uploads_limit(session_id, usize::MAX)
+    }
+
+    /// Read only the next bounded upload batch. Background sync runs while a
+    /// recording is active, so a long-running or disconnected session must not
+    /// materialize its entire accumulated evidence queue in memory on every
+    /// poll.
+    pub fn pending_uploads_limit(
+        &self,
+        session_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<FinalizedSegment>, JournalError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut query = self.db.prepare(
-            "SELECT object_id FROM local_segments WHERE session_id=?1 AND state IN ('finalized','uploading') ORDER BY started_at_ms,source_id,segment_index",
+            "SELECT object_id FROM local_segments WHERE session_id=?1 AND state IN ('finalized','uploading') ORDER BY started_at_ms,source_id,segment_index LIMIT ?2",
         )?;
-        let rows = query.query_map([session_id.to_string()], |row| row.get::<_, String>(0))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = query.query_map(params![session_id.to_string(), limit], |row| {
+            row.get::<_, String>(0)
+        })?;
         rows.map(|row| {
             let id = parse_uuid(&row?)?;
             self.segment_registration(id)?
+                .ok_or(JournalError::SegmentNotFound)
+        })
+        .collect()
+    }
+
+    pub(crate) fn ready_uploads(
+        &self,
+        session_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<FinalizedSegment>, JournalError> {
+        let mut query = self.db.prepare(
+            "SELECT object_id FROM (
+                SELECT e.object_id,e.started_at_ms,e.source_id,e.segment_index,COALESCE(t.turn,0) AS turn,
+                       ROW_NUMBER() OVER (PARTITION BY e.source_id ORDER BY e.started_at_ms,e.segment_index) AS source_rank
+                FROM local_segments e
+                LEFT JOIN local_upload_source_turn t ON t.session_id=e.session_id AND t.source_id=e.source_id
+                WHERE e.session_id=?1 AND e.state='finalized' AND e.upload_retry_at<=unixepoch()
+             ) ORDER BY source_rank,turn,started_at_ms,source_id,segment_index LIMIT ?2",
+        )?;
+        let rows = query.query_map(
+            params![
+                session_id.to_string(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| {
+            self.segment_registration(parse_uuid(&row?)?)?
                 .ok_or(JournalError::SegmentNotFound)
         })
         .collect()
@@ -794,6 +1002,14 @@ impl Journal {
                 Err(JournalError::SegmentNotFinalized)
             };
         }
+        tx.execute(
+            "INSERT INTO local_upload_source_turn(session_id,source_id,turn)
+             SELECT session_id,source_id,
+                    (SELECT COALESCE(MAX(t.turn),0)+1 FROM local_upload_source_turn t WHERE t.session_id=e.session_id)
+             FROM local_segments e WHERE e.object_id=?1
+             ON CONFLICT(session_id,source_id) DO UPDATE SET turn=excluded.turn",
+            [object_id.to_string()],
+        )?;
         let attempts: u32 = tx.query_row(
             "SELECT upload_attempts FROM local_segments WHERE object_id=?1",
             [object_id.to_string()],
@@ -809,7 +1025,7 @@ impl Journal {
         error: &str,
     ) -> Result<(), JournalError> {
         let updated = self.db.execute(
-            "UPDATE local_segments SET state='finalized',last_error=?2,updated_at=unixepoch() WHERE object_id=?1 AND state='uploading'",
+            "UPDATE local_segments SET state='finalized',last_error=?2,upload_retry_at=unixepoch()+MIN(300,(1 << MIN(upload_attempts,8))+(abs(unicode(substr(object_id,1,1))) % 4)),updated_at=unixepoch() WHERE object_id=?1 AND state='uploading'",
             params![object_id.to_string(), error.chars().take(1000).collect::<String>()],
         )?;
         if updated == 0 {
@@ -1202,7 +1418,7 @@ impl Journal {
             [],
         )?;
         let mut query = self.db.prepare(
-            "SELECT object_id,relative_path,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type FROM local_segments WHERE state='writing'",
+                "SELECT object_id,relative_path,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type FROM local_segments WHERE state='writing'",
         )?;
         let rows = query
             .query_map([], |row| {
@@ -1219,10 +1435,26 @@ impl Journal {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(query);
-        for (object_id, relative_path, _, _, _, _, _, _) in rows {
+        for (object_id, relative_path, _, _, _, _, _, content_type) in rows {
             let final_path = self.safe_media_path(&relative_path)?;
             if final_path.is_file() {
                 let (size, sha, md5) = hash_file(&final_path)?;
+                let is_fmp4 = match identify_fmp4(&final_path, size, &content_type) {
+                    Ok(is_fmp4) => is_fmp4,
+                    Err(_) => {
+                        self.db.execute(
+                            "UPDATE local_segments SET state='interrupted',last_error='recovered MP4 failed fMP4-v1 validation; source bytes preserved locally',updated_at=unixepoch() WHERE object_id=?1 AND state='writing'",
+                            [&object_id],
+                        )?;
+                        continue;
+                    }
+                };
+                if is_fmp4 {
+                    self.db.execute(
+                        "UPDATE local_segments SET media_profile=?2 WHERE object_id=?1 AND state='writing'",
+                        params![object_id, proctoring_contracts::fmp4::PROFILE],
+                    )?;
+                }
                 self.db.execute(
                     "UPDATE local_segments SET size_bytes=?2,sha256=?3,content_md5=?4,state='finalized',last_error=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state='writing'",
                     params![object_id, size as i64, sha, md5],
@@ -1275,7 +1507,7 @@ impl Journal {
         let row = self
             .db
             .query_row(
-                "SELECT session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,size_bytes,sha256,content_md5,relative_path FROM local_segments WHERE object_id=?1 AND state IN ('finalized','uploading','confirmed','deleted')",
+                "SELECT session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,size_bytes,sha256,content_md5,relative_path,media_profile FROM local_segments WHERE object_id=?1 AND state IN ('finalized','uploading','confirmed','deleted')",
                 [object_id.to_string()],
                 |row| {
                     Ok((
@@ -1289,12 +1521,25 @@ impl Journal {
                         row.get::<_, Option<String>>(7)?,
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, String>(9)?,
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
             .optional()?;
         row.map(
-            |(session_id, source_id, index, start, end, mime, size, sha, md5, relative)| {
+            |(
+                session_id,
+                source_id,
+                index,
+                start,
+                end,
+                mime,
+                size,
+                sha,
+                md5,
+                relative,
+                media_profile,
+            )| {
                 let registration = EvidenceRegistration {
                     object_id,
                     source_id,
@@ -1303,6 +1548,7 @@ impl Journal {
                     ended_at_ms: end,
                     size_bytes: size.unwrap_or_default() as u64,
                     content_type: mime,
+                    media_profile,
                     sha256: sha.unwrap_or_default(),
                     content_md5: md5.unwrap_or_default(),
                 };
@@ -1327,6 +1573,24 @@ fn ensure_session_open(db: &Connection, session_id: Uuid) -> Result<(), JournalE
         return Err(JournalError::SessionFinalizing);
     }
     Ok(())
+}
+
+fn identify_fmp4(path: &Path, size: u64, content_type: &str) -> Result<bool, JournalError> {
+    use proctoring_contracts::fmp4::{self, TrackKind};
+    let kind = match content_type {
+        "video/mp4" => TrackKind::Video,
+        "audio/mp4" => TrackKind::Audio,
+        _ => return Ok(false),
+    };
+    if size > fmp4::MAX_OBJECT_BYTES as u64 {
+        return Err(JournalError::InvalidFmp4);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(fmp4::MAX_OBJECT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    fmp4::validate(&bytes, kind).map_err(|_| JournalError::InvalidFmp4)?;
+    Ok(true)
 }
 
 fn validate_segment_metadata(
@@ -1422,6 +1686,44 @@ fn sync_directory(path: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_private_directory(path: &Path) -> Result<(), JournalError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_private_directory(_path: &Path) -> Result<(), JournalError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_private_database(path: &Path) -> Result<(), JournalError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(JournalError::InvalidMetadata(
+            "database path must not be a symlink",
+        ));
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_database(_path: &Path) -> Result<(), JournalError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +1789,91 @@ mod tests {
         assert_eq!(sessions[0].upload_deadline, 200);
     }
 
+    #[test]
+    fn background_sync_candidates_are_not_limited_to_the_newest_hundred_sessions() {
+        let dir = TempDir::new();
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let session_ids = (0..105).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        for session_id in &session_ids {
+            admit(&mut journal, *session_id);
+        }
+        journal
+            .db
+            .execute(
+                "UPDATE sessions SET created_at=1 WHERE id=?1",
+                [session_ids[0].to_string()],
+            )
+            .unwrap();
+        let old_object = Uuid::new_v4();
+        finalize(&mut journal, session_ids[0], old_object);
+
+        let ui_sessions = journal.local_sessions().unwrap();
+        assert_eq!(ui_sessions.len(), 100);
+        assert!(
+            !ui_sessions
+                .iter()
+                .any(|session| session.id == session_ids[0].to_string())
+        );
+        assert_eq!(journal.upload_totals().unwrap(), (1, 0));
+
+        let sync_sessions = journal.active_sync_sessions().unwrap();
+        assert_eq!(sync_sessions.len(), 105);
+        assert!(
+            sync_sessions
+                .iter()
+                .any(|session| session.id == session_ids[0].to_string())
+        );
+    }
+
+    #[test]
+    fn completed_session_cleanup_candidates_include_sessions_outside_the_ui_limit() {
+        let dir = TempDir::new();
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let session_ids = (0..105).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        for session_id in &session_ids {
+            admit(&mut journal, *session_id);
+        }
+        journal
+            .db
+            .execute(
+                "UPDATE sessions SET status='completed',created_at=1 WHERE id=?1",
+                [session_ids[0].to_string()],
+            )
+            .unwrap();
+
+        assert_eq!(journal.local_sessions().unwrap().len(), 100);
+        assert_eq!(
+            journal.completed_session_ids().unwrap(),
+            vec![session_ids[0].to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_database_and_evidence_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        assert_eq!(
+            fs::metadata(dir.db()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dir.media()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let session_id = Uuid::new_v4();
+        let object_id = Uuid::new_v4();
+        admit(&mut journal, session_id);
+        let segment = finalize(&mut journal, session_id, object_id);
+        assert_eq!(
+            fs::metadata(segment.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     fn finalize(journal: &mut Journal, session_id: Uuid, object_id: Uuid) -> FinalizedSegment {
         journal
             .finalize_segment(
@@ -1497,9 +1884,45 @@ mod tests {
                 1_000,
                 31_000,
                 "video/mp4",
-                Cursor::new(b"synthetic media bytes".to_vec()),
+                Cursor::new(video_fmp4_fixture().to_vec()),
             )
             .unwrap()
+    }
+
+    fn video_fmp4_fixture() -> &'static [u8] {
+        include_bytes!("../../contracts/tests/fixtures/fmp4-video.mp4")
+    }
+
+    #[test]
+    fn malformed_mp4_is_preserved_but_never_finalized_for_upload() {
+        let temp = TempDir::new();
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let mut journal = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
+        admit(&mut journal, session);
+
+        assert!(matches!(
+            journal.finalize_segment(
+                session,
+                object,
+                "display:1",
+                0,
+                1_000,
+                2_000,
+                "video/mp4",
+                Cursor::new(b"not an MP4"),
+            ),
+            Err(JournalError::InvalidFmp4)
+        ));
+        assert_eq!(
+            journal.segment_receipt(object).unwrap().state,
+            "interrupted"
+        );
+        assert!(journal.pending_uploads(session).unwrap().is_empty());
+        assert_eq!(
+            fs::read(temp.media().join(format!(".{object}.part"))).unwrap(),
+            b"not an MP4"
+        );
     }
 
     fn verified_receipt(segment: &FinalizedSegment) -> EvidenceReceipt {
@@ -1541,13 +1964,13 @@ mod tests {
         let saved = finalize(&mut journal, session, object);
         assert_eq!(
             saved.registration.size_bytes,
-            b"synthetic media bytes".len() as u64
+            video_fmp4_fixture().len() as u64
         );
         assert_eq!(
             saved.registration.sha256,
-            hex::encode(Sha256::digest(b"synthetic media bytes"))
+            hex::encode(Sha256::digest(video_fmp4_fixture()))
         );
-        assert_eq!(fs::read(&saved.path).unwrap(), b"synthetic media bytes");
+        assert_eq!(fs::read(&saved.path).unwrap(), video_fmp4_fixture());
         assert_eq!(journal.session_segments(session).unwrap().len(), 1);
         assert!(journal.session_segments(session).unwrap()[0].path.exists());
         journal.mark_upload_started(object).unwrap();
@@ -1560,6 +1983,101 @@ mod tests {
         );
         assert_eq!(recovered.pending_uploads(session).unwrap().len(), 1);
         assert!(saved.path.exists());
+    }
+
+    #[test]
+    fn scheduled_upload_rotates_sources_and_skips_deferred_work() {
+        let temp = TempDir::new();
+        let mut journal = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
+        let session = Uuid::new_v4();
+        journal.admit(session, 1_000, 2_000).unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        for (id, source, index, start) in [
+            (first, "display:1", 0, 1),
+            (second, "display:1", 1, 31),
+            (other, "display:2", 0, 61),
+        ] {
+            journal
+                .finalize_segment(
+                    session,
+                    id,
+                    source,
+                    index,
+                    start,
+                    start + 30,
+                    "application/octet-stream",
+                    Cursor::new(b"old format fixture"),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            journal.ready_uploads(session, 1).unwrap()[0]
+                .registration
+                .object_id,
+            first
+        );
+        journal.mark_upload_started(first).unwrap();
+        journal.record_upload_failure(first, "test error").unwrap();
+        assert_eq!(
+            journal.ready_uploads(session, 1).unwrap()[0]
+                .registration
+                .object_id,
+            other
+        );
+        journal.mark_upload_started(other).unwrap();
+        assert_eq!(
+            journal.ready_uploads(session, 1).unwrap()[0]
+                .registration
+                .object_id,
+            second
+        );
+        assert_eq!(
+            journal.local_sessions().unwrap()[0].waiting_retry_segments,
+            1
+        );
+    }
+
+    #[test]
+    fn bounded_pending_upload_query_returns_only_the_next_ordered_page() {
+        let temp = TempDir::new();
+        let session = Uuid::new_v4();
+        let mut journal = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
+        admit(&mut journal, session);
+
+        let mut objects = Vec::new();
+        for index in 0..4 {
+            let object = Uuid::new_v4();
+            journal
+                .finalize_segment(
+                    session,
+                    object,
+                    "camera:1",
+                    index,
+                    1_000 + index as i64 * 30_000,
+                    31_000 + index as i64 * 30_000,
+                    "application/octet-stream",
+                    Cursor::new(vec![index as u8 + 1]),
+                )
+                .unwrap();
+            objects.push(object);
+        }
+
+        let page = journal.pending_uploads_limit(session, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(
+            page.iter()
+                .map(|segment| segment.registration.object_id)
+                .collect::<Vec<_>>(),
+            objects[..2]
+        );
+        assert!(
+            journal
+                .pending_uploads_limit(session, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1584,7 +2102,7 @@ mod tests {
             .unwrap();
         assert_eq!(retry.registration.sha256, first.registration.sha256);
         assert_eq!(retry.path, first.path);
-        assert_eq!(fs::read(retry.path).unwrap(), b"synthetic media bytes");
+        assert_eq!(fs::read(retry.path).unwrap(), video_fmp4_fixture());
     }
 
     #[test]
@@ -1595,7 +2113,7 @@ mod tests {
         let mut journal = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
         admit(&mut journal, session);
         journal.db.execute(
-            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',0,1000,2000,'video/mp4',?3,'interrupted')",
+            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',0,1000,2000,'application/octet-stream',?3,'interrupted')",
             params![object.to_string(), session.to_string(), format!("{object}.segment")],
         ).unwrap();
         fs::write(
@@ -1612,7 +2130,7 @@ mod tests {
                 0,
                 1_000,
                 2_000,
-                "video/mp4",
+                "application/octet-stream",
                 Cursor::new(b"recovered complete external source".to_vec()),
             )
             .unwrap();
@@ -1633,13 +2151,13 @@ mod tests {
         let mut journal = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
         admit(&mut journal, session);
         journal.db.execute(
-            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',0,1,2,'video/mp4',?3,'writing')",
+            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',0,1,2,'application/octet-stream',?3,'writing')",
             params![object.to_string(), session.to_string(), format!("{object}.segment")],
         ).unwrap();
-        fs::write(journal.final_path(object), b"renamed-before-db-commit").unwrap();
+        fs::write(journal.final_path(object), video_fmp4_fixture()).unwrap();
         let partial = Uuid::new_v4();
         journal.db.execute(
-            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',1,2,3,'video/mp4',?3,'writing')",
+            "INSERT INTO local_segments(object_id,session_id,source_id,segment_index,started_at_ms,ended_at_ms,content_type,relative_path,state) VALUES(?1,?2,'display:1',1,2,3,'application/octet-stream',?3,'writing')",
             params![partial.to_string(), session.to_string(), format!("{partial}.segment")],
         ).unwrap();
         let partial_path = journal.media_root.join(format!(".{partial}.part"));

@@ -10,8 +10,78 @@ from uuid import UUID
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel
 
 
+class ChangeEvent(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    cursor: int = Field(
+        ...,
+        description='Globally monotonic durable outbox cursor within the collection feed',
+        ge=1,
+    )
+    session_id: UUID
+    revision: int = Field(
+        ..., description='Monotonic revision for this session aggregate', ge=1
+    )
+    event_type: str = Field(..., max_length=96, min_length=1)
+    payload: dict[str, Any] = Field(
+        ...,
+        description='Event-specific versioned payload; consumers must tolerate unknown fields and event types. review.annotation.created includes annotation_id, annotation_sequence, at_ms, nullable ended_at_ms, and actor.',
+    )
+
+
+class ChangePage(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    collection_id: UUID
+    items: list[ChangeEvent]
+    next_cursor: int = Field(
+        ...,
+        description='Highest cursor scanned for this collection; persist only after the projection transaction commits',
+        ge=0,
+    )
+
+
+class MediaProfile(Enum):
+    fmp4_v1 = 'fmp4-v1'
+
+
 class AllowedOperation(RootModel[str]):
     root: str = Field(..., max_length=128, min_length=1)
+
+
+class LiveMediaSource(Enum):
+    screen_share = 'screen_share'
+    microphone = 'microphone'
+    camera = 'camera'
+    system_audio = 'system_audio'
+
+
+class LiveMediaPolicy(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    version: int = Field(..., ge=1, le=2147483647)
+    allowed_sources: list[LiveMediaSource] = Field(..., max_length=4, min_length=1)
+
+
+class LiveMediaConsentRequest(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    source: LiveMediaSource
+    policy_version: int = Field(..., ge=1, le=2147483647)
+
+
+class LiveMediaConsentReceipt(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    session_id: UUID
+    source: LiveMediaSource
+    policy_version: int = Field(..., ge=1, le=2147483647)
+    accepted_at_ms: int = Field(..., ge=1)
 
 
 class ExecutableName(RootModel[str]):
@@ -50,6 +120,10 @@ class EvidenceRegistration(BaseModel):
     ended_at_ms: int = Field(..., ge=1)
     size_bytes: int = Field(..., ge=1, le=5368709120)
     content_type: ContentType
+    media_profile: MediaProfile | None = Field(
+        None,
+        description='When set, registration must describe one fMP4 object no larger than 64 MiB and no longer than 30000 ms. Omitted for legacy MP4 clients.',
+    )
     sha256: str = Field(..., pattern='^[0-9a-f]{64}$')
     content_md5: str
 
@@ -123,6 +197,7 @@ class MultipartPart(BaseModel):
 
 class State2(Enum):
     active = 'active'
+    completing = 'completing'
     completed = 'completed'
 
 
@@ -157,10 +232,21 @@ class Role(Enum):
     publisher = 'publisher'
 
 
+class PublishSource(Enum):
+    camera = 'camera'
+    microphone = 'microphone'
+    screen_share = 'screen_share'
+    screen_share_audio = 'screen_share_audio'
+
+
 class LiveLeaseGrant(BaseModel):
     lease_id: UUID
     session_id: UUID
     role: Role
+    publish_sources: list[PublishSource] = Field(
+        ...,
+        description='LiveKit track sources authorized by this grant; empty for viewers.',
+    )
     room: str
     participant_identity: str
     livekit_url: AnyUrl
@@ -230,6 +316,11 @@ class ReviewAnnotationCreate(BaseModel):
         ..., description='Client-generated key reused for retries'
     )
     at_ms: int = Field(..., ge=0)
+    ended_at_ms: int | None = Field(
+        None,
+        description='Inclusive end of the highlighted interval; must be greater than or equal to at_ms and within the session timeline',
+        ge=0,
+    )
     text: str = Field(..., max_length=2000, min_length=1)
 
 
@@ -238,6 +329,9 @@ class ReviewAnnotation(BaseModel):
     session_id: UUID
     sequence: int = Field(..., ge=1)
     at_ms: int = Field(..., ge=0)
+    ended_at_ms: int | None = Field(
+        None, description='Inclusive end of the highlighted interval', ge=0
+    )
     text: str
     created_at: int = Field(..., description='Unix timestamp in seconds')
 
@@ -392,13 +486,18 @@ class PlaybackItem(BaseModel):
     ended_at_ms: int = Field(..., ge=1)
     size_bytes: int = Field(..., ge=1)
     content_type: str
+    media_profile: MediaProfile | None = None
     sha256: str = Field(..., pattern='^[0-9a-f]{64}$')
     integrity_verification: EvidenceIntegrityVerification
     media_validation_status: MediaValidationStatus2
-    url: AnyUrl = Field(
-        ..., description='Presigned object GET URL; never persists beyond expires_at'
+    url: AnyUrl | None = Field(
+        None,
+        description='Presigned object GET URL; present only after media validation succeeds',
     )
-    expires_at: int = Field(..., description='Unix timestamp in seconds')
+    expires_at: int | None = Field(
+        None,
+        description='Unix timestamp in seconds; present only with a signed playback URL',
+    )
 
 
 class PlaybackPage(BaseModel):
@@ -419,7 +518,11 @@ class RetentionStatus(BaseModel):
 
 
 class AuditEvent(BaseModel):
-    cursor: int = Field(..., ge=1)
+    cursor: int = Field(
+        ...,
+        description='Durable cursor ordered within this session; advance only after processing the page transaction',
+        ge=1,
+    )
     session_id: UUID
     actor_subject: str
     action: str
@@ -429,7 +532,11 @@ class AuditEvent(BaseModel):
 
 class AuditPage(BaseModel):
     items: list[AuditEvent]
-    next_cursor: int = Field(..., ge=0)
+    next_cursor: int = Field(
+        ...,
+        description='Highest audit cursor returned for this session; persist only after processing the page transaction',
+        ge=0,
+    )
 
 
 class ProcessRiskPolicy(BaseModel):
@@ -465,6 +572,10 @@ class SessionCapabilities(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
+    media_profile: MediaProfile | None = Field(
+        None,
+        description='The recording media profile requested and acknowledged by the capability response',
+    )
     session_id: UUID
     allowed_operations: list[AllowedOperation] = Field(
         ...,
@@ -479,3 +590,4 @@ class SessionCapabilities(BaseModel):
         ...,
         description='Host-issued policy for this admitted participant; null means process-risk sampling is not authorized or configured.',
     )
+    live_media_policy: LiveMediaPolicy

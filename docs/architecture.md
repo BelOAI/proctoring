@@ -44,6 +44,9 @@ matrix.
    WebSocket endpoint polls that outbox and sends best-effort change pages;
    consumers resume through `/changes` after reconnect and must tolerate
    duplicate delivery.
+   The `review.annotation.created` event carries both `at_ms` and optional
+   `ended_at_ms`, so host projections preserve whether a human note is a point
+   or an interval annotation.
 
 ## Data and recovery rules
 
@@ -53,7 +56,11 @@ matrix.
   admission uses PKCE/keyring state; background sync runs in a blocking worker.
 - The `proctoring_client_core::upload::upload_pending` API is synchronous and
   runs network work on up to two scoped worker threads. Tauri invokes it from a
-  blocking worker and releases the SQLite lock during network calls.
+  blocking worker and releases the SQLite lock during network calls. All media
+  transfer entry points share one FIFO two-slot limiter, and the journal only
+  claims the batch about to be dispatched so waiting work remains retryable.
+  A slot is released between network attempts while exponential retry backoff
+  is persisted in the journal.
 - Admission requires a caller-persisted idempotency key. A retry returns the
   same session ID and credential; reuse for a different entitlement is
   rejected. Server event sequences are monotonic within a session.

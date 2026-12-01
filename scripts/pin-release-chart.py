@@ -27,6 +27,7 @@ def main() -> None:
         f"  repository: ghcr.io/{owner}/proctoring-server\n"
         '  tag: ""\n'
         f'  digest: "{digest}"\n'
+        "  requireDigest: true\n"
         "  pullPolicy: IfNotPresent\n"
     )
     updated, count = re.subn(r"(?ms)^image:\n.*?(?=^[^ \n]|\Z)", image_block, source, count=1)

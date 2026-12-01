@@ -54,6 +54,8 @@ pub(crate) struct PublisherGrant {
     pub(crate) lease_id: Uuid,
     pub(crate) session_id: Uuid,
     pub(crate) role: String,
+    #[serde(default)]
+    pub(crate) publish_sources: Vec<String>,
     pub(crate) room: String,
     pub(crate) livekit_url: String,
     #[serde(deserialize_with = "deserialize_livekit_token")]
@@ -179,6 +181,77 @@ pub(crate) async fn request_publisher_grant(
     let grant = publisher_request(session_id, lease_id, credential.as_str(), renew).await?;
     validate_grant(&grant, session_id, lease_id)?;
     Ok(grant)
+}
+
+pub(crate) async fn record_microphone_consent(
+    session_id: Uuid,
+    policy_version: u32,
+) -> Result<(), String> {
+    consent_request(session_id, "microphone", Some(policy_version)).await
+}
+
+pub(crate) async fn revoke_microphone_consent(session_id: Uuid) -> Result<(), String> {
+    consent_request(session_id, "microphone", None).await
+}
+
+pub(crate) async fn record_camera_consent(
+    session_id: Uuid,
+    policy_version: u32,
+) -> Result<(), String> {
+    consent_request(session_id, "camera", Some(policy_version)).await
+}
+
+pub(crate) async fn revoke_camera_consent(session_id: Uuid) -> Result<(), String> {
+    consent_request(session_id, "camera", None).await
+}
+
+pub(crate) async fn record_system_audio_consent(
+    session_id: Uuid,
+    policy_version: u32,
+) -> Result<(), String> {
+    consent_request(session_id, "system_audio", Some(policy_version)).await
+}
+
+pub(crate) async fn revoke_system_audio_consent(session_id: Uuid) -> Result<(), String> {
+    consent_request(session_id, "system_audio", None).await
+}
+
+async fn consent_request(
+    session_id: Uuid,
+    source: &'static str,
+    policy_version: Option<u32>,
+) -> Result<(), String> {
+    let credential = auth::read_session_credential(session_id)?;
+    let base = api_base()?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize the live-media consent client.".to_owned())?;
+    let response = if let Some(policy_version) = policy_version {
+        client
+            .post(format!("{base}/sessions/{session_id}/live-view/consents"))
+            .bearer_auth(credential.as_str())
+            .json(&serde_json::json!({ "source": source, "policy_version": policy_version }))
+            .send()
+            .await
+    } else {
+        client
+            .delete(format!(
+                "{base}/sessions/{session_id}/live-view/consents/{source}"
+            ))
+            .bearer_auth(credential.as_str())
+            .send()
+            .await
+    }
+    .map_err(|_| "Could not reach the live-media consent endpoint.".to_owned())?;
+    if response.status().is_success() {
+        Ok(())
+    } else if policy_version.is_some() {
+        Err("The host policy does not authorize this live-media source for this session.".into())
+    } else {
+        Err("The server could not clear live-media consent for this session.".into())
+    }
 }
 
 pub(crate) async fn release_publisher_lease(

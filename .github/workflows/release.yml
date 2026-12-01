@@ -68,6 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install native analysis build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
       - name: Check server and contract
         run: |
           cargo test --locked --workspace
@@ -78,7 +82,7 @@ jobs:
           helm lint deploy/chart
           helm template proctoring deploy/chart --set image.repository=example/proctoring-server --set image.tag=release-check >/dev/null
 
-      - name: Package SDKs, contract, and native sources
+      - name: Package SDKs, contract, and desktop toolkit
         env:
           VERSION: ${{ steps.version.outputs.version }}
         shell: bash
@@ -122,12 +126,24 @@ jobs:
           lock_path.write_text(lock_updated)
           PY
           uv build --directory sdks/python --out-dir dist
-          tar -czf "dist/proctoring-native-sources-$VERSION.tar.gz" \
-            --exclude='*/target' --exclude='*/.build' --exclude='*/node_modules' \
-            --exclude='*/dist' --exclude='*/.venv' --exclude='*/__pycache__' \
-            desktop/native desktop/src-tauri desktop/src desktop/package.json desktop/package-lock.json
           tar -czf "dist/proctoring-rust-sources-$VERSION.tar.gz" \
             Cargo.toml Cargo.lock crates services
+          python scripts/package-rust-libraries.py \
+            "$VERSION" "$GITHUB_SHA" dist
+          bundle_check="$RUNNER_TEMP/proctoring-rust-libraries-check"
+          mkdir -p "$bundle_check"
+          tar -xzf "dist/proctoring-rust-libraries-$VERSION.tar.gz" -C "$bundle_check"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo test --offline --manifest-path \
+              "$bundle_check/proctoring-rust-libraries/Cargo.toml"
+          python scripts/package-desktop-toolkit.py \
+            "$VERSION" "$GITHUB_SHA" dist
+          desktop_check="$RUNNER_TEMP/proctoring-desktop-toolkit-check"
+          mkdir -p "$desktop_check"
+          tar -xzf "dist/proctoring-desktop-toolkit-$VERSION.tar.gz" -C "$desktop_check"
+          python3 \
+            "$desktop_check/proctoring-desktop-toolkit/scripts/verify_desktop_toolkit.py" \
+            "$desktop_check/proctoring-desktop-toolkit"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -157,6 +173,27 @@ jobs:
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
 
+      - name: Publish Platform entitlement API image
+        id: platform_image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/platform-entitlements/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements:${{ github.sha }}
+          provenance: true
+          sbom: true
+
+      - name: Attest Platform entitlement API image digest
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-platform-entitlements
+          subject-digest: ${{ steps.platform_image.outputs.digest }}
+          push-to-registry: true
+
       - name: Package chart pinned to the published image digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -172,6 +209,10 @@ jobs:
           CHART_DIR="$chart_dir" helm lint "$chart_dir"
           CHART_DIR="$chart_dir" helm package "$chart_dir" --version "$VERSION" --app-version "$VERSION" --destination dist
           helm template proctoring "dist/proctoring-$VERSION.tgz" | grep -F "image: ghcr.io/${OWNER,,}/proctoring-server@$IMAGE_DIGEST"
+          if helm template proctoring "dist/proctoring-$VERSION.tgz" --set image.digest='' >/dev/null 2>&1; then
+            echo "Packaged release chart accepted an empty image digest" >&2
+            exit 1
+          fi
 
       - name: Publish OCI chart
         id: chart
@@ -193,24 +234,34 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM_IMAGE_DIGEST: ${{ steps.platform_image.outputs.digest }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os
+          import hashlib, json, os
           from pathlib import Path
 
           version = os.environ["VERSION"]
           owner = os.environ["GITHUB_REPOSITORY"].split("/", 1)[0].lower()
           digest = os.environ["IMAGE_DIGEST"]
+          platform_digest = os.environ["PLATFORM_IMAGE_DIGEST"]
           chart_digest = os.environ["CHART_DIGEST"]
+          rust_libraries = Path(f"dist/proctoring-rust-libraries-{version}.tar.gz")
+          desktop_toolkit = Path(f"dist/proctoring-desktop-toolkit-{version}.tar.gz")
           image = f"ghcr.io/{owner}/proctoring-server"
           compatibility = {
               "version": version,
               "api": "/v1",
               "openapi": "openapi.yaml",
               "server": {"version": version, "image": image, "digest": digest},
+              "platform_entitlements": {
+                  "version": version,
+                  "image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
+                  "digest": platform_digest,
+                  "role": "trusted Hydra consent entitlement preparation; requires the host eligibility and season-retention projector",
+              },
               "chart": {
                   "version": version,
                   "oci": f"oci://ghcr.io/{owner}/charts/proctoring",
@@ -221,10 +272,28 @@ jobs:
                   "python": f"beloai-proctoring-sdk=={version}",
                   "react-review": f"@beloai/proctoring-review@{version}",
               },
+              "rust_libraries": {
+                "status": "versioned-source-bundle",
+                "version": version,
+                "artifact": rust_libraries.name,
+                "sha256": hashlib.sha256(rust_libraries.read_bytes()).hexdigest(),
+                "source_commit": os.environ["GITHUB_SHA"],
+                "packages": [
+                  "proctoring-contracts",
+                  "proctoring-client-core",
+                  "proctoring-entitlements",
+                  "proctoring-analysis-runtime",
+                ],
+                "consumption": "Extract outside the host repository and depend on its exact-version crate paths; keep the host Cargo.lock for third-party dependencies.",
+              },
               "desktop": {
                   "status": "source-only",
                   "packaged_client": False,
-                  "native_sources": "proctoring-native-sources-" + version + ".tar.gz",
+                  "toolkit_artifact": desktop_toolkit.name,
+                  "toolkit_sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
+                  "toolkit_version": version,
+                  "source_commit": os.environ["GITHUB_SHA"],
+                  "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
                   "reason": "Native capture source is integrated on selected platforms, but packaged client and OS parity qualification have not passed.",
               },
               "models": {
@@ -234,7 +303,7 @@ jobs:
               },
               "analysis_worker": {
                   "status": "source-only",
-                  "reason": "Requires an externally issued analyzer/reviewer/retention token and approved local FFmpeg, ffprobe, whisper.cpp runtime, and model; end-to-end analysis is not qualified.",
+                  "reason": "Requires scoped analyzer/reviewer/retention credentials, compatible native libav libraries, and approved model artifacts. Whisper uses the pinned native library API. End-to-end analysis remains unqualified.",
               },
           }
           Path("dist/compatibility.json").write_text(json.dumps(compatibility, indent=2) + "\n")
@@ -243,8 +312,14 @@ jobs:
               "source_commit": os.environ["GITHUB_SHA"],
               "container_image": image,
               "container_digest": digest,
+              "platform_entitlements_image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
+              "platform_entitlements_digest": platform_digest,
               "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
               "chart_digest": chart_digest,
+              "desktop_toolkit": {
+                  "artifact": desktop_toolkit.name,
+                  "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
+              },
           }
           Path("dist/build-manifest.json").write_text(json.dumps(build, indent=2) + "\n")
           PY

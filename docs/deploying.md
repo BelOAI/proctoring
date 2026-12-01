@@ -65,6 +65,13 @@ helm upgrade --install proctoring oci://ghcr.io/beloai/charts/proctoring \
   --wait --timeout 10m
 ```
 
+Published chart packages are staged with `image.requireDigest: true`. Helm
+rendering fails if a deployment values file clears the pinned SHA-256 image
+digest, so an environment override cannot silently fall back to a mutable tag.
+The source chart keeps `requireDigest: false` for local rendering and
+development installs; production deployments should use the published OCI
+package.
+
 Database migrations run during server startup. Keep migrations additive while
 old and new replicas overlap, and verify that compatibility window in staging
 before rollout. Helm rollback changes the workload/chart; it does not undo
@@ -110,7 +117,9 @@ The exporter reports HTTP count/latency using matched route templates (never
 session IDs), API semaphore acquisition latency and overload count, SQLx pool
 size/idle counts and a periodic two-second connection acquisition probe,
 change-feed page delivery age, successful evidence-completion calls, newly
-accepted capture gap/unavailable events, and LiveKit publisher lease grants.
+accepted capture gap/unavailable events, oldest server-registered uploads not
+yet confirmed in storage, oldest stored objects awaiting media validation, and
+LiveKit publisher lease grants.
 Lease-grant latency is measured after host entitlement validation and excludes
 LiveKit connection and first-frame delivery; use the live-view qualifier for
 those client-observed stages.
@@ -122,10 +131,14 @@ unhealthy after a query failure or when no successful sample has arrived for 45
 seconds. The sample-age gauge reports `-1` until the first successful query.
 Capture coverage counters use only fixed `gap` and `unavailable` labels and
 reset when a process restarts. Pool probe health is sampled every 15 seconds.
-The outbox has no global consumer acknowledgment, so page delivery age is not a
-projection backlog metric. Pool probe latency is not a per-query pool-wait
-histogram. Use database and host-projection telemetry to qualify those separate
-concerns.
+Upload and validation queue-age gauges use `-1` when their queue is empty or has
+not yet been sampled. Their shared health gauge turns unhealthy after a query
+failure or when no successful sample has arrived for 45 seconds. These server
+ages do not measure the participant desktop's local SQLite upload queue; that
+queue age must be observed by the branded client host. The outbox has no global
+consumer acknowledgment, so page delivery age is not a projection backlog
+metric. Pool probe latency is not a per-query pool-wait histogram. Use database
+and host-projection telemetry to qualify those separate concerns.
 
 ## Rollout
 

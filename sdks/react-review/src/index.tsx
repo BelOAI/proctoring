@@ -1,14 +1,19 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type SyntheticEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type SyntheticEvent } from "react";
+import { analysisResultsToItems, type ReviewFinding, type ReviewTranscript } from "./analysis-review.js";
+import { adjacentReviewItem, clipTimeSeconds, clipTimelineInterval, filterReviewItems, normalizeTimelineInterval, playableSegmentAt, timelinePositionToMs } from "./review-interactions.js";
 import { technicalEventsToItems, type ReviewTechnicalEvent } from "./technical-events.js";
+export { analysisResultsToItems } from "./analysis-review.js";
+export type { ReviewFinding, ReviewTranscript } from "./analysis-review.js";
 export { technicalEventsToItems } from "./technical-events.js";
 export type { ReviewTechnicalEvent } from "./technical-events.js";
 import "./style.css";
 
 export type ReviewSegment = {
   id: string;
-  url: string;
+  url?: string | null;
   startedAtMs: number;
   endedAtMs: number;
+  mediaProfile?: "fmp4-v1";
   mediaValidationStatus?: "pending" | "valid" | "invalid" | "unavailable";
   integrityVerification?: EvidenceIntegrityVerification;
 };
@@ -24,8 +29,9 @@ export type PlaybackObject = {
   source_id: string;
   started_at_ms: number;
   ended_at_ms: number;
-  url: string;
+  url?: string | null;
   content_type: string;
+  media_profile?: "fmp4-v1";
   media_validation_status: "pending" | "valid" | "invalid" | "unavailable";
   integrity_verification: EvidenceIntegrityVerification;
 };
@@ -48,28 +54,6 @@ export type ReviewItem = {
   status?: string;
   provenance?: string;
 };
-export type ReviewTranscript = {
-  transcript_id: string;
-  source_id: string;
-  started_at_ms: number;
-  ended_at_ms: number;
-  text: string;
-  language?: string | null;
-  status: "complete" | "partial" | "unavailable" | "failed";
-  provenance: { component_id: string; component_version: string; model_id?: string | null; model_version?: string | null };
-};
-export type ReviewFinding = {
-  finding_id: string;
-  source_id: string;
-  started_at_ms: number;
-  ended_at_ms: number;
-  finding_type?: string | null;
-  severity?: "info" | "low" | "medium" | "high" | "critical" | null;
-  summary: string;
-  details: unknown;
-  status: "detected" | "not_detected" | "unavailable" | "failed";
-  provenance: { component_id: string; component_version: string; model_id?: string | null; model_version?: string | null };
-};
 export type ReviewWorkspaceProps = {
   durationMs: number;
   sources: ReviewSource[];
@@ -79,7 +63,7 @@ export type ReviewWorkspaceProps = {
   findings?: ReviewFinding[];
   /** Allowlisted capture/analysis telemetry; displayed apart from human notes. */
   technicalEvents?: ReviewTechnicalEvent[];
-  onCreateNote?: (atMs: number, text: string, annotationId: string) => Promise<void> | void;
+  onCreateNote?: (atMs: number, text: string, annotationId: string, endedAtMs?: number) => Promise<void> | void;
 };
 
 const safeDuration = (ms: number) => Number.isFinite(ms) ? Math.max(0, ms) : 0;
@@ -112,6 +96,7 @@ export function groupPlaybackObjects(objects: PlaybackObject[], coverage: Review
       url: object.url,
       startedAtMs: object.started_at_ms,
       endedAtMs: object.ended_at_ms,
+      mediaProfile: object.media_profile,
       mediaValidationStatus: object.media_validation_status,
       integrityVerification: object.integrity_verification,
     });
@@ -124,33 +109,6 @@ export function groupPlaybackObjects(objects: PlaybackObject[], coverage: Review
     segments: segments.sort((a, b) => a.startedAtMs - b.startedAtMs),
     coverage: ranges.get(id) ?? [],
   }));
-}
-
-/** Convert machine results to review entries without presenting them as human conclusions. */
-export function analysisResultsToItems(transcripts: ReviewTranscript[] = [], findings: ReviewFinding[] = []): ReviewItem[] {
-  const transcriptItems: ReviewItem[] = transcripts.map(item => ({
-    id: `transcript:${item.transcript_id}`,
-    atMs: item.started_at_ms,
-    endMs: item.ended_at_ms,
-    type: "transcript",
-    title: (item.status === "complete" || item.status === "partial") && item.text.trim() ? item.text : `Transcript ${item.status}`,
-    detail: [item.status, item.language, `${item.provenance.component_id} ${item.provenance.component_version}`, item.provenance.model_id && item.provenance.model_version ? `${item.provenance.model_id} ${item.provenance.model_version}` : undefined].filter(Boolean).join(" · "),
-    sourceId: item.source_id,
-    status: item.status,
-    provenance: `${item.provenance.component_id} ${item.provenance.component_version}`,
-  }));
-  const findingItems: ReviewItem[] = findings.map(item => ({
-    id: `finding:${item.finding_id}`,
-    atMs: item.started_at_ms,
-    endMs: item.ended_at_ms,
-    type: "finding",
-    title: item.summary,
-    detail: [item.status, item.finding_type, item.severity, `${item.provenance.component_id} ${item.provenance.component_version}`, item.provenance.model_id && item.provenance.model_version ? `${item.provenance.model_id} ${item.provenance.model_version}` : undefined].filter(Boolean).join(" · "),
-    sourceId: item.source_id,
-    status: item.status,
-    provenance: `${item.provenance.component_id} ${item.provenance.component_version}`,
-  }));
-  return [...transcriptItems, ...findingItems];
 }
 
 /** A small imperative controller for embedding the review players elsewhere. */
@@ -180,6 +138,9 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
   const [zoom, setZoom] = useState(1);
   const [viewportStartMs, setViewportStartMs] = useState(0);
   const [currentMs, setCurrentMs] = useState(0);
+  const timelinePosition = useRef(0);
+  const sourcesRef = useRef(sources);
+  sourcesRef.current = sources;
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedInterval, setSelectedInterval] = useState<{ startMs: number; endMs: number } | null>(null);
   const [intervalStart, setIntervalStart] = useState<number | null>(null);
@@ -188,7 +149,7 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
   const [sourceFilter, setSourceFilter] = useState("all");
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  const [pendingNote, setPendingNote] = useState<{ atMs: number; text: string; id: string } | null>(null);
+  const [pendingNote, setPendingNote] = useState<{ atMs: number; endMs?: number; text: string; id: string } | null>(null);
   const [noteMessage, setNoteMessage] = useState("");
   const [playing, setPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -196,7 +157,6 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
   const [selectedSources, setSelectedSources] = useState<Set<string>>(() => new Set(sources.map(source => source.id)));
   const knownSources = useRef(new Set(sources.map(source => source.id)));
   const resizingSidebar = useRef(false);
-  const primaryId = sources.find(source => selectedSources.has(source.id))?.id;
   const activeSources = sources.filter(source => selectedSources.has(source.id));
   const viewportDurationMs = Math.max(1, timelineMax / zoom);
   const viewportEndMs = Math.min(timelineMax, viewportStartMs + viewportDurationMs);
@@ -208,9 +168,7 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
   const selectedItem = allItems.find(item => item.id === selected);
   const player = useMemo(() => createReviewPlayerController(() => media.current.values()), []);
   const sourceOptions = useMemo(() => [...new Set(allItems.flatMap(item => item.sourceId ? [item.sourceId] : []))].sort(), [allItems]);
-  const visibleItems = useMemo(() => allItems
-    .filter(item => (filter === "all" || item.type === filter) && (sourceFilter === "all" || item.sourceId === sourceFilter))
-    .slice().sort((a, b) => a.atMs - b.atMs), [allItems, filter, sourceFilter]);
+  const visibleItems = useMemo(() => filterReviewItems(allItems, filter, sourceFilter), [allItems, filter, sourceFilter]);
 
   useEffect(() => {
     const added = sources.filter(source => !knownSources.current.has(source.id)).map(source => source.id);
@@ -230,39 +188,46 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
     });
   }, [currentMs, timelineMax, viewportDurationMs]);
 
-  function segmentAt(source: ReviewSource, atMs: number) {
-    return source.segments?.find(segment => atMs >= segment.startedAtMs && atMs < segment.endedAtMs
-      && (segment.mediaValidationStatus == null || segment.mediaValidationStatus === "valid"));
-  }
-
-  function seek(atMs: number, sourceId?: string, preserveSourcePosition = false) {
+  function seek(atMs: number, explicit = true) {
     const at = Math.max(0, Math.min(duration, Number.isFinite(atMs) ? atMs : 0));
+    timelinePosition.current = at;
     setCurrentMs(at);
     for (const [id, element] of media.current) {
-      if (preserveSourcePosition && sourceId === id) continue;
-      const source = sources.find(item => item.id === id);
-      const segment = source?.segments ? segmentAt(source, at) : undefined;
-      if (source?.segments && !segment) {
-        element.pause();
+      const source = sourcesRef.current.find(item => item.id === id);
+      const segment = source?.segments ? playableSegmentAt(source.segments, at) : undefined;
+      // React will swap the element to the new clip. Seeking an old element
+      // using the new clip's offset can rewind the timeline at a boundary.
+      if (source?.segments && (!segment || element.dataset.evidenceObject !== segment.id)) {
         continue;
       }
-      const offsetMs = segment?.startedAtMs ?? 0;
-      const targetSeconds = Math.max(0, (at - offsetMs) / 1000);
-      const seconds = element.duration ? Math.min(targetSeconds, element.duration) : targetSeconds;
-      if (Math.abs(element.currentTime - seconds) > 0.35) {
-        try { element.currentTime = seconds; } catch { /* wait for the source metadata */ }
+      const seconds = clipTimeSeconds(at, segment?.startedAtMs ?? 0, element.duration);
+      const tolerance = explicit ? 0.01 : 0.10;
+      if (element.readyState >= 1 && (explicit || !element.seeking)
+        && Math.abs(element.currentTime - seconds) > tolerance) {
+        try { element.currentTime = seconds; } catch { /* wait for source metadata */ }
       }
     }
   }
 
-  function followPlayback(sourceId: string, action: "play" | "pause") {
-    setPlaying(action === "play");
-    for (const [id, element] of media.current) {
-      if (id === sourceId) continue;
-      if (action === "play") void element.play().catch(() => undefined);
-      else element.pause();
-    }
-  }
+  useEffect(() => {
+    if (!playing) return;
+    let previous = performance.now();
+    let frame: number;
+    const tick = (now: number) => {
+      if (now - previous >= 40) {
+        seek(timelinePosition.current + (now - previous) * playbackRate, false);
+        previous = now;
+      }
+      if (timelinePosition.current >= duration) {
+        player.pause();
+        setPlaying(false);
+        return;
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [playing, playbackRate, duration, player]);
 
   function changeRate(rate: number) {
     setPlaybackRate(rate);
@@ -302,13 +267,10 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
       return;
     }
     if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (isListButton || target === event.currentTarget)) {
-      if (!visibleItems.length) return;
+      const next = adjacentReviewItem(visibleItems, selected, event.key === "ArrowDown" ? "next" : "previous");
+      if (!next) return;
       event.preventDefault();
-      const index = visibleItems.findIndex(item => item.id === selected);
-      const nextIndex = event.key === "ArrowDown"
-        ? Math.min(visibleItems.length - 1, index < 0 ? 0 : index + 1)
-        : Math.max(0, index < 0 ? visibleItems.length - 1 : index - 1);
-      selectItem(visibleItems[nextIndex], true);
+      selectItem(next, true);
     }
   }
 
@@ -317,14 +279,15 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
     const text = draft.trim();
     if (!text || !onCreateNote || saving) return;
     const noteAtMs = selectedInterval?.startMs ?? currentMs;
-    const request = pendingNote?.atMs === noteAtMs && pendingNote.text === text
+    const noteEndMs = selectedInterval?.endMs;
+    const request = pendingNote?.atMs === noteAtMs && pendingNote.endMs === noteEndMs && pendingNote.text === text
       ? pendingNote
-      : { atMs: noteAtMs, text, id: crypto.randomUUID() };
+      : { atMs: noteAtMs, endMs: noteEndMs, text, id: crypto.randomUUID() };
     setPendingNote(request);
     setSaving(true);
     setNoteMessage("");
     try {
-      await onCreateNote(request.atMs, request.text, request.id);
+      await onCreateNote(request.atMs, request.text, request.id, request.endMs);
       setDraft("");
       setPendingNote(null);
       setNoteMessage("Note saved.");
@@ -352,26 +315,26 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
     };
   }, []);
 
-  const markerStyle = (item: ReviewItem): CSSProperties => {
-    const start = Math.max(viewportStartMs, Math.min(viewportEndMs, item.atMs));
-    const end = Math.max(start, Math.min(viewportEndMs, item.endMs ?? start));
-    return { left: `${(start - viewportStartMs) / visibleDurationMs * 100}%`, width: `${Math.max(0.25, (end - start) / visibleDurationMs * 100)}%` };
+  const markerStyle = (item: ReviewItem): CSSProperties | undefined => {
+    const interval = clipTimelineInterval({ startMs: item.atMs, endMs: item.endMs ?? item.atMs }, viewportStartMs, viewportEndMs);
+    if (!interval) return undefined;
+    return { left: `${(interval.startMs - viewportStartMs) / visibleDurationMs * 100}%`, width: `${Math.max(0.25, (interval.endMs - interval.startMs) / visibleDurationMs * 100)}%` };
   };
-  const coverageStyle = (range: ReviewCoverage): CSSProperties => {
-    const start = Math.max(viewportStartMs, Math.min(viewportEndMs, range.started_at_ms));
-    const end = Math.max(start, Math.min(viewportEndMs, range.ended_at_ms));
-    return { left: `${(start - viewportStartMs) / visibleDurationMs * 100}%`, width: `${Math.max(0.25, (end - start) / visibleDurationMs * 100)}%` };
+  const coverageStyle = (range: ReviewCoverage): CSSProperties | undefined => {
+    const interval = clipTimelineInterval({ startMs: range.started_at_ms, endMs: range.ended_at_ms }, viewportStartMs, viewportEndMs);
+    if (!interval) return undefined;
+    return { left: `${(interval.startMs - viewportStartMs) / visibleDurationMs * 100}%`, width: `${Math.max(0.25, (interval.endMs - interval.startMs) / visibleDurationMs * 100)}%` };
   };
-  const intervalStyle: CSSProperties | undefined = selectedInterval ? {
-    left: `${(Math.max(viewportStartMs, Math.min(viewportEndMs, selectedInterval.startMs)) - viewportStartMs) / visibleDurationMs * 100}%`,
-    width: `${Math.max(0.35, (Math.min(viewportEndMs, selectedInterval.endMs) - Math.max(viewportStartMs, selectedInterval.startMs)) / visibleDurationMs * 100)}%`,
+  const visibleSelection = selectedInterval && clipTimelineInterval(selectedInterval, viewportStartMs, viewportEndMs);
+  const intervalStyle: CSSProperties | undefined = visibleSelection ? {
+    left: `${(visibleSelection.startMs - viewportStartMs) / visibleDurationMs * 100}%`,
+    width: `${Math.max(0.35, (visibleSelection.endMs - visibleSelection.startMs) / visibleDurationMs * 100)}%`,
   } : undefined;
   function anchorTimelineClick(event: SyntheticEvent<HTMLDivElement>) {
     if (!anchoringInterval) return;
     const target = event.currentTarget;
     const bounds = target.getBoundingClientRect();
-    const fraction = Math.max(0, Math.min(1, ((event.nativeEvent as MouseEvent).clientX - bounds.left) / bounds.width));
-    const atMs = viewportStartMs + fraction * visibleDurationMs;
+    const atMs = timelinePositionToMs((event.nativeEvent as MouseEvent).clientX, bounds.left, bounds.width, viewportStartMs, visibleDurationMs);
     chooseIntervalPoint(atMs);
   }
 
@@ -382,7 +345,7 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
       setSelectedInterval(null);
       setNoteMessage("Interval start selected. Choose an end point on the timeline, then press Enter again.");
     } else {
-      setSelectedInterval({ startMs: Math.min(intervalStart, atMs), endMs: Math.max(intervalStart, atMs) });
+      setSelectedInterval(normalizeTimelineInterval(intervalStart, atMs));
       setIntervalStart(null);
       setAnchoringInterval(false);
       setNoteMessage("Timeline interval selected. The new note will be anchored at its start.");
@@ -394,7 +357,7 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
     <div className="proctor-review__main">
       <div className="proctor-review__media" style={{ "--proctor-sources": Math.max(1, Math.min(3, sources.length)) } as CSSProperties}>
         {activeSources.map(source => {
-          const activeSegment = source.segments ? segmentAt(source, currentMs) : undefined;
+          const activeSegment = source.segments ? playableSegmentAt(source.segments, currentMs) : undefined;
           const activeUrl = source.segments ? activeSegment?.url : source.url;
           if (!activeUrl) return <figure className="proctor-review__source" key={source.id}>
             <p className="proctor-review__empty" role="status">{source.segments?.some(segment => currentMs >= segment.startedAtMs && currentMs < segment.endedAtMs && segment.mediaValidationStatus === "pending")
@@ -408,28 +371,16 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
           </figure>;
           const common = {
             src: activeUrl,
-            controls: true,
+            controls: false,
             preload: "metadata" as const,
             "aria-label": source.label,
+            "data-evidence-object": activeSegment?.id,
             onLoadedMetadata: (event: SyntheticEvent<HTMLMediaElement>) => {
-              if (!activeSegment) return;
-              const offsetSeconds = Math.max(0, (currentMs - activeSegment.startedAtMs) / 1000);
-              try { event.currentTarget.currentTime = Math.min(offsetSeconds, event.currentTarget.duration || offsetSeconds); } catch { /* metadata can settle asynchronously */ }
-            },
-            onTimeUpdate: (event: SyntheticEvent<HTMLMediaElement>) => {
-              if (source.id === primaryId) seek(activeSegment
-                ? activeSegment.startedAtMs + event.currentTarget.currentTime * 1000
-                : event.currentTarget.currentTime * 1000, source.id, true);
-            },
-            onEnded: () => {
-              if (!activeSegment || !source.segments) return;
-              const next = source.segments.find(segment => segment.startedAtMs >= activeSegment.endedAtMs);
-              if (next) seek(next.startedAtMs);
-            },
-            onPlay: () => followPlayback(source.id, "play" as const),
-            onPause: () => followPlayback(source.id, "pause" as const),
-            onRateChange: (event: SyntheticEvent<HTMLMediaElement>) => {
-              if (event.currentTarget.playbackRate !== playbackRate) changeRate(event.currentTarget.playbackRate);
+              const element = event.currentTarget;
+              try {
+                element.currentTime = clipTimeSeconds(timelinePosition.current, activeSegment?.startedAtMs ?? 0, element.duration);
+              } catch { /* metadata can settle asynchronously */ }
+              if (playing) void element.play().catch(() => undefined);
             },
           };
           const ref = (node: HTMLMediaElement | null) => {
@@ -455,7 +406,15 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
       </div>
       <div className="proctor-review__transport" aria-label="Playback controls">
         <button type="button" onClick={() => seek(currentMs - 5000)} aria-label="Back five seconds">−5s</button>
-        <button type="button" onClick={() => { if (playing) player.pause(); else void player.play(); setPlaying(!playing); }} aria-label={playing ? "Pause playback" : "Play playback"}>
+        <button type="button" onClick={() => {
+          if (playing) {
+            player.pause();
+          } else {
+            if (timelinePosition.current >= duration) seek(0);
+            void player.play();
+          }
+          setPlaying(!playing);
+        }} aria-label={playing ? "Pause playback" : "Play playback"}>
           {playing ? "Pause" : "Play"}
         </button>
         <button type="button" onClick={() => seek(currentMs + 5000)} aria-label="Forward five seconds">+5s</button>
@@ -486,20 +445,20 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
           <span title={source.label}>{source.label}</span>
           <div className={`proctor-review__trackwrap ${anchoringInterval ? "is-anchoring" : ""}`} onClick={anchorTimelineClick}>
             <input type="range" className="proctor-review__trackline" min={viewportStartMs} max={viewportEndMs} step={100}
-              value={Math.min(Math.max(currentMs, viewportStartMs), viewportEndMs)} onChange={event => seek(Number(event.target.value), source.id)}
+              value={Math.min(Math.max(currentMs, viewportStartMs), viewportEndMs)} onChange={event => seek(Number(event.target.value))}
               aria-label={`Seek ${source.label} timeline`} aria-valuetext={`${timecode(currentMs)} of ${timecode(duration)}`} />
             <div className="proctor-review__markers" aria-hidden="true">
               {intervalStyle && <span className="proctor-review__selected-interval" style={intervalStyle} />}
               {anchoringInterval && intervalStart !== null && <span className="proctor-review__interval-start" style={{ left: `${Math.max(0, Math.min(100, (intervalStart - viewportStartMs) / visibleDurationMs * 100))}%` }} />}
               {source.coverage?.map((range, index) => <span key={`${range.state}-${range.started_at_ms}-${index}`} className={`proctor-review__coverage is-${range.state}`} style={coverageStyle(range)} title={`${range.state}: ${timecode(range.started_at_ms)}–${timecode(range.ended_at_ms)}`} />)}
-              {allItems.filter(item => !item.sourceId || item.sourceId === source.id).map(item => <i key={item.id} className={`is-${item.type} ${item.endMs != null ? "is-span" : "is-point"} ${selected === item.id ? "is-selected" : ""}`} style={markerStyle(item)} />)}
+              {visibleItems.filter(item => !item.sourceId || item.sourceId === source.id).map(item => <i key={item.id} className={`is-${item.type} ${item.endMs != null ? "is-span" : "is-point"} ${selected === item.id ? "is-selected" : ""}`} style={markerStyle(item)} />)}
               <b style={{ left: `${Math.max(0, Math.min(100, (currentMs - viewportStartMs) / visibleDurationMs * 100))}%` }} />
             </div>
           </div>
         </div>)}
         {sources.length === 0 && <div className="proctor-review__track"><span>Events</span><div className={`proctor-review__trackwrap ${anchoringInterval ? "is-anchoring" : ""}`} onClick={anchorTimelineClick}>
           <input type="range" className="proctor-review__trackline" min={viewportStartMs} max={viewportEndMs} step={100} value={Math.min(Math.max(currentMs, viewportStartMs), viewportEndMs)} onChange={event => seek(Number(event.target.value))} aria-label="Seek evidence timeline" />
-          <div className="proctor-review__markers" aria-hidden="true">{intervalStyle && <span className="proctor-review__selected-interval" style={intervalStyle} />}{anchoringInterval && intervalStart !== null && <span className="proctor-review__interval-start" style={{ left: `${Math.max(0, Math.min(100, (intervalStart - viewportStartMs) / visibleDurationMs * 100))}%` }} />}{allItems.map(item => <i key={item.id} className={`is-${item.type} ${item.endMs != null ? "is-span" : "is-point"} ${selected === item.id ? "is-selected" : ""}`} style={markerStyle(item)} />)}<b style={{ left: `${Math.max(0, Math.min(100, (currentMs - viewportStartMs) / visibleDurationMs * 100))}%` }} /></div>
+          <div className="proctor-review__markers" aria-hidden="true">{intervalStyle && <span className="proctor-review__selected-interval" style={intervalStyle} />}{anchoringInterval && intervalStart !== null && <span className="proctor-review__interval-start" style={{ left: `${Math.max(0, Math.min(100, (intervalStart - viewportStartMs) / visibleDurationMs * 100))}%` }} />}{visibleItems.map(item => <i key={item.id} className={`is-${item.type} ${item.endMs != null ? "is-span" : "is-point"} ${selected === item.id ? "is-selected" : ""}`} style={markerStyle(item)} />)}<b style={{ left: `${Math.max(0, Math.min(100, (currentMs - viewportStartMs) / visibleDurationMs * 100))}%` }} /></div>
         </div></div>}
         <p className="proctor-review__help" aria-live={anchoringInterval ? "polite" : undefined}>{anchoringInterval ? "Click the timeline twice to choose the interval, or focus a timeline slider and press Enter at each endpoint." : "Keyboard: Space to play or pause; ←/→ seek 5 seconds; Shift + ←/→ seek 10 seconds; ↑/↓ select the previous or next review item."}</p>
       </div>

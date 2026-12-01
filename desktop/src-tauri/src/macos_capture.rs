@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString, NulError},
     os::raw::{c_char, c_int, c_void},
     path::Path,
@@ -113,6 +114,7 @@ mod ffi {
             session_id: *const c_char,
             output_directory: *const c_char,
             origin_nanoseconds: u64,
+            next_segment_indices_json: *const c_char,
             handle: *mut *mut c_void,
             error_message: *mut *mut c_char,
         ) -> c_int;
@@ -145,6 +147,55 @@ mod ffi {
             pixel_count: *mut usize,
         ) -> c_int;
         pub fn proctoring_macos_capture_free_live_pixels(pixels: *mut u8);
+        pub fn proctoring_macos_capture_set_live_audio(
+            handle: *mut c_void,
+            enabled: c_int,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_next_live_audio(
+            handle: *mut c_void,
+            timestamp_ns: *mut u64,
+            sample_rate: *mut u32,
+            channels: *mut u16,
+            bits_per_sample: *mut u16,
+            is_float: *mut c_int,
+            block_align: *mut u32,
+            dropped_before: *mut u64,
+            samples: *mut *mut u8,
+            sample_count: *mut usize,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_free_live_audio(samples: *mut u8);
+        pub fn proctoring_macos_capture_set_live_system_audio(
+            handle: *mut c_void,
+            enabled: c_int,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_next_live_system_audio(
+            handle: *mut c_void,
+            timestamp_ns: *mut u64,
+            sample_rate: *mut u32,
+            channels: *mut u16,
+            bits_per_sample: *mut u16,
+            is_float: *mut c_int,
+            block_align: *mut u32,
+            dropped_before: *mut u64,
+            samples: *mut *mut u8,
+            sample_count: *mut usize,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_set_live_camera(
+            handle: *mut c_void,
+            enabled: c_int,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_next_live_camera_frame(
+            handle: *mut c_void,
+            source_id: *mut *mut c_char,
+            timestamp_ns: *mut u64,
+            width: *mut u32,
+            height: *mut u32,
+            bytes_per_row: *mut u32,
+            dropped_before: *mut u64,
+            pixels: *mut *mut u8,
+            pixel_count: *mut usize,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_free_live_camera_pixels(pixels: *mut u8);
         pub fn proctoring_macos_capture_set_gaze_analysis(
             handle: *mut c_void,
             enabled: c_int,
@@ -223,6 +274,19 @@ pub struct MacLiveFrame {
     pub pixels: Vec<u8>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct MacLiveAudio {
+    pub timestamp_nanoseconds: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub is_float: bool,
+    pub block_align: u32,
+    pub dropped_before: u64,
+    pub samples: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacDisplayBounds {
     pub x: i32,
@@ -296,9 +360,11 @@ impl MacCaptureEngine {
         session_id: Uuid,
         output_directory: &Path,
         origin_nanoseconds: u64,
+        next_segment_indices: &HashMap<String, u64>,
     ) -> Result<Self, MacCaptureError> {
         let session_id = CString::new(session_id.to_string())?;
         let output_directory = CString::new(output_directory.to_string_lossy().as_bytes())?;
+        let next_segment_indices = CString::new(serde_json::to_vec(next_segment_indices)?)?;
         let mut handle = ptr::null_mut();
         let mut error = ptr::null_mut();
         // SAFETY: strings and out-pointers are live for the call; the native
@@ -308,6 +374,7 @@ impl MacCaptureEngine {
                 session_id.as_ptr(),
                 output_directory.as_ptr(),
                 origin_nanoseconds,
+                next_segment_indices.as_ptr(),
                 &mut handle,
                 &mut error,
             )
@@ -375,6 +442,197 @@ impl MacCaptureEngine {
                 "could not change native live-frame state".into(),
             ))
         }
+    }
+
+    pub fn set_live_audio_enabled(&mut self, enabled: bool) -> Result<(), MacCaptureError> {
+        let status = unsafe {
+            ffi::proctoring_macos_capture_set_live_audio(self.handle.as_ptr(), i32::from(enabled))
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(MacCaptureError::Native(
+                "could not change native live-audio state".into(),
+            ))
+        }
+    }
+
+    pub fn next_live_audio(&mut self) -> Result<Option<MacLiveAudio>, MacCaptureError> {
+        let (mut timestamp_ns, mut sample_rate, mut channels, mut bits_per_sample, mut is_float) =
+            (0, 0, 0, 0, 0);
+        let (mut block_align, mut dropped_before, mut samples, mut sample_count) =
+            (0, 0, ptr::null_mut(), 0_usize);
+        let status = unsafe {
+            ffi::proctoring_macos_capture_next_live_audio(
+                self.handle.as_ptr(),
+                &mut timestamp_ns,
+                &mut sample_rate,
+                &mut channels,
+                &mut bits_per_sample,
+                &mut is_float,
+                &mut block_align,
+                &mut dropped_before,
+                &mut samples,
+                &mut sample_count,
+            )
+        };
+        if status == 0 {
+            return Ok(None);
+        }
+        if status != 1 {
+            return Err(MacCaptureError::Native(
+                "native live-audio queue failed".into(),
+            ));
+        }
+        if samples.is_null() || sample_count == 0 || sample_count > 256 * 1024 {
+            if !samples.is_null() {
+                unsafe { ffi::proctoring_macos_capture_free_live_audio(samples) };
+            }
+            return Err(MacCaptureError::Native(
+                "native live audio has invalid bounded storage".into(),
+            ));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(samples, sample_count).to_vec() };
+        unsafe { ffi::proctoring_macos_capture_free_live_audio(samples) };
+        Ok(Some(MacLiveAudio {
+            timestamp_nanoseconds: timestamp_ns,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            is_float: is_float != 0,
+            block_align,
+            dropped_before,
+            samples: bytes,
+        }))
+    }
+
+    pub fn set_live_system_audio_enabled(&mut self, enabled: bool) -> Result<(), MacCaptureError> {
+        let status = unsafe {
+            ffi::proctoring_macos_capture_set_live_system_audio(
+                self.handle.as_ptr(),
+                i32::from(enabled),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(MacCaptureError::Native(
+                "could not change native live system-audio state".into(),
+            ))
+        }
+    }
+
+    pub fn next_live_system_audio(&mut self) -> Result<Option<MacLiveAudio>, MacCaptureError> {
+        let (mut timestamp_ns, mut sample_rate, mut channels, mut bits_per_sample, mut is_float) =
+            (0, 0, 0, 0, 0);
+        let (mut block_align, mut dropped_before, mut samples, mut sample_count) =
+            (0, 0, ptr::null_mut(), 0_usize);
+        let status = unsafe {
+            ffi::proctoring_macos_capture_next_live_system_audio(
+                self.handle.as_ptr(),
+                &mut timestamp_ns,
+                &mut sample_rate,
+                &mut channels,
+                &mut bits_per_sample,
+                &mut is_float,
+                &mut block_align,
+                &mut dropped_before,
+                &mut samples,
+                &mut sample_count,
+            )
+        };
+        if status == 0 {
+            return Ok(None);
+        }
+        if status != 1 {
+            return Err(MacCaptureError::Native(
+                "native live system-audio queue failed".into(),
+            ));
+        }
+        if samples.is_null() || sample_count == 0 || sample_count > 256 * 1024 {
+            if !samples.is_null() {
+                unsafe { ffi::proctoring_macos_capture_free_live_audio(samples) };
+            }
+            return Err(MacCaptureError::Native(
+                "native live system audio has invalid bounded storage".into(),
+            ));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(samples, sample_count).to_vec() };
+        unsafe { ffi::proctoring_macos_capture_free_live_audio(samples) };
+        Ok(Some(MacLiveAudio {
+            timestamp_nanoseconds: timestamp_ns,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            is_float: is_float != 0,
+            block_align,
+            dropped_before,
+            samples: bytes,
+        }))
+    }
+
+    pub fn set_live_camera_enabled(&mut self, enabled: bool) -> Result<(), MacCaptureError> {
+        let status = unsafe {
+            ffi::proctoring_macos_capture_set_live_camera(self.handle.as_ptr(), i32::from(enabled))
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(MacCaptureError::Native(
+                "could not change native live-camera state".into(),
+            ))
+        }
+    }
+
+    pub fn next_live_camera_frame(&mut self) -> Result<Option<MacLiveFrame>, MacCaptureError> {
+        let mut source_id = ptr::null_mut();
+        let (mut timestamp_ns, mut width, mut height, mut bytes_per_row, mut dropped_before) =
+            (0, 0, 0, 0, 0);
+        let (mut pixels, mut pixel_count) = (ptr::null_mut(), 0_usize);
+        let status = unsafe {
+            ffi::proctoring_macos_capture_next_live_camera_frame(
+                self.handle.as_ptr(),
+                &mut source_id,
+                &mut timestamp_ns,
+                &mut width,
+                &mut height,
+                &mut bytes_per_row,
+                &mut dropped_before,
+                &mut pixels,
+                &mut pixel_count,
+            )
+        };
+        if status == 0 {
+            return Ok(None);
+        }
+        if status != 1 {
+            return Err(MacCaptureError::Native(
+                "native live-camera queue failed".into(),
+            ));
+        }
+        if pixels.is_null() || pixel_count == 0 || pixel_count > 32 * 1024 * 1024 {
+            if !pixels.is_null() {
+                unsafe { ffi::proctoring_macos_capture_free_live_camera_pixels(pixels) };
+            }
+            if !source_id.is_null() {
+                unsafe { ffi::proctoring_macos_capture_free_string(source_id) };
+            }
+            return Err(MacCaptureError::Native(
+                "native live camera frame has invalid bounded pixel storage".into(),
+            ));
+        }
+        let pixels_vec = unsafe { std::slice::from_raw_parts(pixels, pixel_count).to_vec() };
+        unsafe { ffi::proctoring_macos_capture_free_live_camera_pixels(pixels) };
+        let source_id = take_native_string(source_id)?;
+        Ok(Some(MacLiveFrame {
+            source_id,
+            timestamp_nanoseconds: timestamp_ns,
+            width,
+            height,
+            bytes_per_row,
+            dropped_before,
+            pixels: pixels_vec,
+        }))
     }
 
     pub fn set_gaze_analysis_enabled(
@@ -598,6 +856,9 @@ impl MacCaptureEngine {
             return Ok(());
         }
         self.set_live_frames_enabled(false)?;
+        self.set_live_audio_enabled(false)?;
+        self.set_live_system_audio_enabled(false)?;
+        self.set_live_camera_enabled(false)?;
         self.set_gaze_analysis_enabled(false, 5_000)?;
         let mut error = ptr::null_mut();
         // SAFETY: handle is owned by self and the out-pointer is valid.

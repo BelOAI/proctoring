@@ -17,4 +17,5 @@ generated_config="src-tauri/tauri.updater.generated.json"
 trap 'rm -f "$generated_config"' EXIT
 python3 scripts/generate-updater-config.py "$channel"
 
-npx tauri build --config "$generated_config" "$@"
+# Apply channel and verification settings after host branding overlays.
+npx tauri build "$@" --config "$generated_config"

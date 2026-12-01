@@ -4,8 +4,11 @@ info:
   version: 1.0.0
   description: >-
     Host-side internal contract used by the Hydra consent service to prepare
-    current participant entitlements. Implemented by BeloAI Platform, not by
-    the proctoring toolkit server.
+    current participant entitlements. A reference implementation is provided
+    in services/platform-entitlements. BeloAI must connect its trusted
+    eligibility and season-retention projection before production use; this
+    repository does not access the legacy platform database or enforce
+    olympiad-specific rules.
 servers:
   - url: https://platform.internal
     description: Replace with the private Platform service origin.
@@ -28,6 +31,28 @@ paths:
             schema:
               $ref: '#/components/schemas/PrepareEntitlementsRequest'
       responses:
+        '400':
+          description: Invalid or untrusted subject lookup request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidRequest'
+        '401':
+          description: Caller is not the configured Hydra consent service.
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unauthorized'
+        '429':
+          description: Bounded Platform API request capacity is exhausted; retry with backoff.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TooManyRequests'
         '200':
           description: Current eligible participant entitlement
           content:
@@ -41,7 +66,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/EligibilityDenial'
         '503':
-          description: Authoritative season retention could not be resolved
+          description: Retention or trusted Platform state could not be resolved.
           content:
             application/json:
               schema:
@@ -134,6 +159,13 @@ components:
             Optional host-owned exact-basename policy. Include only when current
             host policy explicitly authorizes analysis:process-risk; the toolkit
             does not define prohibited applications.
+        live_media_policy:
+          $ref: '#/components/schemas/LiveMediaPolicy'
+          description: >-
+            Optional host-issued live media source allowlist. Include only when
+            the entitlement grants live:publish. Omission resolves to
+            screen_share only. Sources other than screen_share require
+            separate participant consent bound to this session and policy version.
         recording_deadline:
           type: integer
           format: int64
@@ -146,6 +178,23 @@ components:
           type: integer
           format: int64
           description: Resolved season retention boundary; must not precede upload_deadline.
+    LiveMediaPolicy:
+      type: object
+      additionalProperties: false
+      required: [version, allowed_sources]
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        allowed_sources:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items:
+            type: string
+            enum: [screen_share, microphone, camera, system_audio]
+          description: Must include screen_share; extra sources are granted only after current-session participant consent.
     ProcessRiskPolicy:
       type: object
       description: Compact serialized JSON policy is limited to 2,048 bytes for OS credential-store caching.
@@ -204,4 +253,28 @@ components:
       properties:
         error:
           type: string
-          const: retention_unavailable
+          enum: [retention_unavailable, platform_unavailable]
+    InvalidRequest:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: invalid_request
+    Unauthorized:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: unauthorized
+    TooManyRequests:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: too_many_requests

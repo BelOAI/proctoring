@@ -9,6 +9,14 @@ introspected for each admitted-session request.
 
 The host issues a participant entitlement before session admission:
 
+The reference Platform entitlement endpoint and normalized projection are
+implemented in [`services/platform-entitlements`](../services/platform-entitlements/README.md).
+It accepts only a Hydra service bearer and derives `upload_deadline` as the
+recording deadline plus seven days. BeloAI must still project current
+eligibility, consent, recording-window, collection, and season-retention state
+into that service and call it from the Hydra consent flow. The reference
+service is not connected to the existing BeloAI database.
+
 ```json
 {
   "ext": {

@@ -25,7 +25,9 @@ the wire contract.
 `watch_changes(collection_id, connect, after=...)` yields best-effort WebSocket
 pages. Pass a connector that sends the provided `Authorization` header during
 the handshake; the SDK does not add a WebSocket dependency or place credentials
-in the URL. For example, adapt the WebSocket library used by the host service:
+in the URL. The SDK validates collection identity and strictly increasing
+event cursors on both HTTP and WebSocket pages. For example, adapt the WebSocket
+library used by the host service:
 
 ```python
 from websockets.asyncio.client import connect

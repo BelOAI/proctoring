@@ -4,6 +4,7 @@ COPY Cargo.toml ./
 COPY Cargo.lock ./
 COPY crates ./crates
 COPY services/server ./services/server
+COPY services/analysis-worker ./services/analysis-worker
 RUN cargo build --locked --release -p proctoring-server
 
 FROM debian:bookworm-slim

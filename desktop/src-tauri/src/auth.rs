@@ -11,8 +11,11 @@ use keyring::Entry;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use proctoring_analysis_runtime::gaze::GazeCalibration;
 use proctoring_client_core::{
-    upload::{complete_session, upload_pending, upload_pending_batch, UploadConfig},
-    Journal,
+    upload::{
+        seal_received_session, sync_pending_events, upload_next_ready, upload_pending_batch,
+        UploadConfig, UploadError,
+    },
+    Journal, LocalSession,
 };
 use proctoring_contracts::{AdmissionRequest, AdmissionResponse, SessionManifestReceipt};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -23,7 +26,13 @@ use rand::{rngs::OsRng, RngCore};
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -143,7 +152,14 @@ pub async fn complete_session_work(
     let api_base = option_env!("PROCTORING_API_BASE")
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
         .to_owned();
-    let journal = app.state::<DesktopState>().journal.clone();
+    let state = app.state::<DesktopState>();
+    let journal = state.journal.clone();
+    let upload_permit = state
+        .upload_gate
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .map_err(|_| "Transfer worker is unavailable.".to_owned())?;
     #[cfg(target_os = "windows")]
     let windows_evidence_root = app
         .path()
@@ -151,7 +167,8 @@ pub async fn complete_session_work(
         .map_err(|error| error.to_string())?
         .join("evidence")
         .join("windows");
-    tauri::async_runtime::spawn_blocking(move || {
+    let report = tauri::async_runtime::spawn_blocking(move || -> Result<SessionCompletionReport, String> {
+        let _upload_permit = upload_permit;
         let local_status = journal
             .lock()
             .map_err(|_| "Local session journal is unavailable.".to_owned())?
@@ -173,7 +190,7 @@ pub async fn complete_session_work(
                 .map_err(|_| "Local session journal is unavailable.".to_owned())?
                 .cleanup_confirmed_segments(session_id)
                 .map_err(|_| "Local cleanup could not be retried.".to_owned())?;
-            let _ = delete_keyring_entry(&format!("gaze-calibration:{session_id}"));
+            cleanup_session_keyring(session_id);
             #[cfg(target_os = "windows")]
             crate::windows_capture::cleanup_confirmed_staging(
                 session_id,
@@ -190,10 +207,11 @@ pub async fn complete_session_work(
             read_keyring_entry(&format!("session:{session_id}"))?
                 .ok_or_else(|| "No admitted credential exists for this session.".to_owned())?,
         );
-        let config = UploadConfig::new(api_base);
-        let manifest = complete_session(&journal, session_id, credential.as_str(), &config)
-            .map_err(|_| {
-                "Session completion failed; local evidence remains available.".to_owned()
+        let config = interactive_upload_config(api_base);
+        let manifest = seal_received_session(&journal, session_id, credential.as_str(), &config)
+            .map_err(|error| match error {
+                UploadError::PendingEvidence => "Evidence is still queued. Leave the app open and finalize after the pending count reaches zero.".to_owned(),
+                _ => "Session completion failed; local evidence remains available.".to_owned(),
             })?;
         let cleaned_segments = journal
             .lock()
@@ -202,7 +220,7 @@ pub async fn complete_session_work(
             .map_err(|_| {
                 "The server confirmed completion, but local cleanup must be retried.".to_owned()
             })?;
-        let _ = delete_keyring_entry(&format!("gaze-calibration:{session_id}"));
+        cleanup_session_keyring(session_id);
         #[cfg(target_os = "windows")]
         crate::windows_capture::cleanup_confirmed_staging(
             session_id,
@@ -215,48 +233,99 @@ pub async fn complete_session_work(
         })
     })
     .await
-    .map_err(|_| "Completion worker stopped; local evidence remains available.".to_owned())?
+    .map_err(|_| "Completion worker stopped; local evidence remains available.".to_owned())??;
+    let completed_session_id = session_id.to_string();
+    if let Ok(mut authorization) = app.state::<AuthorizationState>().0.lock() {
+        if authorization.session_id.as_deref() == Some(completed_session_id.as_str()) {
+            authorization.state = "completed".into();
+            authorization.message =
+                "Session finalized. Sign in again to admit another recording.".into();
+            authorization.session_id = None;
+        }
+    }
+    Ok(report)
 }
 
-/// Keeps admitted sessions draining finalized evidence while the desktop
-/// process is running. Each pass is sequential per session; the upload core
-/// itself caps concurrent segment transfers at two.
+/// Run two separate media workers. A slow PUT holds only its own slot;
+/// the other worker can claim another object and commit its receipt promptly.
 pub fn start_background_sync(app: AppHandle) {
-    if option_env!("PROCTORING_API_BASE").is_none() {
+    let Some(api_base) = option_env!("PROCTORING_API_BASE") else {
         return;
-    }
+    };
+    let admission_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        // Resume an in-progress one-time code exchange or a durable access
-        // token and idempotent admission before evidence sync starts.
-        resume_pending_admission(&app).await;
-        let mut cadence = tokio::time::interval(Duration::from_secs(10));
-        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        resume_pending_admission(&admission_app).await;
+        restore_local_admission(
+            &admission_app.state::<DesktopState>(),
+            &admission_app.state::<AuthorizationState>(),
+        );
+    });
+    let next_session = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        tauri::async_runtime::spawn(run_background_sync(
+            app.clone(),
+            api_base,
+            next_session.clone(),
+            false,
+        ));
+    }
+    tauri::async_runtime::spawn(run_background_sync(
+        app,
+        api_base,
+        Arc::new(AtomicUsize::new(0)),
+        true,
+    ));
+}
+
+async fn run_background_sync(
+    app: AppHandle,
+    api_base: &'static str,
+    next_session: Arc<AtomicUsize>,
+    events_only: bool,
+) {
+    let wakeup = app.state::<DesktopState>().upload_wakeup.clone();
+    let gate = app.state::<DesktopState>().upload_gate.clone();
+    let mut cadence = tokio::time::interval(Duration::from_secs(if events_only { 5 } else { 3 }));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = cadence.tick() => {},
+            _ = wakeup.notified(), if !events_only => {},
+        }
         loop {
-            cadence.tick().await;
-            let worker_app = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let state = worker_app.state::<DesktopState>();
-                let sessions = match state.journal.lock() {
-                    Ok(journal) => journal.local_sessions().unwrap_or_default(),
-                    Err(_) => return,
-                };
-                let config = UploadConfig::new(
-                    option_env!("PROCTORING_API_BASE")
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
+            let Ok(permit) = gate.clone().acquire_owned().await else {
+                return;
+            };
+            let app = app.clone();
+            let next_session = next_session.clone();
+            let did_work = tauri::async_runtime::spawn_blocking(move || {
+                let _permit = permit;
+                let state = app.state::<DesktopState>();
                 let now = unix_time().unwrap_or(i64::MAX);
-                for session in sessions
-                    .into_iter()
-                    .filter(|session| session.status == "admitted")
-                {
+                let mut candidates = state.journal.lock().ok()?.active_sync_sessions().ok()?;
+                if candidates.is_empty() {
+                    return None;
+                }
+                let start = next_session.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                candidates.rotate_left(start);
+                let mut config = UploadConfig::new(api_base);
+                config.operation_timeout = Duration::from_secs(if events_only { 5 } else { 45 });
+                config.request_timeout = Duration::from_secs(if events_only { 5 } else { 15 });
+                config.max_attempts = 1;
+                for session in candidates {
                     let Ok(session_id) = Uuid::parse_str(&session.id) else {
                         continue;
                     };
                     if now >= session.upload_deadline {
-                        let _ = delete_keyring_entry(&format!("session:{session_id}"));
-                        let _ = delete_keyring_entry(&format!("process-risk-policy:{session_id}"));
-                        let _ = delete_keyring_entry(&format!("gaze-calibration:{session_id}"));
+                        if events_only {
+                            let _ = delete_keyring_entry(&format!("session:{session_id}"));
+                            let _ =
+                                delete_keyring_entry(&format!("process-risk-policy:{session_id}"));
+                            let _ = delete_keyring_entry(&format!("gaze-calibration:{session_id}"));
+                        }
+                        continue;
+                    }
+                    if !events_only && session.pending_segments <= session.waiting_retry_segments {
                         continue;
                     }
                     let Ok(Some(credential)) = read_keyring_entry(&format!("session:{session_id}"))
@@ -264,17 +333,38 @@ pub fn start_background_sync(app: AppHandle) {
                         continue;
                     };
                     let credential = Zeroizing::new(credential);
-                    let _ = upload_pending_batch(
-                        &state.journal,
-                        session_id,
-                        credential.as_str(),
-                        &config,
-                    );
+                    if events_only {
+                        let has_events = !state
+                            .journal
+                            .lock()
+                            .ok()?
+                            .pending_session_events(session_id, 1)
+                            .ok()?
+                            .is_empty();
+                        if has_events {
+                            let _ = sync_pending_events(
+                                &state.journal,
+                                session_id,
+                                credential.as_str(),
+                                &config,
+                            );
+                            return Some(());
+                        }
+                    } else if matches!(
+                        upload_next_ready(&state.journal, session_id, credential.as_str(), &config),
+                        Ok(Some(_)),
+                    ) {
+                        return Some(());
+                    }
                 }
+                None
             })
             .await;
+            if events_only || !matches!(did_work, Ok(Some(()))) {
+                break;
+            }
         }
-    });
+    }
 }
 
 async fn resume_pending_admission(app: &AppHandle) {
@@ -416,6 +506,67 @@ pub fn status(state: &AuthorizationState) -> AuthorizationStatus {
         })
 }
 
+/// Restore the UI's admitted-session state from the immutable local admission
+/// record and its OS-keyring credential. OIDC is only needed to obtain a new
+/// admission; an already admitted session remains usable until its server-
+/// issued recording deadline.
+pub fn restore_local_admission(desktop: &crate::DesktopState, state: &AuthorizationState) {
+    let completed_sessions = desktop
+        .journal
+        .lock()
+        .ok()
+        .and_then(|journal| journal.completed_session_ids().ok())
+        .unwrap_or_default();
+    for session_id in completed_sessions {
+        if let Ok(session_id) = Uuid::parse_str(&session_id) {
+            cleanup_session_keyring(session_id);
+        }
+    }
+    if status(state).state != "signed_out" {
+        return;
+    }
+    let now = unix_time().unwrap_or(i64::MAX);
+    let sessions = desktop
+        .journal
+        .lock()
+        .ok()
+        .and_then(|journal| journal.local_sessions().ok())
+        .unwrap_or_default();
+
+    for session in sessions
+        .iter()
+        .filter(|session| restorable_admission(session, now))
+    {
+        let Ok(Some(credential)) = read_keyring_entry(&format!("session:{}", session.id)) else {
+            continue;
+        };
+        let credential = Zeroizing::new(credential);
+        if credential.is_empty() {
+            continue;
+        }
+        drop(credential);
+        if let Ok(mut current) = state.0.lock() {
+            if current.state != "signed_out" {
+                return;
+            }
+            *current = AuthorizationStatus {
+                state: "admitted".into(),
+                message:
+                    "Admitted session restored from the local journal and OS credential store."
+                        .into(),
+                session_id: Some(session.id.clone()),
+            };
+        }
+        return;
+    }
+}
+
+fn restorable_admission(session: &LocalSession, now: i64) -> bool {
+    session.status == "admitted"
+        && session.recording_deadline > now
+        && session.upload_deadline > now
+}
+
 fn set_status(app: &AppHandle, state: &str, message: &str, session_id: Option<String>) {
     if let Some(auth) = app.try_state::<AuthorizationState>() {
         if let Ok(mut current) = auth.0.lock() {
@@ -460,15 +611,23 @@ pub async fn sync_session(app: AppHandle, session_id: String) -> Result<SessionS
     let api_base = option_env!("PROCTORING_API_BASE")
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
         .to_owned();
-    let journal = app.state::<DesktopState>().journal.clone();
+    let state = app.state::<DesktopState>();
+    let journal = state.journal.clone();
+    let upload_permit = state
+        .upload_gate
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .map_err(|_| "Transfer worker is unavailable.".to_owned())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _upload_permit = upload_permit;
         ensure_upload_window(&journal, session_id)?;
         let credential = Zeroizing::new(
             read_keyring_entry(&format!("session:{session_id}"))?
                 .ok_or_else(|| "No admitted credential exists for this session.".to_owned())?,
         );
-        let config = UploadConfig::new(api_base);
-        let report = upload_pending(&journal, session_id, credential.as_str(), &config)
+        let config = interactive_upload_config(api_base);
+        let report = upload_pending_batch(&journal, session_id, credential.as_str(), &config)
             .map_err(|_| "Transfer failed; local evidence remains available.".to_owned())?;
         Ok(SessionSyncReport {
             acknowledged_events: report.acknowledged_events,
@@ -478,6 +637,14 @@ pub async fn sync_session(app: AppHandle, session_id: String) -> Result<SessionS
     })
     .await
     .map_err(|_| "Transfer worker stopped; local evidence remains available.".to_owned())?
+}
+
+fn interactive_upload_config(api_base: String) -> UploadConfig {
+    let mut config = UploadConfig::new(api_base);
+    config.operation_timeout = Duration::from_secs(45);
+    config.request_timeout = Duration::from_secs(15);
+    config.max_attempts = 1;
+    config
 }
 
 /// Fetch capabilities with the admitted session credential. The access token
@@ -500,6 +667,7 @@ pub async fn fetch_session_capabilities(session_id: Uuid) -> Result<SessionCapab
             "{}/sessions/{session_id}/capabilities",
             api_base.trim_end_matches('/')
         ))
+        .query(&[("media_profile", proctoring_contracts::fmp4::PROFILE)])
         .bearer_auth(credential.as_str())
         .send()
         .await
@@ -1220,9 +1388,43 @@ fn delete_keyring_entry(username: &str) -> Result<(), String> {
     }
 }
 
+fn cleanup_session_keyring(session_id: Uuid) {
+    for entry in [
+        format!("session:{session_id}"),
+        format!("process-risk-policy:{session_id}"),
+        format!("gaze-calibration:{session_id}"),
+    ] {
+        if let Err(error) = delete_keyring_entry(&entry) {
+            tracing::warn!(%session_id, %error, "could not remove completed-session credential-store entry");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_admission_restore_requires_open_admitted_session() {
+        let session = |status: &str, recording_deadline, upload_deadline| LocalSession {
+            id: "session-1".into(),
+            status: status.into(),
+            created_at: 1,
+            recording_deadline,
+            upload_deadline,
+            pending_segments: 0,
+            confirmed_segments: 0,
+            waiting_retry_segments: 0,
+            interrupted_segments: 0,
+            last_upload_error: None,
+        };
+
+        assert!(restorable_admission(&session("admitted", 101, 201), 100));
+        assert!(!restorable_admission(&session("recording", 101, 201), 100));
+        assert!(!restorable_admission(&session("completed", 101, 201), 100));
+        assert!(!restorable_admission(&session("admitted", 100, 201), 100));
+        assert!(!restorable_admission(&session("admitted", 101, 100), 100));
+    }
 
     #[test]
     fn pkce_uses_s256_and_rfc_length_bounds() {

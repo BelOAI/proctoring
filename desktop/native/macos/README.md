@@ -34,8 +34,22 @@ MP4 files, rotates on 30-second monotonic session windows, and rewrites media
 timestamps relative to a shared session origin. Capture discontinuities and
 queue overload are emitted as coverage gaps. It preserves failed `.pending.mp4`
 files and finalizes successful files with file and directory fsync followed by
-an atomic rename. Call `consume` and `stop` from one engine worker; do not call
-them from capture callbacks or the UI thread.
+an atomic rename. Before starting each AVAssetWriter, it writes an atomic,
+fsynced recovery sidecar binding the object, source, segment index, session
+timeline origin, and first sample timestamp. On restart, a matching partial MP4
+is preserved and journaled as unavailable coverage through the latest durable
+accepted-sample checkpoint plus a `capture.interrupted` event that marks the
+remaining interval unknown. Checkpoints are fsynced at most once per second and
+again before normal finalization. Recording can resume only when those bindings
+are unambiguous and the host monotonic clock still shares the prior origin and
+has advanced beyond the durable event cursor. A valid marker with no MP4 records
+a one millisecond unavailable point with `partialMediaPresent: false`, then
+advances that source's segment index. A complete `.recovery.pending` checkpoint
+is promoted only when its stable identity matches; an incomplete temp is
+removed only when a valid stable sidecar proves an earlier checkpoint. Orphaned
+or mismatched files remain preserved and block restart. Call `consume` and
+`stop` from one engine worker; do not call them from capture callbacks or the UI
+thread.
 
 The SwiftPM fixture test feeds synthetic BGRA frames through the encoder,
 checks 30-second rotation, then decodes the resulting video MP4 with
@@ -80,7 +94,7 @@ excludes queue metadata and the capture framework's source buffers. OCR output
 retains monotonic recording offsets and native/model provenance. Frames stay
 in native code and do not cross Tauri IPC. Invalid bounded frame data produces
 a `failed` result; if the native queue cannot identify its source, the client
-records `display:unknown`. Tesseract and traineddata are not included in this
+records `display:unknown`. The Tesseract shared library and traineddata are not included in this
 package; missing runtime/model data produces explicit `unavailable` results.
 Journal serialization, locking, and append failures are kept in a bounded
 error list and logged at shutdown without participant or media data. This path

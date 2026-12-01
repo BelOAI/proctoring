@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import Darwin
+import UniformTypeIdentifiers
 
 public struct FinalizedCaptureSegment: Sendable {
     public let objectID: UUID
@@ -40,15 +41,47 @@ private struct SegmentMetadataSidecar: Codable {
     let sizeBytes: Int64
 }
 
+/// Durable identity and timeline binding written before AVAssetWriter starts.
+/// It lets the next launch account for a temporary MP4 without guessing its
+/// source or interval from its object ID.
+private struct SegmentRecoverySidecar: Codable {
+    let schemaVersion: Int
+    var state: String
+    let sessionId: String
+    let objectId: String
+    let sourceId: String
+    let segmentIndex: UInt64
+    let timelineOriginNanoseconds: UInt64
+    let firstTimestampNanoseconds: UInt64
+    var lastAcceptedTimestampNanoseconds: UInt64
+    let startedAtMs: Int64
+    let contentType: String
+    let pendingMediaFileName: String
+    let finalMediaFileName: String
+    var interruptionEventAtMs: Int64?
+    var partialMediaPresent: Bool?
+    var safeByteLength: UInt64?
+    var safeEndTimestampNanoseconds: UInt64?
+}
+
+private struct SourceSilenceCoverage {
+    var nextGapStartNanoseconds: UInt64
+    var gapIsActive: Bool
+}
+
 private final class ActiveSegment {
     let objectID: UUID
     let windowIndex: UInt64
     let temporaryURL: URL
     let finalURL: URL
+    let recoveryURL: URL
+    var lastRecoveryCheckpointAtNs: UInt64
     let contentType: String
     let writer: AVAssetWriter
     let input: AVAssetWriterInput
+    let outputSink: CMAFSegmentOutputSink
     let firstTimestampNs: UInt64
+    let closeDeadlineNanoseconds: UInt64
     var lastEndTimestampNs: UInt64
 
     init(
@@ -56,47 +89,139 @@ private final class ActiveSegment {
         windowIndex: UInt64,
         temporaryURL: URL,
         finalURL: URL,
+        recoveryURL: URL,
         contentType: String,
         writer: AVAssetWriter,
         input: AVAssetWriterInput,
+        outputSink: CMAFSegmentOutputSink,
         firstTimestampNs: UInt64,
+        closeDeadlineNanoseconds: UInt64,
         lastEndTimestampNs: UInt64
     ) {
         self.objectID = objectID
         self.windowIndex = windowIndex
         self.temporaryURL = temporaryURL
         self.finalURL = finalURL
+        self.recoveryURL = recoveryURL
+        self.lastRecoveryCheckpointAtNs = firstTimestampNs
         self.contentType = contentType
         self.writer = writer
         self.input = input
+        self.outputSink = outputSink
         self.firstTimestampNs = firstTimestampNs
+        self.closeDeadlineNanoseconds = closeDeadlineNanoseconds
         self.lastEndTimestampNs = lastEndTimestampNs
     }
 }
 
+/// AVAssetWriter's segment delegate takes over file output. Persist each CMAF
+/// initialization/media segment in callback order to the object's staging file.
+private final class CMAFSegmentOutputSink: NSObject, AVAssetWriterDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let recoveryURL: URL
+    private let firstTimestampNs: UInt64
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var failure: String?
+    private var recoverySidecar: SegmentRecoverySidecar
+
+    init(destination: URL, recoveryURL: URL, recoverySidecar: SegmentRecoverySidecar,
+         firstTimestampNs: UInt64) {
+        self.destination = destination
+        self.recoveryURL = recoveryURL
+        self.recoverySidecar = recoverySidecar
+        self.firstTimestampNs = firstTimestampNs
+    }
+
+    func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data,
+                     segmentType: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
+        lock.lock(); defer { lock.unlock() }
+        guard failure == nil else { return }
+        do {
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: destination.path),
+                   !FileManager.default.createFile(atPath: destination.path, contents: nil,
+                                                   attributes: [.posixPermissions: 0o600]) {
+                    throw SegmentRecorderError.fileSystem("could not create CMAF staging object")
+                }
+                handle = try FileHandle(forWritingTo: destination)
+            }
+            try handle?.seekToEnd()
+            try handle?.write(contentsOf: segmentData)
+            try handle?.synchronize()
+            if segmentType == .separable,
+               let report = segmentReport,
+               let track = report.trackReports.first,
+               track.earliestPresentationTimeStamp.isNumeric,
+               track.duration.isNumeric {
+                let endpoint = CMTimeAdd(track.earliestPresentationTimeStamp, track.duration)
+                let scaled = CMTimeConvertScale(endpoint, timescale: 1_000_000_000, method: .roundTowardPositiveInfinity)
+                if scaled.isNumeric, scaled.value > 0,
+                   UInt64(scaled.value) <= UInt64.max - firstTimestampNs,
+                   let handle {
+                    let safeEnd = firstTimestampNs + UInt64(scaled.value)
+                    recoverySidecar.safeByteLength = handle.offsetInFile
+                    recoverySidecar.safeEndTimestampNanoseconds = safeEnd
+                    recoverySidecar.lastAcceptedTimestampNanoseconds = max(
+                        recoverySidecar.lastAcceptedTimestampNanoseconds, safeEnd
+                    )
+                    try writeRecoverySidecar(recoverySidecar, to: recoveryURL)
+                }
+            }
+        } catch { failure = error.localizedDescription }
+    }
+
+    func persistAcceptedTimestamp(_ timestampNanoseconds: UInt64) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard failure == nil else { throw SegmentRecorderError.fileSystem("CMAF output failed: \(failure!)") }
+        recoverySidecar.lastAcceptedTimestampNanoseconds = max(
+            recoverySidecar.lastAcceptedTimestampNanoseconds, timestampNanoseconds
+        )
+        try writeRecoverySidecar(recoverySidecar, to: recoveryURL)
+    }
+
+    func finish() throws {
+        lock.lock(); defer { lock.unlock() }
+        if let failure { throw SegmentRecorderError.fileSystem("CMAF segment output failed: \(failure)") }
+        guard let handle else { throw SegmentRecorderError.fileSystem("AVAssetWriter emitted no CMAF data") }
+        try handle.synchronize()
+        try handle.close()
+        self.handle = nil
+    }
+}
+
 /// Encodes the coordinator's bounded native sample queue to one MP4 per
-/// source and segment. Call `consume` and `stop` from one dedicated engine
-/// worker, never from an AVFoundation callback or UI/async-runtime thread.
-/// `CaptureCoordinator` provides the bounded upstream queue (64 events and
-/// 128 MiB); this sink does not create another unbounded sample queue.
+/// source and segment. Calls are serialized on a private queue so deadline
+/// finalization cannot race sample appends. `CaptureCoordinator` provides the
+/// bounded upstream queue (64 events and 128 MiB); this sink does not create
+/// another unbounded sample queue.
 public final class SegmentRecorder {
     public typealias EventHandler = @Sendable (SegmentRecorderEvent) -> Void
+    private let expectedSilenceNanoseconds: UInt64 = 1_000_000_000
+    private let maximumGapIntervalNanoseconds: UInt64 = 1_000_000_000
 
     private let sessionID: UUID
     private let originNanoseconds: UInt64
     private let outputDirectory: URL
     private let segmentDurationNanoseconds: UInt64
     private let eventHandler: EventHandler
+    private let stateQueue = DispatchQueue(label: "by.beloai.proctoring.segment-recorder")
+    private let rotationTimer: DispatchSourceTimer
     private var active: [String: ActiveSegment] = [:]
     private var nextSegmentIndex: [String: UInt64] = [:]
     private var lastEndNanoseconds: [String: UInt64] = [:]
     private var pendingDroppedCounts: [String: UInt64] = [:]
+    private var firstPendingDroppedTimestampNanoseconds: [String: UInt64] = [:]
+    private var lastPendingDroppedEndNanoseconds: [String: UInt64] = [:]
+    private var lastReportedGapEndNanoseconds: [String: UInt64] = [:]
+    private var silenceCoverage: [String: SourceSilenceCoverage] = [:]
     private var stopped = false
 
     public init(
         sessionID: UUID,
         originNanoseconds: UInt64,
         outputDirectory: URL,
+        nextSegmentIndices: [String: UInt64] = [:],
         segmentDurationSeconds: UInt32 = 30,
         onEvent: @escaping EventHandler
     ) throws {
@@ -106,26 +231,69 @@ public final class SegmentRecorder {
         self.sessionID = sessionID
         self.originNanoseconds = originNanoseconds
         self.outputDirectory = outputDirectory
+        self.nextSegmentIndex = nextSegmentIndices
         self.segmentDurationNanoseconds = UInt64(segmentDurationSeconds) * 1_000_000_000
         self.eventHandler = onEvent
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        self.rotationTimer = timer
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.flushDueSegmentsOnQueue(nowNanoseconds: hostTimeNanoseconds())
+        }
+        timer.resume()
     }
 
     public func consume(_ event: CaptureEvent) {
+        stateQueue.sync {
+            guard !stopped else { return }
+            switch event {
+            case .sample(let sample): consume(sample)
+            case .coverage(let coverage): consume(coverage)
+            }
+        }
+    }
+
+    /// Deterministic/manual deadline check using the same monotonic clock as
+    /// capture timestamps. A recorder-owned timer calls this check while live.
+    public func flushDueSegments(nowNanoseconds: UInt64) {
+        stateQueue.sync { flushDueSegmentsOnQueue(nowNanoseconds: nowNanoseconds) }
+    }
+
+    private func flushDueSegmentsOnQueue(nowNanoseconds: UInt64) {
         guard !stopped else { return }
-        switch event {
-        case .sample(let sample): consume(sample)
-        case .coverage(let coverage): consume(coverage)
+        tickSilenceCoverage(nowNanoseconds: nowNanoseconds)
+        for sourceID in active.keys.sorted() {
+            guard let segment = active[sourceID],
+                  nowNanoseconds >= segment.closeDeadlineNanoseconds else { continue }
+            finalize(sourceID: sourceID)
         }
     }
 
     /// Finalizes all active MP4s. Temporary files are kept if AVAssetWriter or
     /// the final atomic rename fails; failures are reported with their path.
     public func stop() {
-        guard !stopped else { return }
-        stopped = true
-        for sourceID in active.keys.sorted() {
-            finalize(sourceID: sourceID)
+        stateQueue.sync {
+            guard !stopped else { return }
+            stopped = true
+            rotationTimer.cancel()
+            for sourceID in pendingDroppedCounts.keys.sorted() {
+                emitPendingWriterDropGap(sourceID: sourceID)
+            }
+            // A zero origin is used by media-timeline fixtures whose PTS is
+            // not in the host clock domain. Do not compare those timestamps
+            // with wall-clock host time during stop.
+            if originNanoseconds > 0 {
+                let stopTime = hostTimeNanoseconds()
+                for sourceID in silenceCoverage.keys.sorted() {
+                    closeSilenceCoverage(sourceID: sourceID, through: stopTime, force: false,
+                                         reason: "source produced no samples before capture stopped")
+                }
+            }
+            for sourceID in active.keys.sorted() {
+                finalize(sourceID: sourceID)
+            }
         }
     }
 
@@ -140,16 +308,21 @@ public final class SegmentRecorder {
         }
 
         let timestamp = sample.timestampNanoseconds
-        let sampleEnd = max(timestamp &+ sampleDurationNanoseconds(sample.nativeSampleBuffer), timestamp &+ 1)
-        if let priorEnd = lastEndNanoseconds[sample.sourceID], timestamp > priorEnd {
-            let dropped = pendingDroppedCounts.removeValue(forKey: sample.sourceID) ?? 0
-            let threshold: UInt64 = sample.source == .microphone || sample.source == .systemAudio
-                ? 100_000_000
-                : 100_000_000
-            if dropped > 0 || timestamp - priorEnd > threshold {
-                emitGap(sourceID: sample.sourceID, startNs: priorEnd, endNs: timestamp,
-                        reason: dropped > 0 ? "capture queue dropped \(dropped) samples" : "sample timestamp discontinuity")
-            }
+        let sampleEnd = sampleIntervalEnd(
+            startNanoseconds: timestamp,
+            durationNanoseconds: sampleDurationNanoseconds(sample.nativeSampleBuffer)
+        )
+        if originNanoseconds > 0 {
+            closeSilenceCoverage(sourceID: sample.sourceID, through: timestamp, force: false,
+                                 reason: "source produced no samples after start or recovery")
+            silenceCoverage[sample.sourceID] = SourceSilenceCoverage(
+                nextGapStartNanoseconds: sampleEnd,
+                gapIsActive: false
+            )
+        }
+        let dropped = pendingDroppedCounts[sample.sourceID] ?? 0
+        if dropped > 0 {
+            emitPendingWriterDropGap(sourceID: sample.sourceID, through: timestamp)
         }
 
         let elapsed = timestamp - originNanoseconds
@@ -165,12 +338,19 @@ public final class SegmentRecorder {
             guard let segment = active[sample.sourceID] else { return }
             if !segment.input.isReadyForMoreMediaData {
                 pendingDroppedCounts[sample.sourceID, default: 0] += 1
-                lastEndNanoseconds[sample.sourceID] = sampleEnd
+                firstPendingDroppedTimestampNanoseconds[sample.sourceID] = min(
+                    firstPendingDroppedTimestampNanoseconds[sample.sourceID] ?? timestamp,
+                    timestamp
+                )
+                lastPendingDroppedEndNanoseconds[sample.sourceID] = max(
+                    lastPendingDroppedEndNanoseconds[sample.sourceID] ?? sampleEnd,
+                    sampleEnd
+                )
                 return
             }
-            let normalizedSample = try sampleBufferNormalizedToSessionOrigin(
+            let normalizedSample = try sampleBufferNormalizedToObjectOrigin(
                 sample.nativeSampleBuffer,
-                originNanoseconds: originNanoseconds
+                objectOriginNanoseconds: segment.firstTimestampNs
             )
             guard segment.input.append(normalizedSample) else {
                 let reason = segment.writer.error?.localizedDescription ?? "AVAssetWriter rejected a sample"
@@ -178,7 +358,16 @@ public final class SegmentRecorder {
                 return
             }
             segment.lastEndTimestampNs = max(segment.lastEndTimestampNs, sampleEnd)
-            lastEndNanoseconds[sample.sourceID] = sampleEnd
+            lastEndNanoseconds[sample.sourceID] = max(
+                lastEndNanoseconds[sample.sourceID] ?? sampleEnd,
+                sampleEnd
+            )
+            lastReportedGapEndNanoseconds.removeValue(forKey: sample.sourceID)
+            if sample.timestampNanoseconds >= segment.lastRecoveryCheckpointAtNs,
+               sample.timestampNanoseconds - segment.lastRecoveryCheckpointAtNs >= 1_000_000_000 {
+                try segment.outputSink.persistAcceptedTimestamp(sampleEnd)
+                segment.lastRecoveryCheckpointAtNs = sample.timestampNanoseconds
+            }
         } catch {
             fail(sourceID: sample.sourceID, reason: error.localizedDescription)
         }
@@ -187,23 +376,73 @@ public final class SegmentRecorder {
     private func consume(_ coverage: CaptureCoverage) {
         switch coverage {
         case .samplesDropped(let sourceID, let atNanoseconds, let count):
-            if let lastEnd = lastEndNanoseconds[sourceID], atNanoseconds > lastEnd {
-                emitGap(sourceID: sourceID, startNs: lastEnd, endNs: atNanoseconds,
+            if let start = lastEndNanoseconds[sourceID]
+                ?? firstPendingDroppedTimestampNanoseconds[sourceID], atNanoseconds > start {
+                emitGap(sourceID: sourceID, startNs: start, endNs: atNanoseconds,
                         reason: "capture queue dropped \(count) samples")
             }
-            pendingDroppedCounts.removeValue(forKey: sourceID)
+            emitPendingWriterDropGap(sourceID: sourceID, through: atNanoseconds)
+            clearPendingWriterDrops(sourceID: sourceID)
+            silenceCoverage[sourceID] = SourceSilenceCoverage(
+                nextGapStartNanoseconds: max(atNanoseconds, originNanoseconds), gapIsActive: false
+            )
         case .sourceInterrupted(let sourceID, let atNanoseconds, let reason):
+            closeSilenceCoverage(sourceID: sourceID, through: atNanoseconds, force: true, reason: reason)
             if let lastEnd = lastEndNanoseconds[sourceID], atNanoseconds > lastEnd {
                 emitGap(sourceID: sourceID, startNs: lastEnd, endNs: atNanoseconds, reason: reason)
             }
+            emitPendingWriterDropGap(sourceID: sourceID, through: atNanoseconds)
+            clearPendingWriterDrops(sourceID: sourceID)
+            silenceCoverage.removeValue(forKey: sourceID)
         case .sourceUnavailable(let sourceID, let atNanoseconds, let reason):
+            closeSilenceCoverage(sourceID: sourceID, through: atNanoseconds, force: true, reason: reason)
             if let lastEnd = lastEndNanoseconds[sourceID], atNanoseconds > lastEnd {
                 emitGap(sourceID: sourceID, startNs: lastEnd, endNs: atNanoseconds, reason: reason)
             }
+            emitPendingWriterDropGap(sourceID: sourceID, through: atNanoseconds)
+            clearPendingWriterDrops(sourceID: sourceID)
+            silenceCoverage.removeValue(forKey: sourceID)
             finalize(sourceID: sourceID)
-        case .sourceStarted, .sourceRecovered:
-            break
+        case .sourceStarted(let sourceID, let atNanoseconds),
+             .sourceRecovered(let sourceID, let atNanoseconds):
+            silenceCoverage[sourceID] = SourceSilenceCoverage(
+                nextGapStartNanoseconds: max(atNanoseconds, originNanoseconds), gapIsActive: false
+            )
         }
+    }
+
+    private func tickSilenceCoverage(nowNanoseconds: UInt64) {
+        for sourceID in silenceCoverage.keys.sorted() {
+            guard var coverage = silenceCoverage[sourceID],
+                  nowNanoseconds >= coverage.nextGapStartNanoseconds,
+                  nowNanoseconds - coverage.nextGapStartNanoseconds >= expectedSilenceNanoseconds else { continue }
+            let (chunkEnd, overflow) = coverage.nextGapStartNanoseconds
+                .addingReportingOverflow(maximumGapIntervalNanoseconds)
+            let end = overflow ? nowNanoseconds : min(nowNanoseconds, chunkEnd)
+            emitGap(sourceID: sourceID, startNs: coverage.nextGapStartNanoseconds, endNs: end,
+                    reason: "source produced no samples after start or recovery")
+            coverage.nextGapStartNanoseconds = end
+            coverage.gapIsActive = true
+            silenceCoverage[sourceID] = coverage
+        }
+    }
+
+    private func closeSilenceCoverage(sourceID: String, through endNanoseconds: UInt64,
+                                      force: Bool, reason: String) {
+        guard var coverage = silenceCoverage[sourceID],
+              endNanoseconds > coverage.nextGapStartNanoseconds else { return }
+        let duration = endNanoseconds - coverage.nextGapStartNanoseconds
+        guard force || coverage.gapIsActive || duration >= expectedSilenceNanoseconds else { return }
+        while coverage.nextGapStartNanoseconds < endNanoseconds {
+            let (chunkEnd, overflow) = coverage.nextGapStartNanoseconds
+                .addingReportingOverflow(maximumGapIntervalNanoseconds)
+            let intervalEnd = overflow ? endNanoseconds : min(endNanoseconds, chunkEnd)
+            emitGap(sourceID: sourceID, startNs: coverage.nextGapStartNanoseconds,
+                    endNs: intervalEnd, reason: reason)
+            coverage.nextGapStartNanoseconds = intervalEnd
+            coverage.gapIsActive = true
+        }
+        silenceCoverage[sourceID] = coverage
     }
 
     private func makeSegment(for sample: CaptureSample, windowIndex: UInt64) throws -> ActiveSegment {
@@ -219,12 +458,42 @@ public final class SegmentRecorder {
             .appendingPathComponent(".\(objectID.uuidString).pending.mp4")
         let finalURL = temporaryURL.deletingLastPathComponent()
             .appendingPathComponent("\(objectID.uuidString).mp4")
+        let recoveryURL = temporaryURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(objectID.uuidString).recovery.json")
         try FileManager.default.createDirectory(
             at: temporaryURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let writer = try AVAssetWriter(outputURL: temporaryURL, fileType: .mp4)
+        let contentType = sample.source == .display || sample.source == .camera ? "video/mp4" : "audio/mp4"
+        let recovery = SegmentRecoverySidecar(
+            schemaVersion: 1,
+            state: "active",
+            sessionId: sessionID.uuidString.lowercased(),
+            objectId: objectID.uuidString.lowercased(),
+            sourceId: sourceID,
+            segmentIndex: index,
+            timelineOriginNanoseconds: originNanoseconds,
+            firstTimestampNanoseconds: sample.timestampNanoseconds,
+            lastAcceptedTimestampNanoseconds: sample.timestampNanoseconds,
+            startedAtMs: max(1, timelineMilliseconds(sample.timestampNanoseconds)),
+            contentType: contentType,
+            pendingMediaFileName: temporaryURL.lastPathComponent,
+            finalMediaFileName: finalURL.lastPathComponent,
+            interruptionEventAtMs: nil,
+            partialMediaPresent: nil,
+            safeByteLength: nil,
+            safeEndTimestampNanoseconds: nil
+        )
+        guard let mp4Type = UTType(AVFileType.mp4.rawValue) else {
+            throw SegmentRecorderError.writer("MP4 content type is unavailable")
+        }
+        let writer = AVAssetWriter(contentType: mp4Type)
         writer.shouldOptimizeForNetworkUse = true
+        // Delegate output keeps the closed object as init + CMAF media segment;
+        // normal file-output mode would defragment it at successful finish.
+        writer.outputFileTypeProfile = .mpeg4CMAFCompliant
+        writer.preferredOutputSegmentInterval = CMTime(value: 2, timescale: 1)
+        writer.initialSegmentStartTime = .zero
         let formatHint = CMSampleBufferGetFormatDescription(sample.nativeSampleBuffer)
         let settings = try outputSettings(for: sample)
         let input = AVAssetWriterInput(mediaType: mediaType(for: sample.source),
@@ -235,23 +504,37 @@ public final class SegmentRecorder {
             throw SegmentRecorderError.writer("AVAssetWriter cannot add the \(sample.source.rawValue) input")
         }
         writer.add(input)
+        let outputSink = CMAFSegmentOutputSink(destination: temporaryURL, recoveryURL: recoveryURL,
+                                               recoverySidecar: recovery, firstTimestampNs: sample.timestampNanoseconds)
+        writer.delegate = outputSink
+        // The marker is fully durable before AVAssetWriter starts creating or
+        // mutating the output file.
+        try writeRecoverySidecar(recovery, to: recoveryURL)
         guard writer.startWriting() else {
             throw SegmentRecorderError.writer(writer.error?.localizedDescription ?? "AVAssetWriter failed to start")
         }
-        let presentation = CMTime(value: Int64(sample.timestampNanoseconds - originNanoseconds), timescale: 1_000_000_000)
-        // The MP4 file is independently playable; segment metadata preserves
-        // its session-relative placement for synchronized playback.
-        writer.startSession(atSourceTime: presentation)
+        // Every object starts at presentation time zero. Its sidecar keeps the
+        // session-relative interval for synchronized playback.
+        writer.startSession(atSourceTime: .zero)
         nextSegmentIndex[sourceID] = index + 1
+        let nextBoundaryIndex = windowIndex == UInt64.max ? UInt64.max : windowIndex + 1
+        let boundaryOffset = nextBoundaryIndex.multipliedReportingOverflow(by: segmentDurationNanoseconds)
+        let absoluteBoundary = originNanoseconds.addingReportingOverflow(boundaryOffset.partialValue)
+        let closeDeadline = boundaryOffset.overflow || absoluteBoundary.overflow
+            ? UInt64.max
+            : absoluteBoundary.partialValue
         return ActiveSegment(
             objectID: objectID,
             windowIndex: windowIndex,
             temporaryURL: temporaryURL,
             finalURL: finalURL,
-            contentType: sample.source == .display || sample.source == .camera ? "video/mp4" : "audio/mp4",
+            recoveryURL: recoveryURL,
+            contentType: contentType,
             writer: writer,
             input: input,
+            outputSink: outputSink,
             firstTimestampNs: sample.timestampNanoseconds,
+            closeDeadlineNanoseconds: closeDeadline,
             lastEndTimestampNs: sample.timestampNanoseconds
         )
     }
@@ -315,6 +598,8 @@ public final class SegmentRecorder {
             return
         }
         do {
+            try segment.outputSink.persistAcceptedTimestamp(segment.lastEndTimestampNs)
+            try segment.outputSink.finish()
             let file = try FileHandle(forWritingTo: segment.temporaryURL)
             try file.synchronize()
             try file.close()
@@ -326,7 +611,8 @@ public final class SegmentRecorder {
             let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             guard size > 0 else { throw SegmentRecorderError.fileSystem("finalized MP4 is empty") }
             let startedAtMs = timelineMilliseconds(segment.firstTimestampNs)
-            let endedAtMs = max(startedAtMs + 1, timelineMilliseconds(segment.lastEndTimestampNs))
+            let endedAtMs = max(startedAtMs == Int64.max ? Int64.max : startedAtMs + 1,
+                                timelineMilliseconds(segment.lastEndTimestampNs))
             let segmentIndex = nextSegmentIndex[sourceID, default: 1] - 1
             try writeMetadataSidecar(
                 for: segment,
@@ -336,6 +622,8 @@ public final class SegmentRecorder {
                 endedAtMs: endedAtMs,
                 sizeBytes: size
             )
+            try FileManager.default.removeItem(at: segment.recoveryURL)
+            try synchronizeDirectory(segment.recoveryURL.deletingLastPathComponent())
             eventHandler(.finalized(FinalizedCaptureSegment(
                 objectID: segment.objectID,
                 sourceID: sourceID,
@@ -398,26 +686,57 @@ public final class SegmentRecorder {
     }
 
     private func fail(sourceID: String, reason: String) {
+        emitPendingWriterDropGap(sourceID: sourceID)
         let failed = active.removeValue(forKey: sourceID)
         eventHandler(.sourceFailure(sourceID: sourceID, reason: reason,
                                     preservedTemporaryFile: failed?.temporaryURL))
     }
 
+    private func emitPendingWriterDropGap(sourceID: String, through: UInt64? = nil) {
+        let dropped = pendingDroppedCounts[sourceID] ?? 0
+        guard dropped > 0 else { return }
+        let end = max(lastPendingDroppedEndNanoseconds[sourceID] ?? 0, through ?? 0)
+        guard let missing = droppedSampleCoverageRange(
+            lastAcceptedEndNanoseconds: lastEndNanoseconds[sourceID],
+            firstDroppedTimestampNanoseconds: firstPendingDroppedTimestampNanoseconds[sourceID],
+            resumedAtNanoseconds: end
+        ) else { return }
+        pendingDroppedCounts.removeValue(forKey: sourceID)
+        firstPendingDroppedTimestampNanoseconds.removeValue(forKey: sourceID)
+        lastPendingDroppedEndNanoseconds.removeValue(forKey: sourceID)
+        emitGap(sourceID: sourceID, startNs: missing.lowerBound, endNs: missing.upperBound,
+                reason: "capture writer dropped \(dropped) samples")
+    }
+
+    private func clearPendingWriterDrops(sourceID: String) {
+        pendingDroppedCounts.removeValue(forKey: sourceID)
+        firstPendingDroppedTimestampNanoseconds.removeValue(forKey: sourceID)
+        lastPendingDroppedEndNanoseconds.removeValue(forKey: sourceID)
+    }
+
     private func emitGap(sourceID: String, startNs: UInt64, endNs: UInt64, reason: String) {
-        guard endNs > startNs,
-              startNs >= originNanoseconds,
+        guard let unreported = unreportedCoverageGapRange(
+            startNanoseconds: startNs,
+            endNanoseconds: endNs,
+            lastReportedEndNanoseconds: lastReportedGapEndNanoseconds[sourceID]
+        ),
+              unreported.lowerBound >= originNanoseconds,
               endNs >= originNanoseconds else { return }
-        let startedAtMs = Int64((startNs - originNanoseconds) / 1_000_000)
+        lastReportedGapEndNanoseconds[sourceID] = unreported.upperBound
+        let startedAtMs = Int64((unreported.lowerBound - originNanoseconds) / 1_000_000)
         eventHandler(.coverageGap(CaptureCoverageGap(
             sourceID: sourceID,
             startedAtMs: startedAtMs,
-            endedAtMs: max(startedAtMs + 1, Int64((endNs - originNanoseconds) / 1_000_000)),
+            endedAtMs: max(startedAtMs == Int64.max ? Int64.max : startedAtMs + 1,
+                           Int64(min((unreported.upperBound - originNanoseconds) / 1_000_000,
+                                     UInt64(Int64.max)))),
             reason: reason
         )))
     }
 
     private func timelineMilliseconds(_ timestamp: UInt64) -> Int64 {
-        Int64((timestamp >= originNanoseconds ? timestamp - originNanoseconds : 0) / 1_000_000)
+        let milliseconds = (timestamp >= originNanoseconds ? timestamp - originNanoseconds : 0) / 1_000_000
+        return Int64(min(milliseconds, UInt64(Int64.max)))
     }
 
     private func sampleDurationNanoseconds(_ sampleBuffer: CMSampleBuffer) -> UInt64 {
@@ -432,10 +751,38 @@ public final class SegmentRecorder {
     }
 }
 
-/// AVAssetWriter receives session-relative timestamps so independent source
-/// files share the same zero point. Capture keeps the original monotonic
-/// timestamps for gap accounting and recovery metadata.
-private func sampleBufferNormalizedToSessionOrigin(_ sampleBuffer: CMSampleBuffer, originNanoseconds: UInt64) throws -> CMSampleBuffer {
+func sampleIntervalEnd(startNanoseconds: UInt64, durationNanoseconds: UInt64) -> UInt64 {
+    let duration = max(durationNanoseconds, 1)
+    let (end, overflow) = startNanoseconds.addingReportingOverflow(duration)
+    return overflow ? UInt64.max : end
+}
+
+/// Returns the media interval whose samples were lost before capture resumed.
+/// When no sample has been accepted yet, the first dropped timestamp is the
+/// earliest safe point from which to mark missing coverage.
+func droppedSampleCoverageRange(
+    lastAcceptedEndNanoseconds: UInt64?,
+    firstDroppedTimestampNanoseconds: UInt64?,
+    resumedAtNanoseconds: UInt64
+) -> Range<UInt64>? {
+    guard let start = lastAcceptedEndNanoseconds ?? firstDroppedTimestampNanoseconds,
+          resumedAtNanoseconds > start else { return nil }
+    return start..<resumedAtNanoseconds
+}
+
+func unreportedCoverageGapRange(
+    startNanoseconds: UInt64,
+    endNanoseconds: UInt64,
+    lastReportedEndNanoseconds: UInt64?
+) -> Range<UInt64>? {
+    let start = max(startNanoseconds, lastReportedEndNanoseconds ?? startNanoseconds)
+    guard endNanoseconds > start else { return nil }
+    return start..<endNanoseconds
+}
+
+/// AVAssetWriter receives object-local timestamps. Capture keeps original
+/// monotonic timestamps for coverage and recovery metadata.
+private func sampleBufferNormalizedToObjectOrigin(_ sampleBuffer: CMSampleBuffer, objectOriginNanoseconds: UInt64) throws -> CMSampleBuffer {
     var needed: CMItemCount = 0
     var status = CMSampleBufferGetSampleTimingInfoArray(
         sampleBuffer,
@@ -458,7 +805,7 @@ private func sampleBufferNormalizedToSessionOrigin(_ sampleBuffer: CMSampleBuffe
     guard status == noErr else {
         throw SegmentRecorderError.writer("could not copy sample timing information")
     }
-    let origin = CMTime(value: Int64(originNanoseconds), timescale: 1_000_000_000)
+    let origin = CMTime(value: Int64(objectOriginNanoseconds), timescale: 1_000_000_000)
     for index in timings.indices {
         if timings[index].presentationTimeStamp.isValid && timings[index].presentationTimeStamp.isNumeric {
             timings[index].presentationTimeStamp = CMTimeSubtract(timings[index].presentationTimeStamp, origin)
@@ -481,6 +828,33 @@ private func sampleBufferNormalizedToSessionOrigin(_ sampleBuffer: CMSampleBuffe
         throw SegmentRecorderError.writer("could not normalize sample timestamps")
     }
     return copy
+}
+
+private func writeRecoverySidecar(_ sidecar: SegmentRecoverySidecar, to destination: URL) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let contents = try encoder.encode(sidecar)
+    let directory = destination.deletingLastPathComponent()
+    let temporaryURL = directory.appendingPathComponent(".\(sidecar.objectId).recovery.pending")
+    guard FileManager.default.createFile(atPath: temporaryURL.path, contents: contents,
+                                         attributes: [.posixPermissions: 0o600]) else {
+        throw SegmentRecorderError.fileSystem("could not create segment recovery sidecar")
+    }
+    let file = try FileHandle(forWritingTo: temporaryURL)
+    try file.synchronize()
+    try file.close()
+    guard Darwin.rename(temporaryURL.path, destination.path) == 0 else {
+        throw SegmentRecorderError.fileSystem("segment recovery sidecar atomic rename failed (errno \(errno))")
+    }
+    try synchronizeDirectory(directory)
+}
+
+private func hostTimeNanoseconds() -> UInt64 {
+    let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+    guard hostTime.isValid, hostTime.isNumeric else { return 0 }
+    let nanoseconds = CMTimeConvertScale(hostTime, timescale: 1_000_000_000,
+                                         method: .roundTowardPositiveInfinity)
+    return nanoseconds.isNumeric && nanoseconds.value > 0 ? UInt64(nanoseconds.value) : 0
 }
 
 private enum SegmentRecorderError: Error, LocalizedError {

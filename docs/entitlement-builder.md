@@ -21,6 +21,15 @@ syntax (no paths or arguments), a 30–3,600 second sampling interval, and at
 most 2,048 serialized JSON bytes. These bounds match server admission
 validation. Policy selection remains a host decision.
 
+For live review, the host may provide `live_media_policy` only with the
+`live:publish` scope. Omission preserves the screen-share-only policy. The
+allowlist must contain `screen_share`, use a positive version, and contain no
+duplicate sources. Optional `microphone`, `camera`, or `system_audio` sources
+are not published merely because they are in the host allowlist: the
+participant must separately consent for the exact admitted session and policy
+version, and the server removes the active publisher when that consent is
+revoked. Recording capture permissions do not imply live-publication consent.
+
 The builder deliberately has no `upload_deadline` input. It derives:
 
 ```text
@@ -50,7 +59,7 @@ used to build the host policy. The emitted object is shaped as:
         "host_reference": "opaque-recording-map",
         "session_id": null,
         "collection_id": "00000000-0000-0000-0000-00000000002a",
-        "scopes": ["analysis:process-risk", "evidence:write", "session:create", "session:write"],
+        "scopes": ["analysis:process-risk", "evidence:write", "live:publish", "session:create", "session:write"],
         "capture_policy_version": 3,
         "recording_deadline": 1900000000,
         "upload_deadline": 1900604800,
@@ -59,6 +68,10 @@ used to build the host policy. The emitted object is shaped as:
           "version": "host-policy-2026-01",
           "snapshot_interval_secs": 60,
           "rules": [{ "id": "rule-1", "executable_names": ["example-tool.exe"] }]
+        },
+        "live_media_policy": {
+          "version": 1,
+          "allowed_sources": ["screen_share", "microphone"]
         }
       }]
     }

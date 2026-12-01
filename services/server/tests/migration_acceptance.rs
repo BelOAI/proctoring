@@ -76,12 +76,105 @@ async fn migrations_apply_and_preserve_operational_invariants() {
     assert!(
         has_index(
             &pool,
+            "audit_events_session_cursor_unique",
+            "UNIQUE INDEX audit_events_session_cursor_unique ON public.audit_events USING btree (session_id, cursor)",
+        )
+        .await,
+        "audit cursors must be unique within each session"
+    );
+    assert!(
+        has_index(
+            &pool,
             "live_view_leases_unremoved_expiry",
             "USING btree (expires_at, lease_id) INCLUDE (session_id, role, revoked_at, participant_identity) WHERE (removed_at IS NULL)",
         )
         .await,
         "live-view reconciliation and metric scans must exclude retained removed-lease history"
     );
+    assert!(
+        has_index(
+            &pool,
+            "live_view_leases_removal_retry",
+            "(removal_retry_at NULLS FIRST, expires_at, lease_id)",
+        )
+        .await,
+        "live-view removal retries must use the due-first partial queue index"
+    );
+    assert!(
+        has_index(
+            &pool,
+            "evidence_upload_pending_age",
+            "USING btree (created_at) WHERE (state = 'uploading'",
+        )
+        .await,
+        "oldest pending upload metric must use the uploading-only queue index"
+    );
+    let removal_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='live_view_leases' AND column_name IN ('removal_attempts','removal_retry_at','removal_claimed_until') ORDER BY column_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read live-view removal retry columns");
+    assert_eq!(
+        removal_columns,
+        vec![
+            "removal_attempts".to_owned(),
+            "removal_claimed_until".to_owned(),
+            "removal_retry_at".to_owned(),
+        ],
+        "live-view retry state must be durable in PostgreSQL"
+    );
+
+    let live_media_policy_column: Option<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='sessions' AND column_name='live_media_policy'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read admitted live-media policy column");
+    assert_eq!(
+        live_media_policy_column.as_deref(),
+        Some("live_media_policy")
+    );
+    let consent_table: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.live_media_consents', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read live-media consent table");
+    assert!(
+        consent_table,
+        "live-media consent must be persisted per session"
+    );
+    let annotation_interval_column: Option<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='review_annotations' AND column_name='ended_at_ms'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read review annotation interval column");
+    assert_eq!(annotation_interval_column.as_deref(), Some("ended_at_ms"));
+
+    let multipart_key_not_null: bool = sqlx::query_scalar(
+        "SELECT is_nullable='NO' FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='evidence_multipart_uploads' AND column_name='object_key'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read multipart attempt object key column");
+    assert!(multipart_key_not_null);
+    let attempt_key_ledger: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.evidence_multipart_attempt_keys', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read multipart key ledger table");
+    assert!(attempt_key_ledger);
+    let multipart_state_constraint: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='evidence_multipart_uploads'::regclass AND conname='evidence_multipart_uploads_state_check'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read multipart operation state constraint");
+    assert!(multipart_state_constraint.contains("checking"));
+    assert!(multipart_state_constraint.contains("completing"));
 
     let lease_constraints: Vec<String> = sqlx::query_scalar(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'live_view_leases'::regclass ORDER BY conname",
@@ -125,6 +218,168 @@ async fn migrations_apply_and_preserve_operational_invariants() {
     .execute(&mut *tx)
     .await
     .expect("insert representative session");
+
+    let default_live_media_policy: serde_json::Value =
+        sqlx::query_scalar("SELECT live_media_policy FROM sessions WHERE id=$1")
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read compatibility live-media policy");
+    assert_eq!(
+        default_live_media_policy,
+        serde_json::json!({"version": 1, "allowed_sources": ["screen_share"]}),
+        "existing session inserts must remain screen-share-only by default"
+    );
+
+    let pending_upload_id = Uuid::new_v4();
+    let pending_validation_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO evidence_objects(session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,content_type,sha256,content_md5,object_key) VALUES($1,$2,'display:1',0,1,2,1,'video/mp4',repeat('0',64),'d41d8cd98f00b204e9800998ecf8427e','migration/object/pending-upload')")
+        .bind(session_id)
+        .bind(pending_upload_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert pending evidence upload metric fixture");
+    let multipart_id = format!("migration-upload-{}", Uuid::new_v4());
+    sqlx::query("INSERT INTO evidence_multipart_uploads(session_id,object_id,upload_id,state,part_size_bytes,object_key) VALUES($1,$2,$3,'active',5242880,'migration/object/pending-upload')")
+        .bind(session_id).bind(pending_upload_id).bind(&multipart_id)
+        .execute(&mut *tx).await.expect("insert multipart key fixture");
+    sqlx::query("INSERT INTO evidence_multipart_attempt_keys(session_id,object_id,object_key) VALUES($1,$2,'migration/object/pending-upload')")
+        .bind(session_id).bind(pending_upload_id).execute(&mut *tx).await
+        .expect("retain multipart attempt key for purge");
+    let multipart_key_is_ledgered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM evidence_multipart_attempt_keys WHERE session_id=$1 AND object_id=$2 AND object_key='migration/object/pending-upload')",
+    )
+    .bind(session_id)
+    .bind(pending_upload_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read multipart attempt key fixture");
+    assert!(multipart_key_is_ledgered);
+    sqlx::query("INSERT INTO evidence_objects(session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,content_type,sha256,content_md5,object_key,state,storage_etag,stored_size_bytes,verified_at) VALUES($1,$2,'display:2',0,1,2,1,'video/mp4',repeat('0',64),'d41d8cd98f00b204e9800998ecf8427e','migration/object/pending-validation','verified','etag',1,now())")
+        .bind(session_id)
+        .bind(pending_validation_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert pending media-validation metric fixture");
+    // Older clients omit the field and remain on the legacy MP4 path.
+    let legacy_profile: Option<String> = sqlx::query_scalar(
+        "SELECT media_profile FROM evidence_objects WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(pending_upload_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(legacy_profile.is_none());
+    sqlx::query(
+        "UPDATE evidence_objects SET media_profile='fmp4-v1' WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(pending_validation_id)
+    .execute(&mut *tx)
+    .await
+    .expect("store a known recording profile on existing MP4 content types");
+    sqlx::query("SAVEPOINT invalid_evidence_profile")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let invalid_profile = sqlx::query("UPDATE evidence_objects SET media_profile='fmp4-v1',size_bytes=67108865 WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(pending_upload_id).execute(&mut *tx).await
+        .expect_err("fMP4 must obey its independent size bound");
+    assert_eq!(
+        invalid_profile
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("23514")
+    );
+    sqlx::query("ROLLBACK TO SAVEPOINT invalid_evidence_profile")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SAVEPOINT invalid_fmp4_duration")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let invalid_duration = sqlx::query("UPDATE evidence_objects SET ended_at_ms=started_at_ms+30001,media_profile='fmp4-v1' WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(pending_upload_id).execute(&mut *tx).await
+        .expect_err("fMP4 objects must not exceed the 30-second capture window");
+    assert_eq!(
+        invalid_duration
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("23514")
+    );
+    sqlx::query("ROLLBACK TO SAVEPOINT invalid_fmp4_duration")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let (upload_age, validation_age): (Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT (SELECT EXTRACT(EPOCH FROM (now()-created_at))::float8 FROM evidence_objects WHERE state='uploading' ORDER BY created_at LIMIT 1), (SELECT EXTRACT(EPOCH FROM (now()-verified_at))::float8 FROM evidence_objects WHERE state='verified' AND media_validation_status='pending' ORDER BY verified_at LIMIT 1)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("sample evidence upload and media-validation queue ages");
+    assert!(upload_age.is_some_and(|age| age >= 0.0));
+    assert!(validation_age.is_some_and(|age| age >= 0.0));
+
+    sqlx::query("INSERT INTO review_annotations(session_id,annotation_id,sequence,actor_subject,at_ms,ended_at_ms,text) VALUES($1,$2,1,'reviewer',1000,1500,'highlighted interval')")
+        .bind(session_id)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("persist ordered review interval");
+    sqlx::query("SAVEPOINT invalid_review_interval")
+        .execute(&mut *tx)
+        .await
+        .expect("create invalid interval savepoint");
+    let invalid_review_interval = sqlx::query("INSERT INTO review_annotations(session_id,annotation_id,sequence,actor_subject,at_ms,ended_at_ms,text) VALUES($1,$2,2,'reviewer',1500,1499,'invalid interval')")
+        .bind(session_id)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect_err("reversed review interval must be rejected");
+    assert!(
+        invalid_review_interval
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| code == "23514"),
+        "invalid review interval must fail its check constraint"
+    );
+    sqlx::query("ROLLBACK TO SAVEPOINT invalid_review_interval")
+        .execute(&mut *tx)
+        .await
+        .expect("recover transaction after invalid review interval");
+
+    sqlx::query("INSERT INTO live_media_consents(session_id,source,policy_version,accepted_at) VALUES($1,'microphone',1,now())")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .expect("persist session-bound live-media consent");
+    sqlx::query("SAVEPOINT invalid_live_media_source")
+        .execute(&mut *tx)
+        .await
+        .expect("create invalid live-media source savepoint");
+    let invalid_live_media_source = sqlx::query("INSERT INTO live_media_consents(session_id,source,policy_version,accepted_at) VALUES($1,'desktop',1,now())")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .expect_err("unknown live-media sources must be rejected");
+    assert!(
+        invalid_live_media_source
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| code == "23514"),
+        "invalid live-media source must fail its check constraint"
+    );
+    sqlx::query("ROLLBACK TO SAVEPOINT invalid_live_media_source")
+        .execute(&mut *tx)
+        .await
+        .expect("recover transaction after invalid live-media source");
 
     sqlx::query("SAVEPOINT duplicate_admission")
         .execute(&mut *tx)
@@ -189,6 +444,14 @@ async fn migrations_apply_and_preserve_operational_invariants() {
     .await
     .expect("read assigned outbox cursors");
     assert_eq!(outbox_rows, [(1, collection_id), (2, collection_id)]);
+
+    let audit_cursors: Vec<i64> =
+        sqlx::query_scalar("SELECT cursor FROM audit_events WHERE session_id=$1 ORDER BY cursor")
+            .bind(session_id)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("read transactionally assigned audit cursors");
+    assert_eq!(audit_cursors, [1, 2]);
 
     sqlx::query("SAVEPOINT invalid_lease_role")
         .execute(&mut *tx)

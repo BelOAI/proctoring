@@ -19,6 +19,10 @@ AAC-only MP4 segments. Finalized segments go through the Windows segment sink
 into the SQLite-backed local evidence journal. Stop shuts down acquisition,
 drains the bounded packet queue, finalizes encoders, appends a terminal event,
 and leaves session upload/finalization to the shared client engine.
+The video track is capped at 30 fps; faster Graphics Capture updates inside an
+already covered frame interval are skipped so encoded sample durations do not
+overlap. Audio packets that overlap the preceding packet are reported as
+unavailable instead of being written into a structurally invalid track.
 
 Display frames are also sampled for native OCR at most once per canonical
 display source every ten seconds. The recording worker makes a bounded
@@ -27,13 +31,13 @@ pending sample per display. One OCR worker processes samples serially, so a
 four-display burst retains all four samples while keeping total outstanding
 samples at four pending plus one active. Each raw sample is at most 8.4 MB at
 four bytes per pixel, bounding sample pixel storage to 42 MB / 40.1 MiB total;
-the active PPM conversion adds at most 6.3 MB. Tesseract discovery/inference
-and journal writes run on the separate OCR worker. The adapter normalizes Windows Graphics Capture's
+the active PPM conversion adds at most 6.3 MB. Tesseract C API initialization/inference and journal writes run on the separate
+OCR worker. The adapter normalizes Windows Graphics Capture's
 `Rgba8`/`Bgra8` format names before conversion and preserves source pixels'
 channel order. OCR never sends frame pixels through Tauri IPC. Results use the
 shared `analysis.ocr` event with recording timeline offsets, runtime/model
 provenance, and explicit unavailable/failed states. Queue saturation is
-recorded separately as `analysis.ocr_overload`. Tesseract and its traineddata
+recorded separately as `analysis.ocr_overload`. The Tesseract shared library and its traineddata
 are not bundled, so absent runtime/model files produce unavailable results.
 This integration has not been built or qualified on Windows hardware; it does
 not establish OCR accuracy or full screen-text coverage.

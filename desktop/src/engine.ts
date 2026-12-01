@@ -17,11 +17,13 @@ export type DesktopStatus = {
     blockers: string[];
   };
   queuedEvents: number;
+  pendingEvidenceUploads: number;
+  confirmedEvidenceUploads: number;
 };
 
-export type LocalSession = { id: string; status: string; createdAt: number; recordingDeadline: number; uploadDeadline: number };
+export type LocalSession = { id: string; status: string; createdAt: number; recordingDeadline: number; uploadDeadline: number; pendingSegments: number; confirmedSegments: number; waitingRetrySegments: number; interruptedSegments: number; lastUploadError: string | null };
 export type AuthorizationStatus = {
-  state: "signed_out" | "authorizing" | "processing" | "admitted" | "error" | "unavailable";
+  state: "signed_out" | "authorizing" | "processing" | "admitted" | "completed" | "error" | "unavailable";
   message: string;
   sessionId: string | null;
 };
@@ -52,12 +54,17 @@ export type LivePublisherStatus = {
 export type LinuxLivePublisherStatus = {
   state: string; sessionId: string | null; leaseId: string | null; room: string | null;
   expiresAt: number | null; transport: string; source: string; message: string;
-  publishedFrames: number; droppedFrames: number;
+  publishedFrames: number; droppedFrames: number; publishedAudioFrames: number; droppedAudioChunks: number;
+  publishedCameraFrames: number; droppedCameraFrames: number;
+  publishedSystemAudioFrames: number; droppedSystemAudioChunks: number;
 };
 export type WindowsLivePublisherStatus = {
   state: string; sessionId: string | null; leaseId: string | null; room: string | null;
   expiresAt: number | null; transport: string; source: string; message: string;
-  publishedFrames: number; droppedFrames: number; leaseRelease: string;
+  publishedFrames: number; droppedFrames: number; publishedAudioFrames: number;
+  droppedAudioChunks: number; publishedCameraFrames: number; droppedCameraFrames: number;
+  publishedSystemAudioFrames: number; droppedSystemAudioChunks: number;
+  leaseRelease: string;
 };
 export type MacLivePublisherStatus = LinuxLivePublisherStatus;
 export type WindowsCaptureDevices = {
@@ -66,7 +73,7 @@ export type WindowsCaptureDevices = {
 };
 export type WindowsRecordingStatus = {
   state: string; sessionId: string | null; elapsedMs: number; finalizedSegments: number;
-  displayFrames: number; cameraFrames: number; audioChunks: number; coverageRecords: number;
+  displayFrames: number; cameraFrames: number; audioChunks: number; coverageRecords: number; systemAudioCaptured: boolean;
   unavailableSources: number; droppedPackets: number; lastError: string | null;
 };
 export type GazeCalibrationStatus = {
@@ -74,11 +81,12 @@ export type GazeCalibrationStatus = {
   nextTarget: string | null; completedTargets: number; totalTargets: number;
   samplesPerTarget: number[]; requiredSamplesPerTarget: number;
   calibrationId: string | null; message: string | null;
+  backendAvailability: { available: boolean; reason: string | null };
 };
 export type WindowsGazeCalibrationStatus = GazeCalibrationStatus;
 export type MacGazeCalibrationStatus = GazeCalibrationStatus;
 export type LinuxGazeCalibrationStatus = GazeCalibrationStatus;
-export type SessionCompletionReport = { manifest: { manifest_id: string; object_count: number; capture_status: string; storage_status: string }; cleanedSegments: number };
+export type SessionCompletionReport = { manifest: { manifest_id: string; object_count: number; capture_status: string; storage_status: string; media_validation_status: string; review_status: string }; cleanedSegments: number };
 export type EngineEvent = {
   id: string; sessionId: string; sequence: number; kind: string;
   payload: unknown; createdAt: number;
@@ -87,6 +95,7 @@ export type EngineEvent = {
 // All webview-to-engine calls go through this typed command boundary.
 export const engine = {
   status: () => invoke<DesktopStatus>("desktop_status"),
+  checkUpdateSafety: () => invoke<void>("check_update_safety"),
   sessions: () => invoke<LocalSession[]>("local_sessions"),
   createDraft: () => invoke<LocalSession>("create_local_session"),
   pendingEvents: (limit = 100) => invoke<EngineEvent[]>("pending_events", { limit }),
@@ -104,6 +113,7 @@ export const engine = {
   linuxAudioDevices: () => invoke<LinuxAudioDevice[]>("linux_audio_devices"),
   linuxCameraDevices: () => invoke<LinuxCameraDevice[]>("linux_camera_devices"),
   linuxCaptureStatus: () => invoke<LinuxCaptureStatus>("linux_capture_status"),
+  linuxEndRawCapture: () => invoke<LinuxCaptureStatus>("linux_end_raw_capture"),
   linuxRecorderStatus: () => invoke<LinuxRecorderStatus>("linux_recording_status"),
   linuxStartRecording: (sessionId: string, audioSources: LinuxAudioSelection[], cameraDeviceId: string) =>
     invoke<LinuxCaptureStatus>("linux_start_recording", { sessionId, audioSources, cameraDeviceId }),
@@ -113,13 +123,13 @@ export const engine = {
   livePublisherRenew: () => invoke<LivePublisherStatus>("live_publisher_renew"),
   livePublisherStop: () => invoke<LivePublisherStatus>("live_publisher_stop"),
   linuxLivePublisherStatus: () => invoke<LinuxLivePublisherStatus>("linux_live_publisher_status"),
-  linuxLivePublisherStart: (sessionId: string) => invoke<LinuxLivePublisherStatus>("linux_live_publisher_start", { sessionId }),
+  linuxLivePublisherStart: (sessionId: string, publishMicrophone = false, publishCamera = false, publishSystemAudio = false) => invoke<LinuxLivePublisherStatus>("linux_live_publisher_start", { sessionId, publishMicrophone, publishCamera, publishSystemAudio }),
   linuxLivePublisherStop: () => invoke<LinuxLivePublisherStatus>("linux_live_publisher_stop"),
   windowsLivePublisherStatus: () => invoke<WindowsLivePublisherStatus>("windows_live_publisher_status"),
-  windowsLivePublisherStart: (sessionId: string, sourceId: string) => invoke<WindowsLivePublisherStatus>("windows_live_publisher_start", { sessionId, sourceId }),
+  windowsLivePublisherStart: (sessionId: string, sourceId: string, publishMicrophone: boolean, publishCamera = false, publishSystemAudio = false) => invoke<WindowsLivePublisherStatus>("windows_live_publisher_start", { sessionId, sourceId, publishMicrophone, publishCamera, publishSystemAudio }),
   windowsLivePublisherStop: () => invoke<WindowsLivePublisherStatus>("windows_live_publisher_stop"),
   macLivePublisherStatus: () => invoke<MacLivePublisherStatus>("mac_live_publisher_status"),
-  macLivePublisherStart: (sessionId: string) => invoke<MacLivePublisherStatus>("mac_live_publisher_start", { sessionId }),
+  macLivePublisherStart: (sessionId: string, publishMicrophone = false, publishCamera = false, publishSystemAudio = false) => invoke<MacLivePublisherStatus>("mac_live_publisher_start", { sessionId, publishMicrophone, publishCamera, publishSystemAudio }),
   macLivePublisherStop: () => invoke<MacLivePublisherStatus>("mac_live_publisher_stop"),
   windowsCaptureDevices: () => invoke<WindowsCaptureDevices>("windows_capture_devices"),
   windowsRecordingStatus: () => invoke<WindowsRecordingStatus>("windows_recording_status"),

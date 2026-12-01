@@ -1,0 +1,418 @@
+//! Single-track fragmented MP4 writer backed by the native Media Foundation
+//! sink and encoder transforms. The MP4 sink accepts encoded H.264/AAC while
+//! SinkWriter supplies the platform encoder from raw BGRA/PCM input.
+
+use std::{fs::OpenOptions, marker::PhantomData, path::Path, ptr, rc::Rc};
+use thiserror::Error;
+use windows::{
+    core::{Interface, HSTRING},
+    Win32::{
+        Media::MediaFoundation::*,
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+    },
+};
+
+const HNS_PER_SECOND: i64 = 10_000_000;
+
+// COM requires each successful initialization to be balanced on the same
+// thread. Keep the writer on the capture actor that created it.
+struct ComApartment(PhantomData<Rc<()>>);
+
+impl ComApartment {
+    fn open() -> Result<Self, windows::core::Error> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct MfStartupGuard(bool);
+
+impl Drop for MfStartupGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum Fmp4EncoderError {
+    #[error("Media Foundation operation failed: {0}")]
+    Windows(#[from] windows::core::Error),
+    #[error("could not encode sample: sample buffer exceeded Media Foundation limits")]
+    SampleTooLarge,
+    #[error("writer has already been finalized")]
+    Finalized,
+    #[error("sample does not match the configured media track")]
+    WrongTrack,
+    #[error("encoder configuration or sample timing is invalid")]
+    InvalidConfiguration,
+    #[error("file operation failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, Copy)]
+enum Track {
+    Video { width: u32, height: u32 },
+    Audio { sample_rate: u32 },
+}
+
+/// One output file and exactly one media track.
+pub struct Fmp4Encoder {
+    writer: Option<IMFSinkWriter>,
+    stream: u32,
+    track: Track,
+    audio_frames_written: u64,
+    mf_started: bool,
+    _apartment: ComApartment,
+}
+
+impl Fmp4Encoder {
+    pub fn video(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self, Fmp4EncoderError> {
+        if width == 0
+            || height == 0
+            || width > 16_384
+            || height > 16_384
+            || fps == 0
+            || bitrate == 0
+        {
+            return Err(Fmp4EncoderError::InvalidConfiguration);
+        }
+        Self::create(path, Track::Video { width, height }, fps, bitrate)
+    }
+
+    pub fn audio(path: &Path, sample_rate: u32, bitrate: u32) -> Result<Self, Fmp4EncoderError> {
+        if !(8_000..=192_000).contains(&sample_rate) || bitrate == 0 {
+            return Err(Fmp4EncoderError::InvalidConfiguration);
+        }
+        Self::create(path, Track::Audio { sample_rate }, 0, bitrate)
+    }
+
+    fn create(path: &Path, track: Track, fps: u32, bitrate: u32) -> Result<Self, Fmp4EncoderError> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .sync_all()?;
+        let apartment = ComApartment::open()?;
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+            let mut startup_guard = MfStartupGuard(true);
+
+            let output_type = MFCreateMediaType()?;
+            let input_type = MFCreateMediaType()?;
+            match track {
+                Track::Video { width, height } => {
+                    output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    output_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+                    output_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_ratio(width, height))?;
+                    output_type.SetUINT64(&MF_MT_FRAME_RATE, pack_ratio(fps, 1))?;
+                    output_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_ratio(1, 1))?;
+                    output_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    output_type.SetUINT32(
+                        &MF_MT_MPEG2_PROFILE,
+                        eAVEncH264VProfile_ConstrainedBase.0 as u32,
+                    )?;
+
+                    input_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    input_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+                    input_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_ratio(width, height))?;
+                    input_type.SetUINT64(&MF_MT_FRAME_RATE, pack_ratio(fps, 1))?;
+                    input_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_ratio(1, 1))?;
+                    input_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                }
+                Track::Audio { sample_rate } => {
+                    output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    output_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                    output_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                    output_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
+                    output_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+                    // MPEG-4 Audio Object Type 2 is AAC-LC.
+                    output_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+
+                    input_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    input_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                    input_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                    input_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
+                    input_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    input_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                    input_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * 4)?;
+                }
+            }
+
+            let url = file_url(path)?;
+            let byte_stream = MFCreateFile(
+                MF_ACCESSMODE_READWRITE,
+                MF_OPENMODE_RESET_IF_EXIST,
+                MF_FILEFLAGS_NONE,
+                &url,
+            )?;
+            let (video_type, audio_type) = match track {
+                Track::Video { .. } => (Some(&output_type), None),
+                Track::Audio { .. } => (None, Some(&output_type)),
+            };
+            // MFCreateFMPEG4MediaSink is explicitly a fragmented MP4 authoring sink.
+            let sink = MFCreateFMPEG4MediaSink(&byte_stream, video_type, audio_type)?;
+            let attributes: IMFAttributes = sink.cast()?;
+            attributes.SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 10_000_000)?;
+            attributes.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1)?;
+
+            let writer = MFCreateSinkWriterFromMediaSink(&sink, None)?;
+            let stream = writer.AddStream(&output_type)?;
+            writer.SetInputMediaType(stream, &input_type, None)?;
+            writer.BeginWriting()?;
+            startup_guard.0 = false;
+            Ok(Self {
+                writer: Some(writer),
+                stream,
+                track,
+                audio_frames_written: 0,
+                mf_started: true,
+                _apartment: apartment,
+            })
+        }
+    }
+
+    pub fn write_video(
+        &mut self,
+        bgra: &[u8],
+        timestamp_hns: i64,
+        duration_hns: i64,
+    ) -> Result<(), Fmp4EncoderError> {
+        let Track::Video { width, height } = self.track else {
+            return Err(Fmp4EncoderError::WrongTrack);
+        };
+        if timestamp_hns < 0 || duration_hns <= 0 {
+            return Err(Fmp4EncoderError::InvalidConfiguration);
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(Fmp4EncoderError::SampleTooLarge)?;
+        if bgra.len() != expected {
+            return Err(Fmp4EncoderError::SampleTooLarge);
+        }
+        self.write_sample(bgra, timestamp_hns, duration_hns)
+    }
+
+    pub fn write_audio(
+        &mut self,
+        pcm: &[u8],
+        sample_rate: u32,
+        timestamp_hns: i64,
+    ) -> Result<(), Fmp4EncoderError> {
+        let Track::Audio {
+            sample_rate: configured,
+        } = self.track
+        else {
+            return Err(Fmp4EncoderError::WrongTrack);
+        };
+        if configured != sample_rate || sample_rate == 0 || timestamp_hns < 0 {
+            return Err(Fmp4EncoderError::InvalidConfiguration);
+        }
+        if pcm.is_empty() || pcm.len() % 4 != 0 {
+            return Err(Fmp4EncoderError::SampleTooLarge);
+        }
+        let frames = pcm.len() as u64 / 4;
+        let start = self.audio_frames_written;
+        let end = start.saturating_add(frames);
+        let calculated_start =
+            (start as u128 * HNS_PER_SECOND as u128 / sample_rate as u128) as i64;
+        let calculated_end = (end as u128 * HNS_PER_SECOND as u128 / sample_rate as u128) as i64;
+        self.audio_frames_written = end;
+        self.write_sample(
+            pcm,
+            timestamp_hns,
+            (calculated_end - calculated_start).max(1),
+        )
+    }
+
+    fn write_sample(
+        &mut self,
+        bytes: &[u8],
+        time: i64,
+        duration: i64,
+    ) -> Result<(), Fmp4EncoderError> {
+        let length = u32::try_from(bytes.len()).map_err(|_| Fmp4EncoderError::SampleTooLarge)?;
+        unsafe {
+            let writer = self.writer.as_ref().ok_or(Fmp4EncoderError::Finalized)?;
+            let buffer = MFCreateMemoryBuffer(length)?;
+            let mut destination = ptr::null_mut();
+            buffer.Lock(&mut destination, None, None)?;
+            ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(length)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration)?;
+            writer.WriteSample(self.stream, &sample)?;
+            Ok(())
+        }
+    }
+
+    pub fn finish(mut self) -> Result<(), Fmp4EncoderError> {
+        let finalize = self
+            .writer
+            .take()
+            .map(|writer| unsafe { writer.Finalize() });
+        let shutdown = unsafe { MFShutdown() };
+        self.mf_started = false;
+        finalize.unwrap_or(Ok(()))?;
+        shutdown?;
+        Ok(())
+    }
+}
+
+impl Drop for Fmp4Encoder {
+    fn drop(&mut self) {
+        if self.mf_started {
+            // Release the sink writer before shutting down Media Foundation.
+            drop(self.writer.take());
+            unsafe {
+                let _ = MFShutdown();
+            }
+            self.mf_started = false;
+        }
+    }
+}
+
+fn pack_ratio(numerator: u32, denominator: u32) -> u64 {
+    ((numerator as u64) << 32) | denominator as u64
+}
+
+fn file_url(path: &Path) -> Result<HSTRING, Fmp4EncoderError> {
+    let canonical = path.canonicalize()?.to_string_lossy().replace('\\', "/");
+    Ok(file_url_from_canonical(&canonical))
+}
+
+fn file_url_from_canonical(canonical: &str) -> HSTRING {
+    // `canonicalize` on Windows may return an extended-length `\\?\` path,
+    // which is a filesystem namespace rather than a valid file URL path.
+    let canonical = if let Some(unc) = canonical.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(local) = canonical.strip_prefix("//?/") {
+        local.to_owned()
+    } else {
+        canonical.to_owned()
+    };
+    let mut url = if canonical.starts_with("//") {
+        String::from("file:")
+    } else {
+        String::from("file:///")
+    };
+    for byte in canonical.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            write!(&mut url, "%{byte:02X}").expect("writing to String cannot fail");
+        }
+    }
+    HSTRING::from(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proctoring_contracts::fmp4::{validate, TrackKind};
+    use std::{
+        fs,
+        io::Read,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn output_path(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after Unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "proctoring-{label}-{}-{nonce}.mp4",
+            std::process::id()
+        ))
+    }
+
+    fn assert_valid_file(path: &Path, kind: TrackKind) {
+        let mut file = std::fs::File::open(path).expect("Media Foundation output exists");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .expect("read Media Foundation output");
+        validate(&bytes, kind).expect("Media Foundation output matches fmp4-v1 parser");
+        fs::remove_file(path).expect("remove test output");
+    }
+
+    #[test]
+    fn canonical_windows_paths_become_valid_file_urls() {
+        assert_eq!(
+            file_url_from_canonical("C:/Users/Exam User/capture.mp4").to_string_lossy(),
+            "file:///C:/Users/Exam%20User/capture.mp4"
+        );
+        assert_eq!(
+            file_url_from_canonical("//?/C:/capture.mp4").to_string_lossy(),
+            "file:///C:/capture.mp4"
+        );
+        assert_eq!(
+            file_url_from_canonical("//?/UNC/server/share/capture.mp4").to_string_lossy(),
+            "file://server/share/capture.mp4"
+        );
+    }
+
+    #[test]
+    fn video_rejects_zero_frame_rate_before_opening_media_foundation() {
+        let path = output_path("invalid-fps");
+        assert!(matches!(
+            Fmp4Encoder::video(&path, 64, 64, 0, 500_000),
+            Err(Fmp4EncoderError::InvalidConfiguration)
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn media_foundation_writes_parser_valid_h264_fragmented_mp4() {
+        let path = output_path("video");
+        let mut writer =
+            Fmp4Encoder::video(&path, 64, 64, 30, 500_000).expect("create H264 writer");
+        for frame in 0..3_i64 {
+            let mut bgra = vec![0; 64 * 64 * 4];
+            for pixel in bgra.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0x20 + frame as u8 * 20, 0x80, 0xE0, 0xFF]);
+            }
+            writer
+                .write_video(&bgra, frame * 333_333, 333_333)
+                .expect("encode video frame");
+        }
+        writer.finish().expect("finalize H264 MP4");
+        assert_valid_file(&path, TrackKind::Video);
+    }
+
+    #[test]
+    fn media_foundation_writes_parser_valid_aac_fragmented_mp4() {
+        let path = output_path("audio");
+        let mut writer = Fmp4Encoder::audio(&path, 48_000, 96_000).expect("create AAC writer");
+        let pcm = vec![0_u8; 4 * 4_800];
+        writer
+            .write_audio(&pcm, 48_000, 0)
+            .expect("encode PCM audio");
+        writer.finish().expect("finalize AAC MP4");
+        assert_valid_file(&path, TrackKind::Audio);
+    }
+}

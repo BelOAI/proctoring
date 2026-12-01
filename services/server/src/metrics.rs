@@ -20,6 +20,7 @@ use std::{
 
 const BUCKETS: [f64; 9] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
 const LIVE_VIEW_SAMPLE_STALE_AFTER: Duration = Duration::from_secs(45);
+const QUEUE_AGE_SAMPLE_STALE_AFTER: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 struct Histogram {
@@ -54,6 +55,10 @@ struct Registry {
     db_pool_probe_duration: Histogram,
     db_pool_healthy: bool,
     outbox_delivery_age: Histogram,
+    oldest_pending_upload_age_seconds: Option<f64>,
+    oldest_pending_validation_age_seconds: Option<f64>,
+    queue_age_sample_healthy: bool,
+    queue_age_sample_at: Option<Instant>,
     active_live_view_leases: BTreeMap<&'static str, i64>,
     live_view_pending_removals: i64,
     live_view_lease_sample_healthy: bool,
@@ -225,6 +230,28 @@ fn live_view_lease_sample_is_healthy(registry: &Registry, now: Instant) -> bool 
             .is_some_and(|age| age <= LIVE_VIEW_SAMPLE_STALE_AFTER)
 }
 
+fn update_queue_age_sample(
+    registry: &mut Registry,
+    sample: Result<(Option<f64>, Option<f64>), ()>,
+) {
+    match sample {
+        Ok((upload_age, validation_age)) => {
+            registry.oldest_pending_upload_age_seconds = upload_age.map(|age| age.max(0.0));
+            registry.oldest_pending_validation_age_seconds = validation_age.map(|age| age.max(0.0));
+            registry.queue_age_sample_healthy = true;
+            registry.queue_age_sample_at = Some(Instant::now());
+        }
+        Err(()) => registry.queue_age_sample_healthy = false,
+    }
+}
+
+fn queue_age_sample_is_healthy(registry: &Registry, now: Instant) -> bool {
+    registry.queue_age_sample_healthy
+        && registry.queue_age_sample_at.is_some_and(|sampled_at| {
+            now.saturating_duration_since(sampled_at) <= QUEUE_AGE_SAMPLE_STALE_AFTER
+        })
+}
+
 /// Sample SQLx pool size/idle counts and a bounded acquisition health probe.
 pub fn start_database_sampler(db: PgPool) {
     tokio::spawn(async move {
@@ -249,12 +276,24 @@ pub fn start_database_sampler(db: PgPool) {
             .ok()
             .and_then(Result::ok)
             .ok_or(());
+            let queue_age_sample = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_as::<_, (Option<f64>, Option<f64>)>(
+                    "SELECT (SELECT EXTRACT(EPOCH FROM (now()-created_at))::float8 FROM evidence_objects WHERE state='uploading' ORDER BY created_at LIMIT 1), (SELECT EXTRACT(EPOCH FROM (now()-verified_at))::float8 FROM evidence_objects WHERE state='verified' AND media_validation_status='pending' ORDER BY verified_at LIMIT 1)",
+                )
+                .fetch_one(&db),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(());
             if let Ok(mut registry) = global().registry.lock() {
                 registry.db_pool_size = size;
                 registry.db_pool_idle = idle;
                 registry.db_pool_probe_duration.observe(probe_seconds);
                 registry.db_pool_healthy = pool_healthy;
                 update_live_view_lease_sample(&mut registry, lease_sample);
+                update_queue_age_sample(&mut registry, queue_age_sample);
             }
         }
     });
@@ -289,6 +328,7 @@ fn render() -> String {
     let Ok(registry) = global().registry.lock() else {
         return String::new();
     };
+    let now = Instant::now();
     let mut output = String::new();
     output.push_str("# HELP proctoring_http_requests_total HTTP responses by matched route, method, and status.\n# TYPE proctoring_http_requests_total counter\n");
     for ((method, route, status), count) in &registry.requests {
@@ -334,6 +374,19 @@ fn render() -> String {
         &[],
         &registry.outbox_delivery_age,
     );
+    output.push_str("# HELP proctoring_evidence_oldest_pending_upload_age_seconds Age of the oldest registered object not yet confirmed in storage; -1 means none or no sample.\n# TYPE proctoring_evidence_oldest_pending_upload_age_seconds gauge\n");
+    output.push_str(&format!(
+        "proctoring_evidence_oldest_pending_upload_age_seconds {}\n",
+        registry.oldest_pending_upload_age_seconds.unwrap_or(-1.0)
+    ));
+    output.push_str("# HELP proctoring_evidence_oldest_pending_validation_age_seconds Age of the oldest stored object awaiting media validation; -1 means none or no sample.\n# TYPE proctoring_evidence_oldest_pending_validation_age_seconds gauge\n");
+    output.push_str(&format!(
+        "proctoring_evidence_oldest_pending_validation_age_seconds {}\n",
+        registry
+            .oldest_pending_validation_age_seconds
+            .unwrap_or(-1.0)
+    ));
+    output.push_str(&format!("# HELP proctoring_evidence_queue_age_sample_healthy Whether the evidence queue-age query succeeded within the last 45 seconds.\n# TYPE proctoring_evidence_queue_age_sample_healthy gauge\nproctoring_evidence_queue_age_sample_healthy {}\n", u8::from(queue_age_sample_is_healthy(&registry, now))));
     output.push_str("# HELP proctoring_live_view_leases Effective active leases for available recording sessions; publishers require an active viewer. This is not a count of connected LiveKit participants.\n# TYPE proctoring_live_view_leases gauge\n");
     for (role, count) in &registry.active_live_view_leases {
         output.push_str(&format!(
@@ -341,7 +394,6 @@ fn render() -> String {
         ));
     }
     output.push_str(&format!("# HELP proctoring_live_view_pending_removals Expired or revoked LiveKit participants awaiting removal reconciliation.\n# TYPE proctoring_live_view_pending_removals gauge\nproctoring_live_view_pending_removals {}\n", registry.live_view_pending_removals));
-    let now = Instant::now();
     let live_view_sample_age =
         live_view_lease_sample_age(&registry, now).map(|age| age.as_secs_f64());
     let live_view_sample_healthy = live_view_lease_sample_is_healthy(&registry, now);
@@ -452,8 +504,9 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIVE_VIEW_SAMPLE_STALE_AFTER, Registry, capture_coverage_state,
-        live_view_lease_sample_is_healthy, update_live_view_lease_sample,
+        LIVE_VIEW_SAMPLE_STALE_AFTER, QUEUE_AGE_SAMPLE_STALE_AFTER, Registry,
+        capture_coverage_state, live_view_lease_sample_is_healthy, queue_age_sample_is_healthy,
+        update_live_view_lease_sample, update_queue_age_sample,
     };
     use serde_json::json;
 
@@ -493,6 +546,31 @@ mod tests {
             &registry,
             std::time::Instant::now()
         ));
+    }
+
+    #[test]
+    fn evidence_queue_age_sample_reports_upload_and_validation_separately() {
+        let mut registry = Registry::default();
+        update_queue_age_sample(&mut registry, Ok((Some(12.5), None)));
+        assert_eq!(registry.oldest_pending_upload_age_seconds, Some(12.5));
+        assert_eq!(registry.oldest_pending_validation_age_seconds, None);
+        assert!(queue_age_sample_is_healthy(
+            &registry,
+            std::time::Instant::now()
+        ));
+
+        let stale_at = std::time::Instant::now()
+            .checked_sub(QUEUE_AGE_SAMPLE_STALE_AFTER + std::time::Duration::from_secs(1))
+            .unwrap();
+        registry.queue_age_sample_at = Some(stale_at);
+        assert!(!queue_age_sample_is_healthy(
+            &registry,
+            std::time::Instant::now()
+        ));
+
+        update_queue_age_sample(&mut registry, Err(()));
+        assert!(!registry.queue_age_sample_healthy);
+        assert_eq!(registry.oldest_pending_upload_age_seconds, Some(12.5));
     }
 
     #[test]

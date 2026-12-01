@@ -12,10 +12,15 @@ use livekit::{
     options::TrackPublishOptions,
     prelude::{LocalTrack, LocalVideoTrack, Room, RoomOptions, TrackSource},
     webrtc::{
+        audio_frame::AudioFrame,
+        audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource},
         video_frame::{I420Buffer, VideoFrame, VideoRotation},
         video_source::{native::NativeVideoSource, RtcVideoSource, VideoResolution},
     },
 };
+use proctoring_client_core::live_audio::{LiveAudioFrameAssembler, PcmSampleFormat};
+use proctoring_contracts::LiveMediaSource;
+use proctoring_windows_capture::{LiveAudioChunk, LiveAudioReceiver, LiveAudioSource};
 use proctoring_windows_capture::{LiveDisplayFrame, LiveFrameReceiver};
 use serde::Serialize;
 use std::{
@@ -131,6 +136,12 @@ pub struct WindowsLivePublisherStatus {
     pub message: String,
     pub published_frames: u64,
     pub dropped_frames: u64,
+    pub published_audio_frames: u64,
+    pub dropped_audio_chunks: u64,
+    pub published_system_audio_frames: u64,
+    pub dropped_system_audio_chunks: u64,
+    pub published_camera_frames: u64,
+    pub dropped_camera_frames: u64,
     pub lease_release: &'static str,
 }
 
@@ -147,6 +158,12 @@ impl WindowsLivePublisherStatus {
             message: "Live display is off. Camera and audio are not published.".into(),
             published_frames: 0,
             dropped_frames: 0,
+            published_audio_frames: 0,
+            dropped_audio_chunks: 0,
+            published_system_audio_frames: 0,
+            dropped_system_audio_chunks: 0,
+            published_camera_frames: 0,
+            dropped_camera_frames: 0,
             lease_release: "not_active",
         }
     }
@@ -190,10 +207,18 @@ pub async fn windows_live_publisher_start(
     capture: State<'_, WindowsCaptureState>,
     session_id: String,
     source_id: String,
+    publish_microphone: bool,
+    publish_camera: Option<bool>,
+    publish_system_audio: Option<bool>,
 ) -> Result<WindowsLivePublisherStatus, String> {
+    let publish_camera = publish_camera.unwrap_or(false);
+    let publish_system_audio = publish_system_audio.unwrap_or(false);
     let _lifecycle = state.3.lock().await;
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
+    if source_id.trim().is_empty() {
+        return Err("Choose a Windows display to publish.".into());
+    }
     let terminal_generation = state.5.fetch_add(1, Ordering::AcqRel) + 1;
     let generation = state.2.load(Ordering::Acquire);
     let (lease_id, reservation_status, mut reservation) = {
@@ -217,10 +242,20 @@ pub async fn windows_live_publisher_start(
             room: None,
             expires_at: None,
             transport: "livekit-rust",
-            source: "windows-graphics-capture-display-only",
-            message: "Acquiring a Windows display publisher lease.".into(),
+            source: windows_source_label(publish_microphone, publish_camera, publish_system_audio),
+            message: if publish_camera || publish_microphone || publish_system_audio {
+                "Checking the host policy and recording your selected live-media consent before publisher start.".into()
+            } else {
+                "Acquiring a Windows display publisher lease.".into()
+            },
             published_frames: 0,
             dropped_frames: 0,
+            published_audio_frames: 0,
+            dropped_audio_chunks: 0,
+            published_system_audio_frames: 0,
+            dropped_system_audio_chunks: 0,
+            published_camera_frames: 0,
+            dropped_camera_frames: 0,
             lease_release: "pending",
         }));
         let reservation = StartReservation {
@@ -249,6 +284,75 @@ pub async fn windows_live_publisher_start(
         (lease_id, reservation_status, reservation)
     };
 
+    if publish_microphone || publish_camera || publish_system_audio {
+        let capabilities = crate::auth::fetch_session_capabilities(session_id).await?;
+        if capabilities.session_id != session_id {
+            return Err("The live-media policy belongs to a different session.".into());
+        }
+        if publish_microphone {
+            if !capabilities
+                .live_media_policy
+                .allowed_sources
+                .contains(&LiveMediaSource::Microphone)
+            {
+                return Err(
+                    "The host policy does not allow live microphone publishing for this session."
+                        .into(),
+                );
+            }
+            live_publisher::record_microphone_consent(
+                session_id,
+                capabilities.live_media_policy.version,
+            )
+            .await?;
+        } else {
+            live_publisher::revoke_microphone_consent(session_id).await?;
+        }
+        if publish_camera {
+            if !capabilities
+                .live_media_policy
+                .allowed_sources
+                .contains(&LiveMediaSource::Camera)
+            {
+                return Err(
+                    "The host policy does not allow live camera publishing for this session."
+                        .into(),
+                );
+            }
+            live_publisher::record_camera_consent(
+                session_id,
+                capabilities.live_media_policy.version,
+            )
+            .await?;
+        } else {
+            live_publisher::revoke_camera_consent(session_id).await?;
+        }
+        if publish_system_audio {
+            if !capabilities
+                .live_media_policy
+                .allowed_sources
+                .contains(&LiveMediaSource::SystemAudio)
+            {
+                return Err(
+                    "The host policy does not allow live system-audio publishing for this session."
+                        .into(),
+                );
+            }
+            live_publisher::record_system_audio_consent(
+                session_id,
+                capabilities.live_media_policy.version,
+            )
+            .await?;
+        } else {
+            live_publisher::revoke_system_audio_consent(session_id).await?;
+        }
+    } else {
+        // A display-only start must not reuse consent from an earlier run.
+        live_publisher::revoke_microphone_consent(session_id).await?;
+        live_publisher::revoke_camera_consent(session_id).await?;
+        live_publisher::revoke_system_audio_consent(session_id).await?;
+    }
+
     let grant = match live_publisher::request_publisher_grant(session_id, lease_id, false).await {
         Ok(grant) => grant,
         Err(error) => {
@@ -260,8 +364,15 @@ pub async fn windows_live_publisher_start(
     if generation != state.2.load(Ordering::Acquire) {
         return Err("Windows live publisher start was canceled; cleanup is best-effort and lease expiry is the fallback.".into());
     }
-    if source_id.trim().is_empty() {
-        return Err("Choose a Windows display to publish.".into());
+    if !grant_matches_choice(
+        &grant.publish_sources,
+        publish_microphone,
+        publish_camera,
+        publish_system_audio,
+    ) {
+        return Err(
+            "The publisher grant did not match the participant's live-media choice.".into(),
+        );
     }
     let frames =
         windows_capture::take_live_frame_receiver(&capture, session_id).map_err(|error| {
@@ -269,6 +380,20 @@ pub async fn windows_live_publisher_start(
                 "{error} The publisher lease is released best-effort; lease expiry is the fallback."
             )
         })?;
+    let audio = if publish_microphone || publish_system_audio {
+        Some(windows_capture::take_live_audio_receiver(&capture, session_id, publish_microphone, publish_system_audio).map_err(|error| {
+            format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
+        })?)
+    } else {
+        None
+    };
+    let camera = if publish_camera {
+        Some(windows_capture::take_live_camera_receiver(&capture, session_id).map_err(|error| {
+            format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
+        })?)
+    } else {
+        None
+    };
     let status = Arc::new(Mutex::new(WindowsLivePublisherStatus {
         state: "starting",
         session_id: Some(session_id.to_string()),
@@ -276,10 +401,17 @@ pub async fn windows_live_publisher_start(
         room: Some(grant.room.clone()),
         expires_at: Some(grant.expires_at),
         transport: "livekit-rust",
-        source: "windows-graphics-capture-display-only",
-        message: "Connecting a display-only track. Camera and audio are not published.".into(),
+        source: windows_source_label(publish_microphone, publish_camera, publish_system_audio),
+        message: "Connecting the selected display and explicitly consented live-media tracks."
+            .into(),
         published_frames: 0,
         dropped_frames: 0,
+        published_audio_frames: 0,
+        dropped_audio_chunks: 0,
+        published_system_audio_frames: 0,
+        dropped_system_audio_chunks: 0,
+        published_camera_frames: 0,
+        dropped_camera_frames: 0,
         lease_release: "pending",
     }));
     reservation.status = Arc::clone(&status);
@@ -297,7 +429,20 @@ pub async fn windows_live_publisher_start(
     let worker_status = Arc::clone(&status);
     let worker = thread::Builder::new()
         .name("proctoring-windows-livekit".into())
-        .spawn(move || run_publisher(session_id, grant, frames, source_id, stop_rx, worker_status));
+        .spawn(move || {
+            run_publisher(
+                session_id,
+                grant,
+                frames,
+                audio,
+                camera,
+                source_id,
+                publish_microphone,
+                publish_system_audio,
+                stop_rx,
+                worker_status,
+            )
+        });
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => return Err(format!("Could not start Windows live publisher: {error}")),
@@ -438,7 +583,11 @@ fn run_publisher(
     session_id: Uuid,
     mut grant: PublisherGrant,
     frames: LiveFrameReceiver,
+    audio: Option<LiveAudioReceiver>,
+    camera: Option<LiveFrameReceiver>,
     source_id: String,
+    publish_microphone: bool,
+    publish_system_audio: bool,
     stop: mpsc::Receiver<()>,
     status: Arc<Mutex<WindowsLivePublisherStatus>>,
 ) {
@@ -481,7 +630,49 @@ fn run_publisher(
         release_and_report(session_id, grant.lease_id, &status);
         return;
     };
-    let mut connected = match runtime.block_on(connect_room(&grant, &resolution)) {
+    let first_camera = if let Some(receiver) = camera.as_ref() {
+        let mut first_camera = None;
+        while first_camera.is_none() && Instant::now() < first_deadline {
+            if stop_requested(&stop) || !receiver.is_active() {
+                break;
+            }
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(frame) => first_camera = Some(frame),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        match first_camera {
+            Some(frame) => Some(frame),
+            None => {
+                set_failed(
+                    &status,
+                    "No Windows camera frame arrived before the startup deadline.",
+                );
+                release_and_report(session_id, grant.lease_id, &status);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let camera_resolution = first_camera
+        .as_ref()
+        .and_then(|frame| bounded_resolution(frame.width, frame.height));
+    if camera.is_some() && camera_resolution.is_none() {
+        set_failed(&status, "Windows returned invalid camera dimensions.");
+        release_and_report(session_id, grant.lease_id, &status);
+        return;
+    }
+    let mut connected = match runtime.block_on(connect_room(
+        &grant,
+        &resolution,
+        camera_resolution.as_ref(),
+        audio.is_some(),
+        camera.is_some(),
+        publish_microphone,
+        publish_system_audio,
+    )) {
         Ok(connected) => connected,
         Err(()) => {
             set_failed(
@@ -493,15 +684,31 @@ fn run_publisher(
         }
     };
     let mut last_sent = Instant::now() - TARGET_FPS;
+    let mut last_camera_sent = Instant::now() - TARGET_FPS;
     let mut next_renewal = Instant::now() + RENEW_EVERY;
     let mut published = 0_u64;
     let mut dropped = first_frame.dropped_before;
+    let mut published_audio = 0_u64;
+    let mut dropped_audio = 0_u64;
+    let mut published_system_audio = 0_u64;
+    let mut dropped_system_audio = 0_u64;
+    let mut published_camera = 0_u64;
+    let mut dropped_camera = first_camera
+        .as_ref()
+        .map_or(0, |frame| frame.dropped_before);
+    let mut microphone_assembler = LiveAudioFrameAssembler::default();
+    let mut system_audio_assembler = LiveAudioFrameAssembler::default();
     let mut pending = Some(first_frame);
-    loop {
+    let mut pending_camera = first_camera;
+    'publisher: loop {
         if stop_requested(&stop) {
             break;
         }
-        if !frames.is_active() {
+        if !frames.is_active()
+            || camera
+                .as_ref()
+                .is_some_and(|receiver| !receiver.is_active())
+        {
             break;
         }
         if unix_time().is_none_or(|now| now >= grant.expires_at || now >= grant.token_expires_at) {
@@ -520,7 +727,15 @@ fn run_publisher(
                 Ok(next_grant) => {
                     let _ = runtime.block_on(connected.0.close());
                     grant = next_grant;
-                    match runtime.block_on(connect_room(&grant, &resolution)) {
+                    match runtime.block_on(connect_room(
+                        &grant,
+                        &resolution,
+                        camera_resolution.as_ref(),
+                        audio.is_some(),
+                        camera.is_some(),
+                        publish_microphone,
+                        publish_system_audio,
+                    )) {
                         Ok(next_room) => connected = next_room,
                         Err(()) => {
                             set_failed(
@@ -538,6 +753,127 @@ fn run_publisher(
                         "No authorized viewers remain, or the Windows publisher grant was revoked.",
                     );
                     break;
+                }
+            }
+        }
+        if let Some(receiver) = audio.as_ref() {
+            dropped_audio = dropped_audio.saturating_add(receiver.take_dropped());
+            for _ in 0..10 {
+                match receiver.try_recv() {
+                    Ok(chunk) => {
+                        let (source, assembler) = match chunk.source {
+                            LiveAudioSource::Microphone => {
+                                (connected.3.as_ref(), &mut microphone_assembler)
+                            }
+                            LiveAudioSource::SystemAudio => {
+                                (connected.4.as_ref(), &mut system_audio_assembler)
+                            }
+                        };
+                        if let Some(source) = source {
+                            let frames = match microphone_frames(assembler, &chunk) {
+                                Ok(frames) => frames,
+                                Err(()) => {
+                                    match chunk.source {
+                                        LiveAudioSource::Microphone => {
+                                            dropped_audio = dropped_audio.saturating_add(1)
+                                        }
+                                        LiveAudioSource::SystemAudio => {
+                                            dropped_system_audio =
+                                                dropped_system_audio.saturating_add(1)
+                                        }
+                                    }
+                                    continue;
+                                }
+                            };
+                            for frame in frames {
+                                let audio_frame = AudioFrame {
+                                    data: frame.samples.to_vec().into(),
+                                    sample_rate: 48_000,
+                                    num_channels: 1,
+                                    samples_per_channel: 480,
+                                };
+                                if runtime.block_on(source.capture_frame(&audio_frame)).is_ok() {
+                                    match chunk.source {
+                                        LiveAudioSource::Microphone => {
+                                            published_audio = published_audio.saturating_add(1)
+                                        }
+                                        LiveAudioSource::SystemAudio => {
+                                            published_system_audio =
+                                                published_system_audio.saturating_add(1)
+                                        }
+                                    }
+                                } else {
+                                    match chunk.source {
+                                        LiveAudioSource::Microphone => {
+                                            dropped_audio = dropped_audio.saturating_add(1)
+                                        }
+                                        LiveAudioSource::SystemAudio => {
+                                            dropped_system_audio =
+                                                dropped_system_audio.saturating_add(1)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            match chunk.source {
+                                LiveAudioSource::Microphone => {
+                                    dropped_audio = dropped_audio.saturating_add(1)
+                                }
+                                LiveAudioSource::SystemAudio => {
+                                    dropped_system_audio = dropped_system_audio.saturating_add(1)
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        set_failed(&status, "The bounded Windows live audio tap disconnected.");
+                        break 'publisher;
+                    }
+                }
+            }
+        }
+        if let Some(receiver) = camera.as_ref() {
+            dropped_camera = dropped_camera.saturating_add(receiver.take_dropped());
+            let frame = match pending_camera.take() {
+                Some(frame) => Some(frame),
+                None => match receiver.recv_timeout(Duration::ZERO) {
+                    Ok(frame) => Some(frame),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        set_failed(&status, "The bounded Windows camera live tap disconnected.");
+                        break 'publisher;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                },
+            };
+            if let Some(frame) = frame {
+                dropped_camera = dropped_camera.saturating_add(frame.dropped_before);
+                if last_camera_sent.elapsed() >= TARGET_FPS {
+                    if let (Some(source), Some(resolution)) =
+                        (connected.2.as_ref(), camera_resolution.as_ref())
+                    {
+                        let Some(buffer) = frame_to_i420(&frame, resolution) else {
+                            dropped_camera = dropped_camera.saturating_add(1);
+                            continue;
+                        };
+                        let mut video_frame =
+                            VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+                        video_frame.timestamp_us =
+                            (frame.timestamp_ns / 1_000).min(i64::MAX as u64) as i64;
+                        if receiver
+                            .with_active(|| source.capture_frame(&video_frame))
+                            .unwrap_or(false)
+                        {
+                            published_camera = published_camera.saturating_add(1);
+                            last_camera_sent = Instant::now();
+                        } else {
+                            dropped_camera = dropped_camera.saturating_add(1);
+                        }
+                    } else {
+                        dropped_camera = dropped_camera.saturating_add(1);
+                    }
+                } else {
+                    dropped_camera = dropped_camera.saturating_add(1);
                 }
             }
         }
@@ -581,8 +917,29 @@ fn run_publisher(
                 current.state = "publishing";
                 current.published_frames = published;
                 current.dropped_frames = dropped;
+                current.published_audio_frames = published_audio;
+                current.dropped_audio_chunks = dropped_audio;
+                current.published_system_audio_frames = published_system_audio;
+                current.dropped_system_audio_chunks = dropped_system_audio;
+                current.published_camera_frames = published_camera;
+                current.dropped_camera_frames = dropped_camera;
                 current.message = format!(
-                    "Publishing Windows display {source_id} only. Camera and audio are not published."
+                    "Publishing Windows display {source_id}{}{}{}.",
+                    if audio.is_some() {
+                        " and consented microphone audio"
+                    } else {
+                        ""
+                    },
+                    if camera.is_some() {
+                        " and consented camera video"
+                    } else {
+                        ""
+                    },
+                    if publish_system_audio {
+                        " and consented system audio"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -592,12 +949,30 @@ fn run_publisher(
     set_stopped(&status);
 }
 
-type ConnectedRoom = (Room, NativeVideoSource);
+type ConnectedRoom = (
+    Room,
+    NativeVideoSource,
+    Option<NativeVideoSource>,
+    Option<NativeAudioSource>,
+    Option<NativeAudioSource>,
+);
 
 async fn connect_room(
     grant: &PublisherGrant,
     resolution: &VideoResolution,
+    camera_resolution: Option<&VideoResolution>,
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
 ) -> Result<ConnectedRoom, ()> {
+    if !grant_matches_choice(
+        &grant.publish_sources,
+        publish_microphone,
+        publish_camera,
+        publish_system_audio,
+    ) {
+        return Err(());
+    }
     let (room, events) = Room::connect(
         &grant.livekit_url,
         grant.token.as_str(),
@@ -621,7 +996,199 @@ async fn connect_room(
         )
         .await
         .map_err(|_| ())?;
-    Ok((room, source))
+    let camera = if let Some(resolution) = camera_resolution {
+        if !publish_camera {
+            return Err(());
+        }
+        let source = NativeVideoSource::new(resolution.clone(), true);
+        let track = LocalVideoTrack::create_video_track(
+            "proctoring-camera",
+            RtcVideoSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Video(track),
+                TrackPublishOptions {
+                    source: TrackSource::Camera,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else if publish_camera {
+        return Err(());
+    } else {
+        None
+    };
+    let microphone = if publish_microphone {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 0);
+        let track = livekit::prelude::LocalAudioTrack::create_audio_track(
+            "proctoring-microphone",
+            RtcAudioSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Audio(track),
+                TrackPublishOptions {
+                    source: TrackSource::Microphone,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else {
+        None
+    };
+    let system_audio = if publish_system_audio {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 0);
+        let track = livekit::prelude::LocalAudioTrack::create_audio_track(
+            "proctoring-system-audio",
+            RtcAudioSource::Native(source.clone()),
+        );
+        room.local_participant()
+            .publish_track(
+                LocalTrack::Audio(track),
+                TrackPublishOptions {
+                    source: TrackSource::ScreenshareAudio,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| ())?;
+        Some(source)
+    } else {
+        None
+    };
+    Ok((room, source, camera, microphone, system_audio))
+}
+
+fn grant_matches_choice(
+    sources: &[String],
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
+) -> bool {
+    let mut actual = sources.to_vec();
+    actual.sort_unstable();
+    let mut expected = if publish_microphone {
+        vec!["microphone".to_owned(), "screen_share".to_owned()]
+    } else {
+        vec!["screen_share".to_owned()]
+    };
+    if publish_camera {
+        expected.push("camera".to_owned());
+    }
+    if publish_system_audio {
+        expected.push("screen_share_audio".to_owned());
+    }
+    expected.sort_unstable();
+    actual == expected
+}
+
+fn windows_source_label(
+    publish_microphone: bool,
+    publish_camera: bool,
+    publish_system_audio: bool,
+) -> &'static str {
+    match (publish_microphone, publish_camera, publish_system_audio) {
+        (false, false, false) => "windows-graphics-capture-display-only",
+        (true, false, false) => "windows-display-and-microphone",
+        (false, true, false) => "windows-display-and-camera",
+        (true, true, false) => "windows-display-camera-and-microphone",
+        (false, false, true) => "windows-display-and-system-audio",
+        (true, false, true) => "windows-display-microphone-and-system-audio",
+        (false, true, true) => "windows-display-camera-and-system-audio",
+        (true, true, true) => "windows-display-camera-microphone-and-system-audio",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grant_matches_choice;
+
+    fn sources(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn publisher_grant_must_match_exact_consent_choices() {
+        assert!(grant_matches_choice(
+            &sources(&["screen_share"]),
+            false,
+            false,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &sources(&["screen_share", "microphone"]),
+            true,
+            false,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &sources(&["screen_share", "camera"]),
+            false,
+            true,
+            false
+        ));
+        assert!(grant_matches_choice(
+            &sources(&["screen_share", "screen_share_audio"]),
+            false,
+            false,
+            true
+        ));
+        assert!(grant_matches_choice(
+            &sources(&["screen_share", "camera", "microphone", "screen_share_audio"]),
+            true,
+            true,
+            true
+        ));
+        assert!(!grant_matches_choice(
+            &sources(&["screen_share", "camera"]),
+            false,
+            false,
+            false
+        ));
+        assert!(!grant_matches_choice(
+            &sources(&["screen_share", "screen_share_audio"]),
+            false,
+            false,
+            false
+        ));
+        assert!(!grant_matches_choice(
+            &sources(&["screen_share", "camera", "microphone"]),
+            false,
+            true,
+            false
+        ));
+        assert!(!grant_matches_choice(
+            &sources(&["screen_share", "screen_share_audio", "screen_share_audio"]),
+            false,
+            false,
+            true
+        ));
+    }
+}
+
+fn microphone_frames(
+    assembler: &mut LiveAudioFrameAssembler,
+    chunk: &LiveAudioChunk,
+) -> Result<Vec<proctoring_client_core::live_audio::TimedMonoFrame>, ()> {
+    assembler
+        .push(
+            chunk.timestamp_ns,
+            chunk.sample_rate,
+            chunk.channels,
+            chunk.bits_per_sample,
+            match chunk.sample_type {
+                proctoring_windows_capture::AudioSampleType::PcmInteger => PcmSampleFormat::Integer,
+                proctoring_windows_capture::AudioSampleType::IeeeFloat => PcmSampleFormat::Float,
+            },
+            chunk.block_align,
+            &chunk.samples,
+        )
+        .map_err(|_| ())
 }
 
 fn bounded_resolution(width: u32, height: u32) -> Option<VideoResolution> {
@@ -754,8 +1321,16 @@ fn set_stopped(status: &Arc<Mutex<WindowsLivePublisherStatus>>) {
                 current.state = "release_unconfirmed";
             } else {
                 current.state = "idle";
-                current.message =
-                    "Live display stopped. Camera and audio were not published.".into();
+                current.message = match current.source {
+                    "windows-display-and-microphone" => "Live display and consented microphone publishing stopped; camera was not published.".into(),
+                    "windows-display-and-camera" => "Live display and consented camera publishing stopped; microphone was not published.".into(),
+                    "windows-display-camera-and-microphone" => "Live display, camera, and microphone publishing stopped.".into(),
+                    "windows-display-and-system-audio" => "Live display and consented system-audio publishing stopped; camera and microphone were not published.".into(),
+                    "windows-display-microphone-and-system-audio" => "Live display, microphone, and system-audio publishing stopped; camera was not published.".into(),
+                    "windows-display-camera-and-system-audio" => "Live display, camera, and system-audio publishing stopped; microphone was not published.".into(),
+                    "windows-display-camera-microphone-and-system-audio" => "Live display, camera, microphone, and system-audio publishing stopped.".into(),
+                    _ => "Live display stopped. Camera and microphone were not published.".into(),
+                };
             }
         }
     }

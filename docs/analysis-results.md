@@ -121,7 +121,7 @@ state; packaged permission behavior and physical-device qualification remain
 outstanding.
 
 The analysis crate also contains a pluggable native OCR interface and an
-optional bounded Tesseract CLI backend. Linux Wayland display capture submits
+optional bounded Tesseract C API backend. Linux Wayland display capture submits
 one frame per source every ten seconds to a dedicated one-item worker queue and
 persists `analysis.ocr` events in the local journal. Queue saturation is a
 separate `analysis.ocr_overload` technical event, not a fabricated result for
@@ -143,31 +143,34 @@ Neither path establishes face, speech, or transcription parity. See
 ## Optional native transcription adapter
 
 `proctoring-analysis-runtime::transcription` exposes a pluggable native
-transcription interface and an optional Whisper.cpp CLI backend. It accepts
+transcription interface and an optional in-process Whisper.cpp backend via
+the pinned `whisper-rs` native bindings. It accepts
 only mono 16 kHz signed 16-bit PCM RIFF/WAVE windows up to 30 seconds, requires
 the WAV duration to match the supplied monotonic timeline interval (within
 200 ms), and returns word timestamps offset onto that timeline. The adapter
-uses at most one inference process at a time, caps input at about 1 MB, caps
-captured stdout at 512 KiB, and terminates the CLI after 45 seconds. On Unix,
-its temporary WAV file is created with mode `0600` and removed after inference.
+uses at most one inference at a time, caps input at about 1 MB and retained
+transcript output at 64 KiB, and aborts inference after 45 seconds.
 
-The backend is selected explicitly with `PROCTORING_WHISPER_PATH` (defaults to
-`whisper-cli`), `PROCTORING_WHISPER_MODEL_PATH`, and
-`PROCTORING_WHISPER_MODEL_ID`. `PROCTORING_TRANSCRIPTION_TMPDIR` can select the
-temporary directory. Discovery records the CLI version and computes the
-configured model's SHA-256 (model files are limited to 8 GiB). Missing runtime
-or model configuration yields an explicit unavailable state; malformed input,
-timeout, and process failure yield an explicit failed state with empty
-transcript text. If CLI output or retained transcript exceeds configured
-bounds, the adapter keeps only complete, timestamp-validated segments that fit
-and marks the result `partial` with a reason. Results include
+The backend is selected explicitly with `PROCTORING_WHISPER_MODEL_PATH`,
+`PROCTORING_WHISPER_MODEL_ID`, and the required
+`PROCTORING_WHISPER_MODEL_SHA256` pin. The pin must contain exactly 64
+hexadecimal characters. Before initializing whisper.cpp, the adapter hashes
+the exact in-memory model bytes and rejects the model if that digest does not
+match the pin. It records the verified SHA-256 and initializes one CPU context
+from those same bytes for reuse across later windows. Model files are capped
+at 512 MiB. Missing model
+configuration yields an explicit unavailable state; malformed input, timeout,
+and inference failure yield an explicit failed state with empty
+transcript text. If retained transcript exceeds configured bounds, the adapter
+keeps complete, timestamp-validated segments that fit and marks the result
+`partial` with a reason. Results include
 component/version/model provenance.
 
-The toolkit does not bundle whisper.cpp or model weights. A release must pin
-the CLI source/build and model artifact digest, review each model's license,
+The toolkit does not bundle model weights. A release must pin the whisper.cpp
+binding source/build and model artifact digest, review each model's license,
 and qualify accuracy, latency, and memory use for the target platforms before
 enabling the adapter. This implementation is a native worker building block;
 desktop recording does not yet feed it audio, and it does not itself persist
-results through the server analysis API. The CLI output parser follows the
-timestamped segment format produced by the official
-[whisper.cpp CLI](https://github.com/ggml-org/whisper.cpp).
+results through the server analysis API. The adapter converts the validated
+PCM WAV to in-memory float samples and consumes timestamped segments directly
+from the whisper.cpp API.

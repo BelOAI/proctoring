@@ -9,6 +9,8 @@ and uploads finalized evidence directly to an S3-compatible object store.
 - `crates/contracts`: versioned API types shared across toolkit components.
 - `crates/client-core`: durable SQLite WAL session/outbox journal.
 - `services/server`: standalone Rust HTTP service with direct-to-object-store upload negotiation.
+- `services/platform-entitlements`: trusted Platform/Hydra entitlement-preparation reference API with a separate eligibility/season-retention projection.
+- `services/platform-entitlements`: trusted Hydra-only reference API that resolves normalized eligibility records and derives upload deadlines.
 - `services/analysis-worker`: post-session, bounded transcription worker using authorized playback and transcript APIs.
 - `desktop`: Tauri/React shell and Rust local engine.
 - `docs/openapi.yaml`: canonical HTTP contract.
@@ -42,13 +44,17 @@ shell uses the durable local segment journal. Client-core contains a bounded
 direct/multipart upload coordinator with idempotent event replay and ACK; the
 Tauri shell performs PKCE admission, stores session credentials in the OS
 keyring, and retries uploads in the background without sealing sessions.
-macOS native capture segments feed this same local journal. Linux Wayland now
-has a portal/PipeWire display and audio segment path through FFmpeg, and X11
-uses a RandR monitor capture path through the same recorder. FFmpeg is not
-bundled, Linux camera capture uses a separate portal-authorized PipeWire source,
-and interrupted encoder recovery remains incomplete. Linux Wayland, macOS,
-and Windows have lease-gated, display-only LiveKit publishing paths; these
-still need packaged and deployed qualification. Windows
+The three native recording paths close independent [fMP4 objects](docs/fmp4-v1.md)
+and wake two background upload slots while capture continues. Linux uses
+libav in-process with Wayland/PipeWire and X11/RandR capture. Linux camera
+capture uses a separate portal-authorized PipeWire source. Interrupted encoder
+artifacts that cannot be safely recovered remain on the device, with explicit
+unavailable coverage. Linux Wayland,
+macOS, and Windows have lease-gated LiveKit display publishing with separately
+consented, bounded camera, microphone, and system-audio tracks. Camera and
+system-audio publication uses only sources selected for the active recording;
+all optional tracks require host policy and session-bound consent. Packaged and
+deployed qualification remains outstanding. Windows
 records bounded H.264/AAC segments into the same journal, with staged-media restart recovery
 that preserves ambiguous evidence and only cleans confirmed media after the
 completed server manifest and matching upload receipt are present.
@@ -57,9 +63,11 @@ manifest after upload, then permits local cleanup only after its durable
 receipt. Full capture parity across the OS matrix, qualified face/gaze/speech
 analysis, approved transcription runtime/model quality, packaged qualification of live
 viewing on Linux, macOS, and Windows, provider-version purge qualification,
-production capacity, and deployed outage behavior remain outstanding. BeloAI
-Platform/Hydra integration is an external migration task; it is not implemented
-or managed by this repository. A scoped audit endpoint records
+production capacity, and deployed outage behavior remain outstanding. The
+standalone Platform entitlement API is implemented as a reference service, but
+BeloAI still must project its eligibility, consent, and season-retention state
+into that service and wire it into Hydra; this repository neither reads nor
+changes the legacy platform. A scoped audit endpoint records
 write-side outbox changes and review access. Do not use it for production
 evidence until the qualification gates are satisfied.
 

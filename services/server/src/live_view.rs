@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use proctoring_contracts::LiveMediaPolicy;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::{sync::Arc, time::Duration};
@@ -81,6 +82,7 @@ pub struct LiveLeaseGrant {
     pub lease_id: Uuid,
     pub session_id: Uuid,
     pub role: LiveLeaseRole,
+    pub publish_sources: Vec<String>,
     pub room: String,
     pub participant_identity: String,
     pub livekit_url: String,
@@ -128,6 +130,8 @@ struct LiveKitVideoGrant {
     can_publish: bool,
     can_subscribe: bool,
     can_publish_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_publish_sources: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     room_admin: Option<bool>,
 }
@@ -417,7 +421,7 @@ impl LiveViewService {
         };
         self.remove_participant(session_id, &identity).await?;
         sqlx::query(
-            "UPDATE live_view_leases SET removed_at=COALESCE(removed_at,now()) WHERE lease_id=$1",
+            "UPDATE live_view_leases SET removed_at=COALESCE(removed_at,now()),removal_claimed_until=NULL,removal_retry_at=NULL WHERE lease_id=$1",
         )
         .bind(lease_id)
         .execute(&self.db)
@@ -425,6 +429,23 @@ impl LiveViewService {
         .map_err(|_| LiveViewError::Database)?;
         if role == "viewer" {
             self.terminate_inactive_publisher(session_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove the current publisher when a participant withdraws media
+    /// consent. A fresh publisher lease can then receive only the sources
+    /// still allowed by the session policy and active consent rows.
+    pub async fn revoke_publisher(&self, session_id: Uuid) -> Result<(), LiveViewError> {
+        let lease_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT lease_id FROM live_view_leases WHERE session_id=$1 AND role='publisher' AND revoked_at IS NULL ORDER BY created_at LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| LiveViewError::Database)?;
+        if let Some(lease_id) = lease_id {
+            self.release_lease(lease_id).await?;
         }
         Ok(())
     }
@@ -441,7 +462,7 @@ impl LiveViewService {
         .map_err(|_| LiveViewError::Database)?;
         for (lease_id, identity) in rows {
             self.remove_participant(session_id, &identity).await?;
-            sqlx::query("UPDATE live_view_leases SET removed_at=COALESCE(removed_at,now()) WHERE lease_id=$1")
+            sqlx::query("UPDATE live_view_leases SET removed_at=COALESCE(removed_at,now()),removal_claimed_until=NULL,removal_retry_at=NULL WHERE lease_id=$1")
                 .bind(lease_id)
                 .execute(&self.db)
                 .await
@@ -456,21 +477,39 @@ impl LiveViewService {
     pub async fn terminate_inactive_publishers(&self, limit: i64) -> Result<u64, LiveViewError> {
         let limit = limit.clamp(1, 100);
         let rows = sqlx::query_as::<_, (Uuid, Uuid, String)>(
-            "SELECT l.lease_id,l.session_id,l.participant_identity FROM live_view_leases l JOIN sessions s ON s.id=l.session_id WHERE l.removed_at IS NULL AND (l.revoked_at IS NOT NULL OR l.expires_at<=now() OR s.status NOT IN ('recording','uploading') OR s.recording_deadline<=now() OR (l.role='publisher' AND NOT EXISTS(SELECT 1 FROM live_view_leases v WHERE v.session_id=l.session_id AND v.role='viewer' AND v.revoked_at IS NULL AND v.expires_at>now()))) ORDER BY l.expires_at,l.lease_id LIMIT $1",
+            "WITH due AS (SELECT l.lease_id FROM live_view_leases l JOIN sessions s ON s.id=l.session_id WHERE l.removed_at IS NULL AND (l.removal_retry_at IS NULL OR l.removal_retry_at<=now()) AND (l.removal_claimed_until IS NULL OR l.removal_claimed_until<=now()) AND (l.revoked_at IS NOT NULL OR l.expires_at<=now() OR s.status NOT IN ('recording','uploading') OR s.recording_deadline<=now() OR (l.role='publisher' AND NOT EXISTS(SELECT 1 FROM live_view_leases v WHERE v.session_id=l.session_id AND v.role='viewer' AND v.revoked_at IS NULL AND v.expires_at>now()))) ORDER BY l.removal_retry_at NULLS FIRST,l.expires_at,l.lease_id LIMIT $1 FOR UPDATE OF l SKIP LOCKED) UPDATE live_view_leases l SET removal_claimed_until=now()+interval '30 seconds',removal_attempts=l.removal_attempts+1 FROM due WHERE l.lease_id=due.lease_id RETURNING l.lease_id,l.session_id,l.participant_identity",
         )
         .bind(limit)
         .fetch_all(&self.db)
         .await
         .map_err(|_| LiveViewError::Database)?;
         let mut removed = 0u64;
+        let mut failure = false;
         for (lease_id, session_id, identity) in rows {
-            self.remove_participant(session_id, &identity).await?;
-            sqlx::query("UPDATE live_view_leases SET revoked_at=COALESCE(revoked_at,now()),removed_at=COALESCE(removed_at,now()) WHERE lease_id=$1")
-                .bind(lease_id)
-                .execute(&self.db)
-                .await
-                .map_err(|_| LiveViewError::Database)?;
-            removed += 1;
+            match self.remove_participant(session_id, &identity).await {
+                Ok(()) => {
+                    sqlx::query("UPDATE live_view_leases SET revoked_at=COALESCE(revoked_at,now()),removed_at=COALESCE(removed_at,now()),removal_claimed_until=NULL,removal_retry_at=NULL WHERE lease_id=$1")
+                        .bind(lease_id)
+                        .execute(&self.db)
+                        .await
+                        .map_err(|_| LiveViewError::Database)?;
+                    removed += 1;
+                }
+                Err(_) => {
+                    // Exponential retry delay (5s to 640s) prevents an
+                    // unavailable LiveKit cluster from pinning the front of
+                    // the queue while allowing other rows and nodes to work.
+                    sqlx::query("UPDATE live_view_leases SET removal_claimed_until=NULL,removal_retry_at=now()+interval '1 second' * LEAST(640,5 * (1 << LEAST(removal_attempts-1,7))) WHERE lease_id=$1")
+                        .bind(lease_id)
+                        .execute(&self.db)
+                        .await
+                        .map_err(|_| LiveViewError::Database)?;
+                    failure = true;
+                }
+            }
+        }
+        if failure {
+            return Err(LiveViewError::LiveKitUnavailable);
         }
         Ok(removed)
     }
@@ -490,9 +529,13 @@ impl LiveViewService {
             return Err(LiveViewError::LeaseInactive);
         }
         let room = room_name(lease.session_id);
-        let (can_publish, can_subscribe) = match role {
-            LiveLeaseRole::Viewer => (false, true),
-            LiveLeaseRole::Publisher => (true, false),
+        let (can_publish, can_subscribe, can_publish_sources) = match role {
+            LiveLeaseRole::Viewer => (false, true, None),
+            LiveLeaseRole::Publisher => (
+                true,
+                false,
+                Some(self.authorized_publish_sources(lease.session_id).await?),
+            ),
         };
         let claims = LiveKitClaims {
             iss: self.api_key.to_string(),
@@ -506,6 +549,7 @@ impl LiveViewService {
                 can_publish,
                 can_subscribe,
                 can_publish_data: false,
+                can_publish_sources: can_publish_sources.clone(),
                 room_admin: room_admin.then_some(true),
             },
         };
@@ -519,6 +563,7 @@ impl LiveViewService {
             lease_id: lease.lease_id,
             session_id: lease.session_id,
             role,
+            publish_sources: can_publish_sources.unwrap_or_default(),
             room,
             participant_identity: lease.participant_identity,
             livekit_url: self.livekit_url.to_string(),
@@ -526,6 +571,30 @@ impl LiveViewService {
             expires_at: lease.expires_at.timestamp(),
             token_expires_at,
         })
+    }
+
+    async fn authorized_publish_sources(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<String>, LiveViewError> {
+        let policy_json: serde_json::Value =
+            sqlx::query_scalar("SELECT live_media_policy FROM sessions WHERE id=$1")
+                .bind(session_id)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|_| LiveViewError::Database)?
+                .ok_or(LiveViewError::SessionUnavailable)?;
+        let policy: LiveMediaPolicy =
+            serde_json::from_value(policy_json).map_err(|_| LiveViewError::Database)?;
+        let consented: Vec<String> = sqlx::query_scalar(
+            "SELECT source FROM live_media_consents WHERE session_id=$1 AND policy_version=$2 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(policy.version as i32)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|_| LiveViewError::Database)?;
+        Ok(allowed_live_publish_sources(&policy, &consented))
     }
 
     async fn terminate_inactive_publisher(&self, session_id: Uuid) -> Result<u64, LiveViewError> {
@@ -540,7 +609,7 @@ impl LiveViewService {
             return Ok(0);
         };
         self.remove_participant(session_id, &identity).await?;
-        sqlx::query("UPDATE live_view_leases SET revoked_at=COALESCE(revoked_at,now()),removed_at=COALESCE(removed_at,now()) WHERE lease_id=$1")
+        sqlx::query("UPDATE live_view_leases SET revoked_at=COALESCE(revoked_at,now()),removed_at=COALESCE(removed_at,now()),removal_claimed_until=NULL,removal_retry_at=NULL WHERE lease_id=$1")
             .bind(lease_id)
             .execute(&self.db)
             .await
@@ -574,6 +643,7 @@ impl LiveViewService {
                 can_publish: false,
                 can_subscribe: false,
                 can_publish_data: false,
+                can_publish_sources: None,
                 room_admin: Some(true),
             },
         };
@@ -644,6 +714,21 @@ async fn load_live_session(
             .try_get("retention_deadline")
             .map_err(|_| LiveViewError::Database)?,
     })
+}
+
+fn allowed_live_publish_sources(policy: &LiveMediaPolicy, consented: &[String]) -> Vec<String> {
+    policy
+        .allowed_sources
+        .iter()
+        .filter_map(|source| {
+            let entitlement_name = serde_json::to_value(source).ok()?.as_str()?.to_owned();
+            (*source == proctoring_contracts::LiveMediaSource::ScreenShare
+                || consented
+                    .iter()
+                    .any(|consented| consented == &entitlement_name))
+            .then(|| source.livekit_name().to_owned())
+        })
+        .collect()
 }
 
 fn validate_live_session(binding: &SessionBinding) -> Result<(), LiveViewError> {
@@ -817,6 +902,44 @@ mod tests {
     use jsonwebtoken::{DecodingKey, Validation, decode};
 
     #[test]
+    fn publisher_source_grant_requires_policy_and_active_consent() {
+        let default_policy = LiveMediaPolicy::default();
+        assert_eq!(
+            allowed_live_publish_sources(&default_policy, &[]),
+            vec!["screen_share"]
+        );
+
+        let expanded = LiveMediaPolicy {
+            version: 2,
+            allowed_sources: vec![
+                proctoring_contracts::LiveMediaSource::ScreenShare,
+                proctoring_contracts::LiveMediaSource::Microphone,
+                proctoring_contracts::LiveMediaSource::Camera,
+                proctoring_contracts::LiveMediaSource::SystemAudio,
+            ],
+        };
+        assert_eq!(
+            allowed_live_publish_sources(&expanded, &[]),
+            vec!["screen_share"]
+        );
+        assert_eq!(
+            allowed_live_publish_sources(&expanded, &["microphone".into()]),
+            vec!["screen_share", "microphone"]
+        );
+        assert_eq!(
+            allowed_live_publish_sources(&expanded, &["microphone".into(), "camera".into()]),
+            vec!["screen_share", "microphone", "camera"]
+        );
+        assert_eq!(
+            allowed_live_publish_sources(
+                &expanded,
+                &["microphone".into(), "camera".into(), "system_audio".into()]
+            ),
+            vec!["screen_share", "microphone", "camera", "screen_share_audio"]
+        );
+    }
+
+    #[test]
     fn viewer_and_publisher_tokens_have_separate_narrow_grants() {
         let secret = "a-secret-long-enough-for-hmac-signing-in-tests";
         let key = EncodingKey::from_secret(secret.as_bytes());
@@ -834,6 +957,7 @@ mod tests {
                 can_publish: false,
                 can_subscribe: true,
                 can_publish_data: false,
+                can_publish_sources: None,
                 room_admin: None,
             },
         };
@@ -849,6 +973,7 @@ mod tests {
                 can_publish: true,
                 can_subscribe: false,
                 can_publish_data: false,
+                can_publish_sources: Some(vec!["screen_share".to_owned()]),
                 room_admin: None,
             },
         };
@@ -873,6 +998,11 @@ mod tests {
         assert_eq!(publisher_claims["video"]["canPublish"], true);
         assert_eq!(publisher_claims["video"]["canSubscribe"], false);
         assert_eq!(publisher_claims["video"]["canPublishData"], false);
+        assert_eq!(
+            publisher_claims["video"]["canPublishSources"],
+            serde_json::json!(["screen_share"])
+        );
+        assert_eq!(viewer_claims["video"].get("canPublishSources"), None);
     }
 
     #[test]

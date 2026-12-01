@@ -16,11 +16,21 @@ bounded media samples.
 | Latency | API p95 ≤250 ms, p99 ≤1 s, unexpected 5xx <0.1%, measured separately from storage/live media | Not qualified |
 | Operations | Clean install, schema upgrade, backup/restore, rolling deploy, rollback boundaries and required metrics | Not qualified; Rust CI applies every embedded SQLx migration to disposable PostgreSQL and checks selected schema invariants. This is migration smoke coverage only; it does not qualify backup/restore, database failover, rolling deployment, rollback, or operational metrics. |
 
-Windows, macOS, and Linux camera-to-gaze flows now have bounded sampling,
-session/display-bound calibration, and explicit unavailable events. These are
-implementation slices only: native-target compilation and packaged capture,
-gaze accuracy, approved model distribution, monitor mapping, and recovery
-behavior are not qualified.
+The repository has synthetic fMP4 tests for each writer, strict shared
+container checks, and fixture tests for interrupted video-prefix recovery on
+macOS, Windows, and Linux. These tests do not qualify restart behavior on
+packaged devices. Windows target compilation does not exercise Media
+Foundation on a Windows machine. Linux cross-checks from macOS cannot
+qualify the Wayland or X11 encoder. Use signed, installed clients and
+physical devices for the matrix.
+
+The coefficient-only gaze calibration API is reusable, but the current client
+reports the MediaPipe backend unavailable, hides the calibration action, and
+rejects calibration-start commands. A native runtime, pinned model and approved
+landmark-to-feature contract are still required. The ONNX Runtime speech-overlap
+loader can inspect a configured model, but inference requires the pinned
+export's tensor contract and quality report. Native OCR and face evaluation
+also require the packaged libraries and approved model data.
 
 Use independent reconciliation for event cursors, manifests, checksums and
 receipts. Report control-plane request cadence, storage throughput/provider
@@ -54,4 +64,10 @@ command-line arguments. A successful harness run is evidence for that specific
 live-view configuration only. It does not qualify the 1,500-session control
 plane, storage throughput, database failover, or production readiness; retain
 its report with the exact server, chart, LiveKit, and infrastructure versions.
+
+[`docs/qualification/fmp4-capture.md`](qualification/fmp4-capture.md) describes
+a local export reconciliation harness for per-source fMP4 window
+acknowledgements, storage receipts before capture stop, media-validation state,
+and manifest matching. It checks supplied records only; it is not a media
+parser or a production qualification by itself.
 

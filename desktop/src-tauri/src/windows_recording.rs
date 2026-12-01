@@ -16,19 +16,17 @@ use proctoring_analysis_runtime::activity::{
 };
 use proctoring_analysis_runtime::face_presence::{
     FacePresenceAnalyzer, FacePresenceBackend, FacePresenceObservation, FacePresenceProvenance,
-    FacePresenceState, YuNetCliBackend,
+    FacePresenceState, YuNetNativeBackend,
 };
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeAnalyzer, GazeBackend, GazeFeatures, GazeObservation, GazeProvenance,
-    GazeState, MediaPipeGazeCliBackend,
+    GazeState, MediaPipeGazeBackend,
 };
 use proctoring_client_core::Journal;
 use proctoring_contracts::ProcessRiskPolicySpec;
 use proctoring_contracts::{CoverageState, EvidenceReceipt, EvidenceState};
 use proctoring_windows_capture::{
-    evaluate_process_snapshot, AudioSampleType, AudioSettingsBuilder, AudioSettingsSubType,
-    ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder, VideoSettingsSubType,
-    WindowsInputSampler,
+    evaluate_process_snapshot, AudioSampleType, Fmp4Encoder, WindowsInputSampler,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -685,10 +683,10 @@ impl CameraAnalysisWorker {
             .spawn(move || {
                 let mut face_analyzer = FacePresenceAnalyzer::new("camera:primary")
                     .expect("static camera source identifier is valid");
-                let face_backend = YuNetCliBackend::discover_from_env().ok();
+                let face_backend = YuNetNativeBackend::discover_from_env().ok();
                 let mut gaze_analyzer = GazeAnalyzer::new("camera:primary")
                     .expect("static camera source identifier is valid");
-                let gaze_backend = MediaPipeGazeCliBackend::discover_from_env().ok();
+                let gaze_backend = MediaPipeGazeBackend::discover_from_env().ok();
                 while let Ok(sample) = receiver.recv() {
                     let face_observation = match face_backend.as_ref() {
                         Some(backend) => face_analyzer.analyze(
@@ -698,7 +696,7 @@ impl CameraAnalysisWorker {
                         ),
                         None => face_analyzer.mark_unavailable(
                             sample.timestamp_ns,
-                            "approved face helper or model is not configured",
+                            "approved face native library or model is not configured",
                         ),
                     };
                     let face_payload = match face_observation {
@@ -886,14 +884,18 @@ fn record_gaze_calibration_sample(
                                 Err(error) => {
                                     state.calibration = None;
                                     state.status = "failed".into();
-                                    state.message = Some(format!("Calibration could not be saved; screen coordinates remain unavailable. {error}"));
+                                    state.message = Some(format!(
+                                        "Calibration could not be saved; screen coordinates remain unavailable. {error}"
+                                    ));
                                 }
                             }
                         }
                         Err(error) => {
                             state.status = "failed".into();
                             state.calibration = None;
-                            state.message = Some(format!("Calibration fit failed; screen coordinates remain unavailable. {error}"));
+                            state.message = Some(format!(
+                                "Calibration fit failed; screen coordinates remain unavailable. {error}"
+                            ));
                         }
                     }
                 }
@@ -927,7 +929,7 @@ impl Drop for CameraAnalysisWorker {
 }
 
 struct SegmentEncoder {
-    encoder: Option<VideoEncoder>,
+    encoder: Option<Fmp4Encoder>,
     object_id: Uuid,
     pending_path: PathBuf,
     final_path: PathBuf,
@@ -950,7 +952,14 @@ struct Recorder {
     display_ids: HashMap<String, String>,
     writers: HashMap<String, SegmentEncoder>,
     next_indices: HashMap<String, u64>,
+    // Input timestamps identify capture sample starts. Keep them separate
+    // from the coverage ends below because high-rate frames omitted by the
+    // 30 fps encoder still advance the capture timestamp watermark.
+    last_sample_timestamps: HashMap<String, u64>,
     last_timestamps: HashMap<String, u64>,
+    // Keep source liveness after a writer closes so timer ticks can persist
+    // continued silence without waiting for another callback.
+    last_source_activity_ns: HashMap<String, u64>,
     timeline_offset_ms: i64,
     status: Arc<Mutex<WindowsRecordingStatus>>,
     camera_analysis: CameraAnalysisWorker,
@@ -973,6 +982,8 @@ struct StagedSegmentMetadata {
     started_at_ms: i64,
     ended_at_ms: Option<i64>,
     content_type: String,
+    #[serde(default)]
+    format_profile: Option<String>,
     recording_deadline_unix_ms: i64,
     size_bytes: Option<u64>,
     sha256: Option<String>,
@@ -1000,6 +1011,11 @@ struct RecoveryOutcome {
     next_indices: HashMap<String, u64>,
 }
 
+struct PendingFmp4Recovery {
+    prefix_len: usize,
+    ended_at_ms: i64,
+}
+
 pub(crate) fn unix_time_ms() -> Result<i64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1017,6 +1033,8 @@ pub(crate) fn run_recording(
     journal: Arc<Mutex<Journal>>,
     evidence_root: PathBuf,
     live_tap: proctoring_windows_capture::LiveFrameTap,
+    live_camera_tap: proctoring_windows_capture::LiveFrameTap,
+    live_audio_tap: proctoring_windows_capture::LiveAudioTap,
     process_risk_policy: Option<ProcessRiskPolicySpec>,
     gaze_calibration: Arc<Mutex<super::WindowsGazeCalibration>>,
     status: Arc<Mutex<WindowsRecordingStatus>>,
@@ -1048,12 +1066,13 @@ pub(crate) fn run_recording(
             return;
         }
     };
-    let runtime = CaptureRuntime::start_with_camera_and_live_tap(
+    let runtime = CaptureRuntime::start_with_camera_and_live_taps(
         &display_ids,
         Some(&camera_device_id),
         system_audio,
         microphone,
         live_tap,
+        live_audio_tap,
     );
     let mut runtime = match runtime {
         Ok(runtime) => runtime,
@@ -1105,7 +1124,9 @@ pub(crate) fn run_recording(
     }
     let mut sources = display_map.values().cloned().collect::<Vec<_>>();
     sources.push("camera:primary".into());
-    sources.push("audio:microphone:default".into());
+    if microphone {
+        sources.push("audio:microphone:default".into());
+    }
     if system_audio {
         sources.push("audio:system:default-render".into());
     }
@@ -1116,7 +1137,7 @@ pub(crate) fn run_recording(
         "sources": sources,
         "recordingDeadline": admitted.recording_deadline_unix_ms / 1_000,
         "segmentDurationSeconds": SEGMENT_NS / 1_000_000_000,
-        "encoder": "windows-media-foundation-h264-aac-bounded-v1",
+        "encoder": "windows-mf-fragmented-mp4-h264-aac-v1",
     });
     match serde_json::to_vec(&started_event)
         .map_err(|error| error.to_string())
@@ -1185,7 +1206,12 @@ pub(crate) fn run_recording(
         display_ids: display_map,
         writers: HashMap::new(),
         next_indices: std::mem::take(&mut recovery.next_indices),
+        last_sample_timestamps: HashMap::new(),
         last_timestamps: HashMap::new(),
+        last_source_activity_ns: sources
+            .iter()
+            .map(|source| (source.clone(), capture_origin_ns))
+            .collect(),
         timeline_offset_ms: recovery.timeline_offset_ms,
         status: Arc::clone(&status),
         camera_analysis,
@@ -1213,6 +1239,8 @@ pub(crate) fn run_recording(
         }
         match runtime.recv_timeout(Duration::from_millis(40)) {
             Ok(packet) => {
+                runtime.publish_live_audio(&packet);
+                publish_live_camera_frame(&live_camera_tap, &packet);
                 if let Err(error) = recorder.consume(packet) {
                     first_error.get_or_insert(error);
                     terminal_state = "failed";
@@ -1225,6 +1253,15 @@ pub(crate) fn run_recording(
                 terminal_state = "failed";
                 break;
             }
+        }
+        // Segment boundaries are driven by this recorder clock, not by the
+        // arrival of the next sample. A quiet or stalled source therefore
+        // cannot leave an encoder open indefinitely. The final media interval
+        // still ends at the last successfully accepted sample.
+        if let Err(error) = recorder.rotate_expired(runtime.elapsed_ns()) {
+            first_error.get_or_insert(error);
+            terminal_state = "failed";
+            break;
         }
         if let Err(error) =
             recorder.record_native_drops(runtime.take_drop_counts(), runtime.elapsed_ns())
@@ -1247,12 +1284,15 @@ pub(crate) fn run_recording(
         }
     }
     let mut drain_error = None;
+    let capture_stop_ns = runtime.elapsed_ns();
     let (final_drops, stop_result) = runtime.stop_and_drain(|packet| {
+        publish_live_camera_frame(&live_camera_tap, &packet);
         if let Err(error) = recorder.consume(packet) {
             drain_error.get_or_insert(error);
         }
     });
-    let at_ns = recorder.elapsed_ns();
+    live_camera_tap.close();
+    let at_ns = capture_stop_ns.max(recorder.elapsed_ns());
     if let Err(error) = recorder.record_native_drops(final_drops, at_ns) {
         drain_error.get_or_insert(error);
     }
@@ -1264,6 +1304,10 @@ pub(crate) fn run_recording(
         terminal_state = "failed";
     }
     if let Err(error) = recorder.finish_all() {
+        first_error.get_or_insert(error);
+        terminal_state = "failed";
+    }
+    if let Err(error) = recorder.finish_missing_coverage(at_ns) {
         first_error.get_or_insert(error);
         terminal_state = "failed";
     }
@@ -1303,6 +1347,38 @@ pub(crate) fn run_recording(
         }
     }
     set_terminal_status(&status, terminal_state, first_error, started.elapsed());
+}
+
+fn publish_live_camera_frame(
+    tap: &proctoring_windows_capture::LiveFrameTap,
+    packet: &CapturePacket,
+) {
+    if !tap.is_attached() {
+        return;
+    }
+    let CapturePacket::CameraFrame {
+        source_id,
+        timestamp_ns,
+        width,
+        height,
+        row_pitch,
+        pixel_format,
+        pixels,
+        dropped_before,
+    } = packet
+    else {
+        return;
+    };
+    tap.publish_frame(proctoring_windows_capture::LiveDisplayFrame {
+        source_id: source_id.clone(),
+        timestamp_ns: *timestamp_ns,
+        width: *width,
+        height: *height,
+        row_pitch: *row_pitch,
+        pixel_format: (*pixel_format).to_owned(),
+        pixels: pixels.clone(),
+        dropped_before: *dropped_before,
+    });
 }
 
 fn bgra_to_face_sample(
@@ -1397,6 +1473,7 @@ fn recover_staged_segments(
     root: &Path,
     journal: &Arc<Mutex<Journal>>,
 ) -> Result<RecoveryOutcome, String> {
+    cleanup_stale_recovered_temps(root)?;
     let mut outcome = RecoveryOutcome::default();
     let existing = {
         let mut journal = journal
@@ -1563,7 +1640,11 @@ fn recover_staged_segments(
                     continue;
                 }
             }
-            match validate_and_hash_mp4(media_path) {
+            match validate_and_hash_mp4(
+                media_path,
+                &metadata.content_type,
+                metadata.format_profile.as_deref() == Some("fmp4-v1"),
+            ) {
                 Ok((size, sha))
                     if Some(size) == metadata.size_bytes
                         && Some(sha.as_str()) == metadata.sha256.as_deref() => {}
@@ -1706,6 +1787,7 @@ fn recover_staged_segments(
             .max(latest_timeline_ms(&journal, session_id)?);
     }
 
+    let recovery_horizon_ms = recovery_horizon_ms(admitted, outcome.timeline_offset_ms)?;
     for (object_id, sidecar_path) in pending_sidecars {
         if finalized_sidecars.contains_key(&object_id) {
             continue;
@@ -1716,16 +1798,164 @@ fn recover_staged_segments(
                     .is_none()
                     && metadata.state == "pending" =>
             {
-                persist_metadata_disposition(
-                    session_id,
-                    root,
-                    journal,
-                    &mut outcome,
-                    &metadata,
-                    "partial",
-                    &sidecar_path,
-                    "encoder staging was interrupted before a finalized media sidecar was written; media was preserved",
-                )?;
+                let mut trusted_salvage_end = None;
+                let recovery_result = pending_media.remove(&object_id).ok_or_else(|| {
+                    "interrupted fMP4 media file is missing".to_owned()
+                }).and_then(|media_path| {
+                    let size = fs::metadata(&media_path)
+                        .map_err(|error| format!("could not inspect interrupted fMP4: {error}"))?
+                        .len();
+                    if size > proctoring_contracts::fmp4::MAX_OBJECT_BYTES as u64 {
+                        return Err("interrupted fMP4 exceeds the supported 64 MiB limit".into());
+                    }
+                    let media = fs::read(&media_path)
+                        .map_err(|error| format!("could not read interrupted fMP4: {error}"))?;
+                    let plan = pending_fmp4_recovery_plan(&media, &metadata, admitted)?;
+                    // The parser-established prefix and its sidecar-bound
+                    // timeline remain trustworthy even if staging or journal
+                    // import must be retried on a later launch.
+                    trusted_salvage_end = Some(plan.ended_at_ms);
+                    let prefix = media
+                        .get(..plan.prefix_len)
+                        .ok_or("recovered fMP4 prefix is outside the source bytes")?;
+                    let (recovered_id, recovered_path) =
+                        stage_recovered_prefix(root, &metadata, &plan, prefix)?;
+                    // The directory inventory was collected before this new
+                    // finalized object was staged. Remove stale pending/final
+                    // map entries so the recovery sweep does not later report
+                    // the now-renamed file as an orphan.
+                    pending_media.remove(&recovered_id);
+                    finalized_media.remove(&recovered_id);
+                    let recovered_metadata = read_staged_metadata(
+                        &root.join(format!("{recovered_id}.json")),
+                    )?;
+                    let registration = journal
+                        .lock()
+                        .map_err(|_| "local journal lock unavailable")?
+                        .session_segments(session_id)
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .find(|segment| segment.registration.object_id == recovered_id)
+                        .map(|segment| segment.registration);
+                    if let Some(registration) = registration {
+                        if !registration_matches(&registration, &recovered_metadata)
+                            || Some(registration.size_bytes) != recovered_metadata.size_bytes
+                            || Some(registration.sha256.as_str())
+                                != recovered_metadata.sha256.as_deref()
+                        {
+                            return Err("existing recovered fMP4 registration conflicts with its sidecar".into());
+                        }
+                        ensure_recovered_event(
+                            session_id,
+                            &recovered_metadata,
+                            &registration.sha256,
+                            journal,
+                        )?;
+                    } else {
+                        finalize_media_segment_with_object(
+                            journal,
+                            admitted,
+                            recovered_id,
+                            &metadata.source_id,
+                            metadata.segment_index,
+                            metadata.started_at_ms,
+                            plan.ended_at_ms,
+                            &metadata.content_type,
+                            &recovered_path,
+                        )
+                        .map_err(|error| {
+                            format!("could not import recovered Windows fMP4 prefix: {error}")
+                        })?;
+                        outcome.finalized_segments = outcome.finalized_segments.saturating_add(1);
+                        if let Some(next) = metadata.segment_index.checked_add(1) {
+                            outcome
+                                .next_indices
+                                .entry(metadata.source_id.clone())
+                                .and_modify(|value| *value = (*value).max(next))
+                                .or_insert(next);
+                        }
+                    }
+                    outcome.timeline_offset_ms = outcome.timeline_offset_ms.max(plan.ended_at_ms);
+                    let tail_start = latest_source_coverage_end(
+                        journal,
+                        session_id,
+                        &metadata.source_id,
+                    )?
+                    .max(plan.ended_at_ms);
+                    if recovery_horizon_ms > tail_start {
+                        persist_disposition(
+                            session_id,
+                            root,
+                            journal,
+                            &mut outcome,
+                            &format!("{object_id}:unrecoverable-tail:{tail_start}"),
+                            "unavailable",
+                            &metadata.source_id,
+                            tail_start,
+                            recovery_horizon_ms,
+                            &sidecar_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("pending-sidecar"),
+                            "capture after the last complete recovered fMP4 fragment was unavailable",
+                        )?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = recovery_result {
+                    let Some(start) = trusted_salvage_end else {
+                        let start =
+                            latest_source_coverage_end(journal, session_id, &metadata.source_id)?
+                                .max(metadata.started_at_ms);
+                        let end = recovery_horizon_ms.max(start);
+                        if end > start {
+                            persist_disposition(
+                                session_id,
+                                root,
+                                journal,
+                                &mut outcome,
+                                &format!("{object_id}:unrecoverable:{start}"),
+                                "unavailable",
+                                &metadata.source_id,
+                                start,
+                                end,
+                                &sidecar_path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("pending-sidecar"),
+                                &format!(
+                                    "interrupted Windows fMP4 could not be recovered: {error}"
+                                ),
+                            )?;
+                        }
+                        continue;
+                    };
+                    let start =
+                        latest_source_coverage_end(journal, session_id, &metadata.source_id)?
+                            .max(start);
+                    let end = recovery_horizon_ms.max(start);
+                    if end > start {
+                        persist_disposition(
+                            session_id,
+                            root,
+                            journal,
+                            &mut outcome,
+                            &format!("{object_id}:unrecoverable:{start}"),
+                            "unavailable",
+                            &metadata.source_id,
+                            start,
+                            end,
+                            &sidecar_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("pending-sidecar"),
+                            &format!("interrupted Windows fMP4 could not be recovered: {error}"),
+                        )?;
+                    }
+                    return Err(format!(
+                        "valid Windows fMP4 prefix could not be staged or imported; recovery must be retried: {error}"
+                    ));
+                }
             }
             Ok(metadata) => persist_metadata_disposition(
                 session_id,
@@ -1817,6 +2047,43 @@ fn uuid_between(name: &str, prefix: &str, suffix: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
+fn cleanup_stale_recovered_temps(root: &Path) -> Result<(), String> {
+    let mut removed_any = false;
+    for entry in fs::read_dir(root)
+        .map_err(|error| format!("could not inspect Windows recovery temps: {error}"))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            continue;
+        }
+        if recovered_temp_object_id(&entry.file_name().to_string_lossy()).is_some() {
+            fs::remove_file(entry.path())
+                .map_err(|error| format!("could not remove stale recovered fMP4 temp: {error}"))?;
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        sync_directory(root)?;
+    }
+    Ok(())
+}
+
+fn recovered_temp_object_id(name: &str) -> Option<(Uuid, Uuid)> {
+    let remainder = name.strip_prefix('.')?;
+    let (object_component, temp_component) = remainder.split_once('.')?;
+    let temp_component = temp_component.strip_suffix(".recovering.tmp")?;
+    let object_id = Uuid::parse_str(object_component).ok()?;
+    let temp_id = Uuid::parse_str(temp_component).ok()?;
+    if object_id.to_string() != object_component || temp_id.to_string() != temp_component {
+        return None;
+    }
+    Some((object_id, temp_id))
+}
+
 fn validate_staged_metadata(
     metadata: &StagedSegmentMetadata,
     session_id: Uuid,
@@ -1860,6 +2127,222 @@ fn validate_staged_metadata(
         return Some("staged sidecar state is unknown".into());
     }
     None
+}
+
+fn pending_fmp4_recovery_plan(
+    media: &[u8],
+    metadata: &StagedSegmentMetadata,
+    admitted: AdmittedRecordingWindow,
+) -> Result<PendingFmp4Recovery, String> {
+    if validate_staged_metadata(metadata, admitted.session_id, admitted, metadata.object_id)
+        .is_some()
+        || metadata.state != "pending"
+        || metadata.format_profile.as_deref() != Some("fmp4-v1")
+    {
+        return Err("pending fMP4 metadata does not safely bind the interrupted object".into());
+    }
+    if media.len() > proctoring_contracts::fmp4::MAX_OBJECT_BYTES {
+        return Err("interrupted fMP4 exceeds the supported 64 MiB limit".into());
+    }
+    let kind = match metadata.content_type.as_str() {
+        "video/mp4" => proctoring_contracts::fmp4::TrackKind::Video,
+        // AAC priming, final-frame padding and the native resampler delay are
+        // not represented by a trusted pending-sidecar end timestamp. Keep
+        // audio bytes preserved and account for the full interval as
+        // unavailable until per-object timing metadata is persisted.
+        "audio/mp4" => {
+            return Err(
+                "interrupted AAC has no trusted capture-end timestamp for prefix salvage".into(),
+            );
+        }
+        _ => return Err("interrupted fMP4 has an unsupported content type".into()),
+    };
+    let prefix_len = proctoring_contracts::fmp4::recoverable_prefix(media, kind)
+        .map_err(|error| format!("interrupted fMP4 has no recoverable fragment prefix: {error}"))?;
+    let prefix = media
+        .get(..prefix_len)
+        .ok_or("recovered fMP4 prefix is outside the source bytes")?;
+    proctoring_contracts::fmp4::validate(prefix, kind).map_err(|error| {
+        format!("recovered fMP4 prefix failed closed-object validation: {error}")
+    })?;
+    let duration = proctoring_contracts::fmp4::inspect(prefix, kind)
+        .map_err(|error| format!("recovered fMP4 prefix has no trusted timeline: {error}"))?
+        .duration
+        .milliseconds_ceil();
+    let duration = i64::try_from(duration)
+        .map_err(|_| "recovered fMP4 duration exceeds the timeline range")?;
+    let ended_at_ms = metadata
+        .started_at_ms
+        .checked_add(duration)
+        .ok_or("recovered fMP4 end timestamp overflowed")?;
+    if duration <= 0
+        || duration > 30_000
+        || ended_at_ms
+            > admitted
+                .recording_deadline_unix_ms
+                .saturating_sub(admitted.started_at_unix_ms)
+    {
+        return Err("recovered fMP4 prefix does not fit the admitted timeline".into());
+    }
+    Ok(PendingFmp4Recovery {
+        prefix_len,
+        ended_at_ms,
+    })
+}
+
+fn recovery_horizon_ms(
+    admitted: AdmittedRecordingWindow,
+    latest_timeline_ms: i64,
+) -> Result<i64, String> {
+    let wall_elapsed_ms = unix_time_ms()?.saturating_sub(admitted.started_at_unix_ms);
+    let maximum_ms = admitted
+        .recording_deadline_unix_ms
+        .saturating_sub(admitted.started_at_unix_ms)
+        .max(0);
+    Ok(wall_elapsed_ms.max(latest_timeline_ms).clamp(0, maximum_ms))
+}
+
+fn recovered_object_id(source_object_id: Uuid, prefix_len: usize) -> Uuid {
+    let mut digest = Sha256::new();
+    digest.update(b"proctoring-windows-recovered-fmp4-v1");
+    digest.update(source_object_id.as_bytes());
+    digest.update((prefix_len as u64).to_be_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn stage_recovered_prefix(
+    root: &Path,
+    metadata: &StagedSegmentMetadata,
+    recovery: &PendingFmp4Recovery,
+    prefix: &[u8],
+) -> Result<(Uuid, PathBuf), String> {
+    if prefix.len() != recovery.prefix_len {
+        return Err("recovered fMP4 prefix length changed before staging".into());
+    }
+    let object_id = recovered_object_id(metadata.object_id, recovery.prefix_len);
+    let pending_media = root.join(format!(".{object_id}.pending.mp4"));
+    let final_media = root.join(format!("{object_id}.mp4"));
+    let final_sidecar = root.join(format!("{object_id}.json"));
+    let expected_hash = hex::encode(Sha256::digest(prefix));
+    let finalized = StagedSegmentMetadata {
+        schema_version: 1,
+        state: "finalized".into(),
+        session_id: metadata.session_id,
+        object_id,
+        source_id: metadata.source_id.clone(),
+        segment_index: metadata.segment_index,
+        started_at_ms: metadata.started_at_ms,
+        ended_at_ms: Some(recovery.ended_at_ms),
+        content_type: metadata.content_type.clone(),
+        format_profile: Some("fmp4-v1".into()),
+        recording_deadline_unix_ms: metadata.recording_deadline_unix_ms,
+        size_bytes: Some(prefix.len() as u64),
+        sha256: Some(expected_hash.clone()),
+        media_file_name: format!("{object_id}.mp4"),
+    };
+
+    if final_media.exists() && pending_media.exists() {
+        return Err("both pending and finalized recovered fMP4 files exist".into());
+    }
+    if final_sidecar.exists() {
+        let existing = read_staged_metadata(&final_sidecar)?;
+        if !finalized_metadata_matches(&existing, &finalized) {
+            return Err("existing recovered fMP4 sidecar has conflicting metadata".into());
+        }
+    }
+    if final_media.exists() {
+        let existing_bytes = fs::read(&final_media)
+            .map_err(|error| format!("could not verify recovered fMP4 staging: {error}"))?;
+        if existing_bytes != prefix {
+            return Err("existing finalized recovered fMP4 does not match the valid prefix".into());
+        }
+    } else {
+        let pending_matches = if pending_media.exists() {
+            fs::read(&pending_media)
+                .map(|existing| existing == prefix)
+                .map_err(|error| format!("could not verify recovered fMP4 staging: {error}"))?
+        } else {
+            false
+        };
+        if !pending_matches {
+            write_recovered_pending_atomic(root, object_id, &pending_media, prefix)?;
+        }
+    }
+    // Publish the finalized sidecar only after complete media bytes are
+    // durable. On restart, a pending media file without a sidecar can be
+    // safely reconciled from the still-preserved original object.
+    if !final_sidecar.exists() {
+        write_json_atomic_new(&final_sidecar, &finalized)?;
+    }
+    if !final_media.exists() {
+        fs::rename(&pending_media, &final_media)
+            .map_err(|error| format!("could not finalize recovered fMP4 prefix: {error}"))?;
+        sync_directory(root)?;
+    }
+    let (size, sha256) = validate_and_hash_mp4(&final_media, &metadata.content_type, true)?;
+    if Some(size) != finalized.size_bytes || sha256 != expected_hash {
+        return Err("staged recovered fMP4 failed final size or checksum validation".into());
+    }
+    Ok((object_id, final_media))
+}
+
+fn write_recovered_pending_atomic(
+    root: &Path,
+    object_id: Uuid,
+    pending_media: &Path,
+    prefix: &[u8],
+) -> Result<(), String> {
+    let temporary = root.join(format!(".{object_id}.{}.recovering.tmp", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("could not create recovered fMP4 temp: {error}"))?;
+    file.write_all(prefix)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("could not persist recovered fMP4 temp: {error}"))?;
+    drop(file);
+
+    // The deterministic pending file is derived from an original object that
+    // remains preserved. If it is truncated after a crash, replacing it with
+    // this fully synced reconstruction is safe. A conflicting finalized file
+    // is never replaced.
+    if pending_media.exists() {
+        fs::remove_file(pending_media).map_err(|error| {
+            format!("could not discard incomplete recovered fMP4 temp: {error}")
+        })?;
+        sync_directory(root)?;
+    }
+    if let Err(error) = fs::rename(&temporary, pending_media) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("could not promote recovered fMP4 temp: {error}"));
+    }
+    sync_directory(root)
+}
+
+fn finalized_metadata_matches(
+    actual: &StagedSegmentMetadata,
+    expected: &StagedSegmentMetadata,
+) -> bool {
+    actual.schema_version == expected.schema_version
+        && actual.state == expected.state
+        && actual.session_id == expected.session_id
+        && actual.object_id == expected.object_id
+        && actual.source_id == expected.source_id
+        && actual.segment_index == expected.segment_index
+        && actual.started_at_ms == expected.started_at_ms
+        && actual.ended_at_ms == expected.ended_at_ms
+        && actual.content_type == expected.content_type
+        && actual.format_profile == expected.format_profile
+        && actual.recording_deadline_unix_ms == expected.recording_deadline_unix_ms
+        && actual.size_bytes == expected.size_bytes
+        && actual.sha256 == expected.sha256
+        && actual.media_file_name == expected.media_file_name
 }
 
 fn pending_metadata_matches_finalized(
@@ -1995,7 +2478,7 @@ pub(crate) fn cleanup_confirmed_staging(
         }
         let media = session_root.join(format!("{object_id}.mp4"));
         if media.exists() {
-            match validate_and_hash_mp4(&media) {
+            match validate_and_hash_mp4(&media, &registration.content_type, false) {
                 Ok((size, sha))
                     if size == registration.size_bytes && sha == registration.sha256 => {}
                 _ => continue,
@@ -2072,7 +2555,11 @@ fn remove_file_if_exists(path: &Path, label: &str) -> Result<bool, String> {
     }
 }
 
-fn validate_and_hash_mp4(path: &Path) -> Result<(u64, String), String> {
+fn validate_and_hash_mp4(
+    path: &Path,
+    content_type: &str,
+    require_fmp4: bool,
+) -> Result<(u64, String), String> {
     let mut file =
         File::open(path).map_err(|error| format!("could not open staged media: {error}"))?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
@@ -2085,6 +2572,20 @@ fn validate_and_hash_mp4(path: &Path) -> Result<(u64, String), String> {
     let box_size = u32::from_be_bytes(header[..4].try_into().expect("fixed width")) as u64;
     if &header[4..8] != b"ftyp" || box_size < 16 || box_size > size {
         return Err("staged media is not a structurally valid MP4".into());
+    }
+    if require_fmp4 {
+        if size > proctoring_contracts::fmp4::MAX_OBJECT_BYTES as u64 {
+            return Err("fmp4-v1 staged media exceeds the supported 64 MiB limit".into());
+        }
+        let media =
+            fs::read(path).map_err(|error| format!("could not read staged media: {error}"))?;
+        let track = match content_type {
+            "video/mp4" => proctoring_contracts::fmp4::TrackKind::Video,
+            "audio/mp4" => proctoring_contracts::fmp4::TrackKind::Audio,
+            _ => return Err("staged media has an unsupported content type".into()),
+        };
+        proctoring_contracts::fmp4::validate(&media, track)
+            .map_err(|error| format!("staged media failed fmp4-v1 validation: {error}"))?;
     }
     file.rewind().map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
@@ -2315,6 +2816,24 @@ fn latest_timeline_ms(journal: &Journal, session_id: Uuid) -> Result<i64, String
     Ok(event.max(coverage))
 }
 
+fn latest_source_coverage_end(
+    journal: &Arc<Mutex<Journal>>,
+    session_id: Uuid,
+    source_id: &str,
+) -> Result<i64, String> {
+    let guard = journal
+        .lock()
+        .map_err(|_| "local journal lock unavailable")?;
+    Ok(guard
+        .coverage_ranges(session_id)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|range| range.source_id == source_id)
+        .map(|range| range.ended_at_ms)
+        .max()
+        .unwrap_or_default())
+}
+
 fn write_json_atomic_new(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
@@ -2346,6 +2865,80 @@ fn sync_directory(path: &Path) -> Result<(), String> {
 }
 
 impl Recorder {
+    fn rotate_expired(&mut self, now_ns: u64) -> Result<(), String> {
+        let due = self
+            .writers
+            .iter()
+            .filter_map(|(source, writer)| {
+                segment_expired(writer.started_ns, now_ns)
+                    .then(|| (source.clone(), writer.ended_ns))
+            })
+            .collect::<Vec<_>>();
+        for (source, media_end_ns) in due {
+            self.close_source(&source)?;
+            if now_ns > media_end_ns {
+                self.gap(
+                    &source,
+                    media_end_ns,
+                    now_ns,
+                    "source produced no media before the timer-driven segment boundary",
+                )?;
+            }
+            self.note_source_activity(&source, now_ns);
+        }
+
+        // SourceStarted can arrive before any media, and a source can remain
+        // silent after its writer closes. Persist those missing intervals on
+        // the monotonic timer instead of waiting for a later packet.
+        let silent = self
+            .last_source_activity_ns
+            .iter()
+            .filter_map(|(source, last_activity_ns)| {
+                if self.writers.contains_key(source) {
+                    return None;
+                }
+                missing_coverage_interval(*last_activity_ns, now_ns)
+                    .map(|(start_ns, _)| (source.clone(), start_ns))
+            })
+            .collect::<Vec<_>>();
+        for (source, start_ns) in silent {
+            if now_ns > start_ns {
+                self.gap(
+                    &source,
+                    start_ns,
+                    now_ns,
+                    "source remained silent while Windows capture was active",
+                )?;
+                self.note_source_activity(&source, now_ns);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_source_activity(&mut self, source: &str, timestamp_ns: u64) {
+        self.last_source_activity_ns
+            .entry(source.to_owned())
+            .and_modify(|last| *last = (*last).max(timestamp_ns))
+            .or_insert(timestamp_ns);
+    }
+
+    fn record_initial_source_gap(
+        &mut self,
+        source: &str,
+        timestamp_ns: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let interval = missing_initial_sample_interval(
+            self.last_source_activity_ns.get(source).copied(),
+            timestamp_ns,
+            self.last_sample_timestamps.contains_key(source) || self.writers.contains_key(source),
+        );
+        if let Some((started_ns, _)) = interval {
+            self.gap(source, started_ns, timestamp_ns, reason)?;
+        }
+        Ok(())
+    }
+
     fn maybe_sample_camera_analysis(
         &mut self,
         timestamp_ns: u64,
@@ -2449,6 +3042,7 @@ impl Recorder {
                 timestamp_ns,
             } => {
                 let source = self.canonical_source(&source_id);
+                self.note_source_activity(&source, timestamp_ns);
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "sourceId": source,
                     "startedAtMs": self.timeline_ms(timestamp_ns),
@@ -2486,7 +3080,7 @@ impl Recorder {
                     &pixels,
                 );
                 self.push_video(
-                    source,
+                    source.clone(),
                     timestamp_ns,
                     width,
                     height,
@@ -2495,6 +3089,7 @@ impl Recorder {
                     pixels,
                     dropped_before,
                 )?;
+                self.note_source_activity(&source, timestamp_ns);
                 if let Ok(mut status) = self.status.lock() {
                     status.display_frames = status.display_frames.saturating_add(1);
                 }
@@ -2509,6 +3104,7 @@ impl Recorder {
                 pixels,
                 dropped_before,
             } => {
+                let source = self.canonical_source(&source_id);
                 self.maybe_sample_camera_analysis(
                     timestamp_ns,
                     width,
@@ -2517,9 +3113,8 @@ impl Recorder {
                     pixel_format,
                     &pixels,
                 )?;
-                let source = self.canonical_source(&source_id);
                 self.push_video(
-                    source,
+                    source.clone(),
                     timestamp_ns,
                     width,
                     height,
@@ -2528,6 +3123,7 @@ impl Recorder {
                     pixels,
                     dropped_before,
                 )?;
+                self.note_source_activity(&source, timestamp_ns);
                 if let Ok(mut status) = self.status.lock() {
                     status.camera_frames = status.camera_frames.saturating_add(1);
                 }
@@ -2543,8 +3139,9 @@ impl Recorder {
                 samples,
                 dropped_before,
             } => {
+                let source = self.canonical_source(&source_id);
                 self.push_audio(
-                    source_id,
+                    source.clone(),
                     timestamp_ns,
                     sample_rate,
                     channels,
@@ -2554,6 +3151,7 @@ impl Recorder {
                     samples,
                     dropped_before,
                 )?;
+                self.note_source_activity(&source, timestamp_ns);
                 if let Ok(mut status) = self.status.lock() {
                     status.audio_chunks = status.audio_chunks.saturating_add(1);
                 }
@@ -2580,6 +3178,10 @@ impl Recorder {
                     &reason,
                 )
                 .map_err(|error| error.to_string())?;
+                // Coverage records are at least 1 ms wide. Advance the
+                // activity watermark to that range's end so the first later
+                // sample's startup gap cannot overlap the unavailable range.
+                self.note_source_activity(&source, timestamp_ns.saturating_add(1_000_000));
                 if let Ok(mut status) = self.status.lock() {
                     status.coverage_records = status.coverage_records.saturating_add(1);
                     status.last_error = Some(reason);
@@ -2632,20 +3234,32 @@ impl Recorder {
                 "Windows frame payload or row pitch is invalid",
             );
         }
-        let prior = self.last_timestamps.get(&source).copied();
-        if let Some(prior) = prior {
-            if timestamp_ns <= prior {
+        let prior_sample = self.last_sample_timestamps.get(&source).copied();
+        let prior_end = self.last_timestamps.get(&source).copied();
+        if let Some(prior_sample) = prior_sample {
+            if !sample_timestamp_is_newer(Some(prior_sample), timestamp_ns) {
                 return self.unavailable(
                     &source,
                     timestamp_ns,
                     "Windows frame timestamp is not increasing",
                 );
             }
-            if dropped_before > 0 || timestamp_ns.saturating_sub(prior) > 3_000_000_000 {
+        }
+        self.record_initial_source_gap(
+            &source,
+            timestamp_ns,
+            if dropped_before > 0 {
+                "configured source had no first encoded frame and the bounded capture queue dropped frames"
+            } else {
+                "configured source produced no first frame before media arrived"
+            },
+        )?;
+        if let Some(prior_end) = prior_end {
+            if dropped_before > 0 || timestamp_ns.saturating_sub(prior_end) > 3_000_000_000 {
                 self.close_source(&source)?;
                 self.gap(
                     &source,
-                    prior,
+                    prior_end,
                     timestamp_ns,
                     if dropped_before > 0 {
                         "bounded Windows capture queue dropped frames"
@@ -2654,13 +3268,6 @@ impl Recorder {
                     },
                 )?;
             }
-        } else if dropped_before > 0 {
-            self.gap(
-                &source,
-                timestamp_ns.saturating_sub(dropped_before.saturating_mul(33_333_333)),
-                timestamp_ns,
-                "bounded Windows capture queue dropped frames before first encoded frame",
-            )?;
         }
         let dimensions = (width + width % 2, height + height % 2);
         let writer_changed = self
@@ -2680,6 +3287,19 @@ impl Recorder {
         if !self.writers.contains_key(&source) {
             self.open_video(&source, dimensions.0, dimensions.1, timestamp_ns)?;
         }
+        // The encoder is configured for 30 fps and each sample has a fixed
+        // 1/30 second duration. Graphics Capture can deliver faster (for
+        // example, 60 Hz) updates, so omit frames that would overlap the
+        // previous encoded sample. Keep the capture timestamp watermark even
+        // for omitted frames so later clock regressions are still detected.
+        if self
+            .writers
+            .get(&source)
+            .is_some_and(|writer| timestamp_ns < writer.ended_ns)
+        {
+            self.last_sample_timestamps.insert(source, timestamp_ns);
+            return Ok(());
+        }
         let packed =
             pack_bgra_bottom_up(width, height, row_pitch, pixel_format, &pixels, dimensions)?;
         let timestamp_ticks = (timestamp_ns / 100).min(i64::MAX as u64) as i64;
@@ -2692,16 +3312,23 @@ impl Recorder {
             .encoder
             .as_mut()
             .ok_or("Windows video encoder was finalized")?
-            .send_frame_buffer(&packed, timestamp_ticks)
+            .write_video(
+                &packed,
+                timestamp_ticks
+                    .saturating_sub((writer.started_ns / 100).min(i64::MAX as u64) as i64),
+                333_333,
+            )
             .map_err(|error| format!("Media Foundation video encoder failed: {error}"))?;
         writer.ended_ns = frame_end_ns;
+        self.last_sample_timestamps
+            .insert(source.clone(), timestamp_ns);
         self.last_timestamps.insert(source, frame_end_ns);
         Ok(())
     }
 
     fn push_audio(
         &mut self,
-        source_id: String,
+        source: String,
         timestamp_ns: u64,
         sample_rate: u32,
         channels: u16,
@@ -2711,7 +3338,6 @@ impl Recorder {
         samples: Vec<u8>,
         dropped_before: u64,
     ) -> Result<(), String> {
-        let source = self.canonical_source(&source_id);
         let pcm = match to_pcm16_stereo(
             &samples,
             channels,
@@ -2727,20 +3353,39 @@ impl Recorder {
         }
         let packet_duration_ns =
             (pcm.len() as u64 / 2).saturating_mul(1_000_000_000) / u64::from(sample_rate.max(1));
-        let prior = self.last_timestamps.get(&source).copied();
-        if let Some(prior) = prior {
-            if timestamp_ns <= prior {
+        let prior_sample = self.last_sample_timestamps.get(&source).copied();
+        let prior_end = self.last_timestamps.get(&source).copied();
+        if let Some(prior_sample) = prior_sample {
+            if !sample_timestamp_is_newer(Some(prior_sample), timestamp_ns) {
                 return self.unavailable(
                     &source,
                     timestamp_ns,
                     "WASAPI audio timestamp is not increasing",
                 );
             }
-            if dropped_before > 0 || timestamp_ns.saturating_sub(prior) > 250_000_000 {
+        }
+        self.record_initial_source_gap(
+            &source,
+            timestamp_ns,
+            if dropped_before > 0 {
+                "configured source had no first encoded audio packet and the bounded WASAPI queue dropped packets"
+            } else {
+                "configured source produced no first audio packet before media arrived"
+            },
+        )?;
+        if let Some(prior_end) = prior_end {
+            if timestamp_ns < prior_end {
+                return self.unavailable(
+                    &source,
+                    prior_end,
+                    "WASAPI audio packet overlaps the preceding packet",
+                );
+            }
+            if dropped_before > 0 || timestamp_ns.saturating_sub(prior_end) > 250_000_000 {
                 self.close_source(&source)?;
                 self.gap(
                     &source,
-                    prior,
+                    prior_end,
                     timestamp_ns,
                     if dropped_before > 0 {
                         "bounded WASAPI queue dropped audio packets"
@@ -2749,13 +3394,6 @@ impl Recorder {
                     },
                 )?;
             }
-        } else if dropped_before > 0 {
-            self.gap(
-                &source,
-                timestamp_ns.saturating_sub(packet_duration_ns.saturating_mul(dropped_before)),
-                timestamp_ns,
-                "bounded WASAPI queue dropped audio packets before first encoded packet",
-            )?;
         }
         let rate_changed = self
             .writers
@@ -2786,9 +3424,16 @@ impl Recorder {
             .encoder
             .as_mut()
             .ok_or("Windows audio encoder was finalized")?
-            .send_audio_buffer(&bytes, (timestamp_ns / 100).min(i64::MAX as u64) as i64)
+            .write_audio(
+                &bytes,
+                sample_rate,
+                ((timestamp_ns.saturating_sub(writer.started_ns)) / 100).min(i64::MAX as u64)
+                    as i64,
+            )
             .map_err(|error| format!("Media Foundation audio encoder failed: {error}"))?;
         writer.ended_ns = packet_end_ns;
+        self.last_sample_timestamps
+            .insert(source.clone(), timestamp_ns);
         self.last_timestamps.insert(source, packet_end_ns);
         Ok(())
     }
@@ -2815,16 +3460,8 @@ impl Recorder {
             pending_metadata_path,
             final_metadata_path,
         ) = self.create_segment(source, "video/mp4", timestamp_ns)?;
-        let encoder = VideoEncoder::new(
-            VideoSettingsBuilder::new(width, height)
-                .sub_type(VideoSettingsSubType::H264)
-                .frame_rate(30)
-                .bitrate(4_000_000),
-            AudioSettingsBuilder::new().disabled(true),
-            ContainerSettingsBuilder::new(),
-            &pending_path,
-        )
-        .map_err(|error| format!("could not create Media Foundation video encoder: {error}"))?;
+        let encoder = Fmp4Encoder::video(&pending_path, width, height, 30, 4_000_000)
+            .map_err(|error| format!("could not create Media Foundation video encoder: {error}"))?;
         self.writers.insert(
             source.to_owned(),
             SegmentEncoder {
@@ -2874,17 +3511,8 @@ impl Recorder {
             pending_metadata_path,
             final_metadata_path,
         ) = self.create_segment(source, "audio/mp4", timestamp_ns)?;
-        let encoder = VideoEncoder::new(
-            VideoSettingsBuilder::new(2, 2).disabled(true),
-            AudioSettingsBuilder::new()
-                .sample_rate(sample_rate)
-                .channel_count(2)
-                .bit_per_sample(16)
-                .sub_type(AudioSettingsSubType::AAC),
-            ContainerSettingsBuilder::new(),
-            &pending_path,
-        )
-        .map_err(|error| format!("could not create Media Foundation audio encoder: {error}"))?;
+        let encoder = Fmp4Encoder::audio(&pending_path, sample_rate, 192_000)
+            .map_err(|error| format!("could not create Media Foundation audio encoder: {error}"))?;
         self.writers.insert(
             source.to_owned(),
             SegmentEncoder {
@@ -2930,6 +3558,7 @@ impl Recorder {
             started_at_ms: self.timeline_ms(timestamp_ns),
             ended_at_ms: None,
             content_type: content_type.to_owned(),
+            format_profile: Some("fmp4-v1".into()),
             recording_deadline_unix_ms: self.admitted.recording_deadline_unix_ms,
             size_bytes: None,
             sha256: None,
@@ -2964,7 +3593,8 @@ impl Recorder {
         let end = self
             .timeline_ms(writer.ended_ns)
             .max(start.saturating_add(1));
-        let (size_bytes, sha256) = validate_and_hash_mp4(&writer.pending_path)?;
+        let (size_bytes, sha256) =
+            validate_and_hash_mp4(&writer.pending_path, writer.content_type, true)?;
         let metadata = StagedSegmentMetadata {
             schema_version: 1,
             state: "finalized".into(),
@@ -2975,6 +3605,7 @@ impl Recorder {
             started_at_ms: start,
             ended_at_ms: Some(end),
             content_type: writer.content_type.to_owned(),
+            format_profile: Some("fmp4-v1".into()),
             recording_deadline_unix_ms: self.admitted.recording_deadline_unix_ms,
             size_bytes: Some(size_bytes),
             sha256: Some(sha256),
@@ -3025,6 +3656,33 @@ impl Recorder {
         } else {
             Ok(())
         }
+    }
+
+    fn finish_missing_coverage(&mut self, now_ns: u64) -> Result<(), String> {
+        let pending = self
+            .last_source_activity_ns
+            .iter()
+            .map(|(source, last_activity_ns)| {
+                let covered_until_ns = self
+                    .last_timestamps
+                    .get(source)
+                    .copied()
+                    .unwrap_or(*last_activity_ns)
+                    .max(*last_activity_ns);
+                (source.clone(), covered_until_ns)
+            })
+            .collect::<Vec<_>>();
+        for (source, covered_until_ns) in pending {
+            if now_ns > covered_until_ns {
+                self.gap(
+                    &source,
+                    covered_until_ns,
+                    now_ns,
+                    "capture stopped before the next source sample arrived",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn finalized_count(&self) -> u64 {
@@ -3132,6 +3790,7 @@ impl Recorder {
             reason,
         )
         .map_err(|error| error.to_string())?;
+        self.note_source_activity(source, at_ns.saturating_add(1_000_000));
         if let Ok(mut status) = self.status.lock() {
             status.coverage_records = status.coverage_records.saturating_add(1);
             status.last_error = Some(reason.to_owned());
@@ -3162,6 +3821,31 @@ impl Recorder {
             .saturating_add(duration_ns)
             .min(maximum_ns.max(timestamp_ns))
     }
+}
+
+fn sample_timestamp_is_newer(previous: Option<u64>, current: u64) -> bool {
+    previous.is_none_or(|previous| current > previous)
+}
+
+fn segment_expired(started_ns: u64, now_ns: u64) -> bool {
+    now_ns.saturating_sub(started_ns) >= SEGMENT_NS
+}
+
+fn missing_coverage_interval(last_activity_ns: u64, now_ns: u64) -> Option<(u64, u64)> {
+    (segment_expired(last_activity_ns, now_ns) && now_ns > last_activity_ns)
+        .then_some((last_activity_ns, now_ns))
+}
+
+fn missing_initial_sample_interval(
+    last_activity_ns: Option<u64>,
+    first_sample_ns: u64,
+    already_sampled: bool,
+) -> Option<(u64, u64)> {
+    if already_sampled {
+        return None;
+    }
+    let start_ns = last_activity_ns?;
+    (first_sample_ns > start_ns).then_some((start_ns, first_sample_ns))
 }
 
 fn pack_bgra_bottom_up(
@@ -3247,4 +3931,262 @@ fn to_pcm16_stereo(
         output.push(right);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        missing_coverage_interval, missing_initial_sample_interval, pending_fmp4_recovery_plan,
+        read_staged_metadata, sample_timestamp_is_newer, segment_expired, stage_recovered_prefix,
+        AdmittedRecordingWindow, StagedSegmentMetadata, SEGMENT_NS,
+    };
+    use uuid::Uuid;
+
+    const FMP4_VIDEO: &[u8] =
+        include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-video.mp4");
+    const FMP4_AUDIO: &[u8] =
+        include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-audio.mp4");
+
+    fn recovery_admission() -> AdmittedRecordingWindow {
+        AdmittedRecordingWindow {
+            session_id: Uuid::from_u128(1),
+            started_at_unix_ms: 1_000,
+            recording_deadline_unix_ms: 61_000,
+            upload_deadline_unix_ms: 120_000,
+        }
+    }
+
+    fn pending_video_metadata(admitted: AdmittedRecordingWindow) -> StagedSegmentMetadata {
+        StagedSegmentMetadata {
+            schema_version: 1,
+            state: "pending".into(),
+            session_id: admitted.session_id,
+            object_id: Uuid::from_u128(2),
+            source_id: "display:0".into(),
+            segment_index: 3,
+            started_at_ms: 100,
+            ended_at_ms: None,
+            content_type: "video/mp4".into(),
+            format_profile: Some("fmp4-v1".into()),
+            recording_deadline_unix_ms: admitted.recording_deadline_unix_ms,
+            size_bytes: None,
+            sha256: None,
+            media_file_name: "00000000-0000-0000-0000-000000000002.mp4".into(),
+        }
+    }
+
+    fn second_moof_offset(bytes: &[u8]) -> usize {
+        bytes
+            .windows(8)
+            .enumerate()
+            .filter(|(_, header)| &header[4..8] == b"moof")
+            .nth(1)
+            .map(|(offset, _)| offset)
+            .expect("fixture contains a second moof")
+    }
+
+    #[test]
+    fn recovers_only_a_complete_prefix_before_a_truncated_fragment() {
+        let admitted = recovery_admission();
+        let metadata = pending_video_metadata(admitted);
+        let second_moof = second_moof_offset(FMP4_VIDEO);
+        let damaged = &FMP4_VIDEO[..second_moof + 10];
+        let original = damaged.to_vec();
+
+        let plan = pending_fmp4_recovery_plan(damaged, &metadata, admitted)
+            .expect("first complete fragment should be recoverable");
+
+        assert_eq!(plan.prefix_len, second_moof);
+        assert!(plan.ended_at_ms > metadata.started_at_ms);
+        assert!(plan.ended_at_ms - metadata.started_at_ms <= 30_000);
+        assert_eq!(
+            damaged, original,
+            "recovery planning must preserve source bytes"
+        );
+        proctoring_contracts::fmp4::validate(
+            &damaged[..plan.prefix_len],
+            proctoring_contracts::fmp4::TrackKind::Video,
+        )
+        .expect("the recovered prefix is a closed fMP4 object");
+
+        let root =
+            std::env::temp_dir().join(format!("proctoring-recovery-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).expect("create staging directory");
+        let original_path = root.join(format!(".{}.pending.mp4", metadata.object_id));
+        std::fs::write(&original_path, damaged).expect("write interrupted source fixture");
+        let (recovered_id, recovered_path) =
+            stage_recovered_prefix(&root, &metadata, &plan, &damaged[..plan.prefix_len])
+                .expect("stage a separate recovered object");
+        let preserved_bytes = std::fs::read(&original_path).expect("read preserved source fixture");
+        assert_eq!(
+            preserved_bytes.as_slice(),
+            damaged,
+            "staging recovery must leave the interrupted bytes untouched"
+        );
+        let recovered_bytes = std::fs::read(&recovered_path).expect("read recovered object");
+        assert_eq!(recovered_bytes.as_slice(), &damaged[..plan.prefix_len]);
+        let recovered_metadata = read_staged_metadata(&root.join(format!("{recovered_id}.json")))
+            .expect("read recovered sidecar");
+        assert_eq!(recovered_metadata.state, "finalized");
+        assert_eq!(recovered_metadata.started_at_ms, metadata.started_at_ms);
+        assert_eq!(recovered_metadata.ended_at_ms, Some(plan.ended_at_ms));
+        std::fs::remove_dir_all(root).expect("remove recovery test staging");
+    }
+
+    #[test]
+    fn retries_after_crash_left_a_truncated_recovered_pending_file() {
+        let admitted = recovery_admission();
+        let metadata = pending_video_metadata(admitted);
+        let second_moof = second_moof_offset(FMP4_VIDEO);
+        let interrupted = &FMP4_VIDEO[..second_moof + 10];
+        let plan = pending_fmp4_recovery_plan(interrupted, &metadata, admitted)
+            .expect("the first complete fragment should be recoverable");
+        let root =
+            std::env::temp_dir().join(format!("proctoring-recovery-retry-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).expect("create staging directory");
+        let original_path = root.join(format!(".{}.pending.mp4", metadata.object_id));
+        std::fs::write(&original_path, interrupted).expect("write preserved source bytes");
+
+        let recovered_id = recovered_object_id(metadata.object_id, plan.prefix_len);
+        let stale_pending = root.join(format!(".{recovered_id}.pending.mp4"));
+        std::fs::write(&stale_pending, b"truncated derived staging")
+            .expect("simulate a crash during recovered-object write");
+
+        let (actual_id, recovered_path) =
+            stage_recovered_prefix(&root, &metadata, &plan, &interrupted[..plan.prefix_len])
+                .expect("retry should replace only the incomplete derived staging file");
+        assert_eq!(actual_id, recovered_id);
+        assert_eq!(
+            std::fs::read(recovered_path).expect("read finalized recovered media"),
+            interrupted[..plan.prefix_len]
+        );
+        assert_eq!(
+            std::fs::read(original_path).expect("read preserved interrupted media"),
+            interrupted
+        );
+        std::fs::remove_dir_all(root).expect("remove recovery test staging");
+    }
+
+    #[test]
+    fn refuses_interrupted_video_without_a_complete_media_pair() {
+        let admitted = recovery_admission();
+        let metadata = pending_video_metadata(admitted);
+        let first_moof = FMP4_VIDEO
+            .windows(8)
+            .position(|header| &header[4..8] == b"moof")
+            .expect("fixture contains a moof");
+
+        assert!(
+            pending_fmp4_recovery_plan(&FMP4_VIDEO[..first_moof + 10], &metadata, admitted,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_only_canonical_recovered_media_temps() {
+        let object_id = Uuid::new_v4();
+        let temp_id = Uuid::new_v4();
+        let name = format!(".{object_id}.{temp_id}.recovering.tmp");
+        assert_eq!(recovered_temp_object_id(&name), Some((object_id, temp_id)));
+        assert!(recovered_temp_object_id(&format!(
+            ".{}.{}.recovering.tmp",
+            object_id.to_string().to_uppercase(),
+            temp_id
+        ))
+        .is_none());
+        assert!(recovered_temp_object_id(&format!(".{object_id}.broken.recovering.tmp")).is_none());
+        assert!(recovered_temp_object_id(&format!(".{object_id}.{temp_id}.tmp")).is_none());
+
+        let root = std::env::temp_dir().join(format!("proctoring-temp-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).expect("create staging directory");
+        let valid_temp = root.join(&name);
+        let foreign_temp = root.join(format!(
+            ".{}.{}.recovering.tmp",
+            object_id.to_string().to_uppercase(),
+            temp_id
+        ));
+        std::fs::write(&valid_temp, b"partial internal temp").expect("write valid temp");
+        std::fs::write(&foreign_temp, b"preserve foreign file").expect("write foreign file");
+
+        cleanup_stale_recovered_temps(&root).expect("clean reserved temp artifacts");
+        assert!(!valid_temp.exists());
+        assert!(foreign_temp.exists());
+        std::fs::remove_dir_all(root).expect("remove staging directory");
+    }
+
+    #[test]
+    fn refuses_prefix_when_pending_metadata_does_not_bind_the_session() {
+        let admitted = recovery_admission();
+        let mut metadata = pending_video_metadata(admitted);
+        metadata.recording_deadline_unix_ms += 1;
+
+        assert!(pending_fmp4_recovery_plan(FMP4_VIDEO, &metadata, admitted).is_err());
+    }
+
+    #[test]
+    fn refuses_audio_prefix_without_trusted_aac_capture_end_metadata() {
+        let admitted = recovery_admission();
+        let mut metadata = pending_video_metadata(admitted);
+        metadata.source_id = "microphone:default".into();
+        metadata.content_type = "audio/mp4".into();
+
+        assert!(pending_fmp4_recovery_plan(FMP4_AUDIO, &metadata, admitted).is_err());
+    }
+
+    #[test]
+    fn sample_order_compares_capture_starts_not_nominal_coverage_end() {
+        let previous_sample_start_ns = 0;
+        let previous_coverage_end_ns = 33_333_333;
+        let next_sample_start_ns = 16_666_667;
+
+        assert!(sample_timestamp_is_newer(
+            Some(previous_sample_start_ns),
+            next_sample_start_ns,
+        ));
+        assert!(!sample_timestamp_is_newer(
+            Some(previous_sample_start_ns),
+            previous_sample_start_ns,
+        ));
+        assert!(next_sample_start_ns < previous_coverage_end_ns);
+    }
+
+    #[test]
+    fn timer_expires_segments_and_reports_silence_without_callbacks() {
+        let source_started_ns = 1_000;
+        let boundary_ns = source_started_ns + SEGMENT_NS;
+
+        assert!(!segment_expired(source_started_ns, boundary_ns - 1));
+        assert!(segment_expired(source_started_ns, boundary_ns));
+        assert_eq!(
+            missing_coverage_interval(source_started_ns, boundary_ns),
+            Some((source_started_ns, boundary_ns))
+        );
+        assert_eq!(
+            missing_coverage_interval(source_started_ns, boundary_ns + 7_000_000),
+            Some((source_started_ns, boundary_ns + 7_000_000))
+        );
+    }
+
+    #[test]
+    fn delayed_first_sample_preserves_the_pre_sample_coverage_gap() {
+        assert_eq!(
+            missing_initial_sample_interval(Some(1_000), 5_000, false),
+            Some((1_000, 5_000))
+        );
+        // A preceding 1 ms unavailable range ends at 1,001,000 ns. The next
+        // gap starts at that exact end so the coverage intervals are adjacent.
+        assert_eq!(
+            missing_initial_sample_interval(Some(1_001_000), 5_000_000, false),
+            Some((1_001_000, 5_000_000))
+        );
+        assert_eq!(
+            missing_initial_sample_interval(Some(1_000), 5_000, true),
+            None
+        );
+        assert_eq!(
+            missing_initial_sample_interval(Some(5_000), 5_000, false),
+            None
+        );
+        assert_eq!(missing_initial_sample_interval(None, 5_000, false), None);
+    }
 }

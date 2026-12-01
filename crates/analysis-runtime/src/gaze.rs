@@ -1,33 +1,20 @@
-//! Bounded gaze-estimation and per-recording calibration through an external
-//! native helper. The model and helper are provisioned by a branded release;
-//! this crate neither downloads nor redistributes either artifact.
+//! Bounded gaze-analysis API and per-recording display calibration.
+//!
+//! This crate intentionally has no MediaPipe inference implementation yet:
+//! the approved source tree contains neither a native MediaPipe Tasks binding
+//! nor an approved gaze-estimation contract/model. The backend below is an
+//! explicit unavailable boundary until those inputs are approved.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, TryLockError},
-    thread,
-    time::{Duration, Instant},
-};
 
 const FRAME_WIDTH: u32 = 320;
 const FRAME_HEIGHT: u32 = 320;
 const FRAME_BYTES: usize = FRAME_WIDTH as usize * FRAME_HEIGHT as usize * 3;
-const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_HELPER_OUTPUT: usize = 4096;
-const HELPER_DEADLINE: Duration = Duration::from_secs(5);
-const DISCOVERY_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_CALIBRATION_SAMPLES: usize = 25;
 const MIN_CALIBRATION_SAMPLES: usize = 6;
 const MIN_CONFIDENCE: f32 = 0.35;
 const CALIBRATION_TARGET_SAMPLES: usize = 3;
-const DEFAULT_MODEL_ID: &str = "beloai-proctoring-face-landmarker";
-
-static GAZE_PROCESS_SLOT: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +36,13 @@ pub struct GazeProvenance {
     pub model_version: Option<String>,
     pub model_sha256: Option<String>,
     pub configuration_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GazeBackendAvailability {
+    pub available: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -461,14 +455,6 @@ fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
         .collect()
 }
 
-fn valid_pin(value: &str, max_len: usize) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= max_len
-        && !value.eq_ignore_ascii_case("latest")
-        && !value.contains('*')
-        && !value.chars().any(char::is_whitespace)
-}
-
 pub trait GazeBackend: Send + Sync {
     fn provenance(&self) -> GazeProvenance;
     fn estimate(&self, bgr_320x320: &[u8]) -> Result<GazeFeatures, GazeBackendError>;
@@ -718,344 +704,61 @@ fn sanitize_reason(reason: String) -> String {
         .collect()
 }
 
-#[derive(Clone, Debug)]
-pub struct MediaPipeGazeCliBackend {
-    helper: PathBuf,
-    model: PathBuf,
-    provenance: GazeProvenance,
-}
+/// MediaPipe gaze boundary. It remains unavailable until this repository has
+/// an approved native MediaPipe binding, gaze contract, and pinned model.
+///
+/// Keeping this as a `GazeBackend` lets capture integrations emit a truthful
+/// unavailable observation without inventing model output or provenance.
+#[derive(Clone, Debug, Default)]
+pub struct MediaPipeGazeBackend;
 
-#[derive(Clone, Debug)]
-pub struct GazeRuntimePins {
-    pub helper_version: String,
-    pub runtime_version: String,
-    pub model_id: String,
-    pub model_version: String,
-    pub model_sha256: String,
-}
+impl MediaPipeGazeBackend {
+    pub fn availability() -> GazeBackendAvailability {
+        GazeBackendAvailability {
+            available: false,
+            reason: Some(Self::unavailable_reason().to_owned()),
+        }
+    }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HelperDescription {
-    protocol_version: u32,
-    detector: String,
-    model_id: String,
-    helper_version: String,
-    runtime_version: String,
-    model_version: String,
-    model_sha256: String,
-    input_width: u32,
-    input_height: u32,
-}
+    pub fn require_available() -> Result<(), String> {
+        let availability = Self::availability();
+        if availability.available {
+            Ok(())
+        } else {
+            Err(availability
+                .reason
+                .unwrap_or_else(|| "gaze analysis backend is unavailable".into()))
+        }
+    }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HelperResult {
-    version: u32,
-    feature_x: f32,
-    feature_y: f32,
-    confidence: f32,
-    qualified: bool,
-}
-
-impl MediaPipeGazeCliBackend {
     pub fn discover_from_env() -> Result<Self, String> {
-        let helper = std::env::var_os("PROCTORING_GAZE_HELPER_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("beloai-gaze"));
-        let model = std::env::var_os("PROCTORING_GAZE_MODEL_PATH")
-            .map(PathBuf::from)
-            .ok_or_else(|| "PROCTORING_GAZE_MODEL_PATH is not configured".to_owned())?;
-        let expected_sha256 = std::env::var("PROCTORING_GAZE_MODEL_SHA256")
-            .map_err(|_| "PROCTORING_GAZE_MODEL_SHA256 is not configured".to_owned())?;
-        let helper_version = std::env::var("PROCTORING_GAZE_HELPER_VERSION")
-            .map_err(|_| "PROCTORING_GAZE_HELPER_VERSION is not configured".to_owned())?;
-        let runtime_version = std::env::var("PROCTORING_GAZE_RUNTIME_VERSION")
-            .map_err(|_| "PROCTORING_GAZE_RUNTIME_VERSION is not configured".to_owned())?;
-        let model_version = std::env::var("PROCTORING_GAZE_MODEL_VERSION")
-            .map_err(|_| "PROCTORING_GAZE_MODEL_VERSION is not configured".to_owned())?;
-        let model_id = std::env::var("PROCTORING_GAZE_MODEL_ID")
-            .unwrap_or_else(|_| DEFAULT_MODEL_ID.to_owned());
-        Self::discover(
-            helper,
-            model,
-            GazeRuntimePins {
-                helper_version,
-                runtime_version,
-                model_id,
-                model_version,
-                model_sha256: expected_sha256,
-            },
-        )
+        Self::require_available()?;
+        Ok(Self)
     }
 
-    pub fn discover(
-        helper: PathBuf,
-        model: PathBuf,
-        pins: GazeRuntimePins,
-    ) -> Result<Self, String> {
-        if !valid_pin(&pins.helper_version, 64)
-            || !valid_pin(&pins.runtime_version, 64)
-            || !valid_pin(&pins.model_id, 128)
-            || !valid_pin(&pins.model_version, 64)
-        {
-            return Err("gaze helper, runtime, or model version pin is invalid".into());
-        }
-        if pins.model_sha256.len() != 64
-            || !pins
-                .model_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err("gaze model SHA-256 configuration is invalid".into());
-        }
-        let metadata = std::fs::symlink_metadata(&model)
-            .map_err(|_| "configured gaze model is unavailable".to_owned())?;
-        if metadata.file_type().is_symlink() {
-            return Err("configured gaze model may not be a symbolic link".into());
-        }
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_MODEL_BYTES {
-            return Err("configured gaze model exceeds its bounded size".into());
-        }
-        let digest = sha256_file(&model, metadata.len())?;
-        if digest != pins.model_sha256.to_ascii_lowercase() {
-            return Err("configured gaze model digest does not match".into());
-        }
-        let description = describe_helper(&helper)?;
-        if description.protocol_version != 1
-            || description.detector != "gaze_features"
-            || description.model_id != pins.model_id
-            || description.helper_version != pins.helper_version
-            || description.runtime_version != pins.runtime_version
-            || description.model_version != pins.model_version
-            || description.model_sha256.to_ascii_lowercase() != digest
-            || description.input_width != FRAME_WIDTH
-            || description.input_height != FRAME_HEIGHT
-        {
-            return Err("configured gaze helper is incompatible".into());
-        }
-        Ok(Self {
-            helper,
-            model,
-            provenance: GazeProvenance {
-                component_id: "proctoring.native.gaze.mediapipe-helper",
-                component_version: pins.helper_version,
-                runtime_version: Some(pins.runtime_version),
-                model_id: Some(pins.model_id),
-                model_version: Some(pins.model_version),
-                model_sha256: Some(digest),
-                configuration_id: Some("affine-calibration-2d-v1".into()),
-            },
-        })
+    fn unavailable_reason() -> &'static str {
+        "approved MediaPipe native binding, gaze model, and inference contract are not available in this source tree"
     }
 }
 
-impl GazeBackend for MediaPipeGazeCliBackend {
+impl GazeBackend for MediaPipeGazeBackend {
     fn provenance(&self) -> GazeProvenance {
-        self.provenance.clone()
-    }
-
-    fn estimate(&self, bgr_320x320: &[u8]) -> Result<GazeFeatures, GazeBackendError> {
-        if bgr_320x320.len() != FRAME_BYTES {
-            return Err(GazeBackendError::Failed("invalid BGR frame size".into()));
-        }
-        let _slot = match GAZE_PROCESS_SLOT.try_lock() {
-            Ok(slot) => slot,
-            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
-                return Err(GazeBackendError::Unavailable(
-                    "gaze detector capacity is busy".into(),
-                ));
-            }
-        };
-        let mut command = Command::new(&self.helper);
-        command
-            .arg(&self.model)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output =
-            run_helper(&mut command, Some(bgr_320x320), HELPER_DEADLINE).map_err(|error| {
-                match error {
-                    HelperError::Unavailable(reason) => GazeBackendError::Unavailable(reason),
-                    HelperError::Failed(reason) => GazeBackendError::Failed(reason),
-                }
-            })?;
-        if !output.status.success() {
-            return Err(GazeBackendError::Unavailable(
-                "gaze helper inference failed".into(),
-            ));
-        }
-        let result: HelperResult = serde_json::from_slice(&output.stdout)
-            .map_err(|_| GazeBackendError::Failed("gaze helper output is malformed".into()))?;
-        if result.version != 1 || result.qualified {
-            return Err(GazeBackendError::Failed(
-                "gaze helper output is incompatible".into(),
-            ));
-        }
-        GazeFeatures {
-            x: result.feature_x,
-            y: result.feature_y,
-            confidence: result.confidence,
-        }
-        .validate()
-        .map_err(|_| GazeBackendError::Failed("gaze helper output is out of bounds".into()))
-    }
-}
-
-#[derive(Debug)]
-struct HelperOutput {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-}
-
-#[derive(Debug)]
-enum HelperError {
-    Unavailable(String),
-    Failed(String),
-}
-
-fn sha256_file(path: &Path, expected_size: u64) -> Result<String, String> {
-    let mut file =
-        File::open(path).map_err(|_| "configured gaze model is unavailable".to_owned())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|_| "could not hash gaze model".to_owned())?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
-        if total > MAX_MODEL_BYTES || total > expected_size {
-            return Err("configured gaze model exceeds its bounded size".into());
-        }
-        hasher.update(&buffer[..read]);
-    }
-    if total != expected_size {
-        return Err("configured gaze model changed while hashing".into());
-    }
-    Ok(hex_digest(hasher.finalize()))
-}
-
-fn describe_helper(helper: &Path) -> Result<HelperDescription, String> {
-    let mut command = Command::new(helper);
-    command
-        .arg("--describe")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = run_helper(&mut command, None, DISCOVERY_DEADLINE)
-        .map_err(|_| "configured gaze helper is unavailable".to_owned())?;
-    if !output.status.success() {
-        return Err("configured gaze helper is unavailable".into());
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| "configured gaze helper description is invalid".to_owned())
-}
-
-fn run_helper(
-    command: &mut Command,
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<HelperOutput, HelperError> {
-    let mut child = command
-        .spawn()
-        .map_err(|_| HelperError::Unavailable("gaze helper could not be started".into()))?;
-    let stdin = child.stdin.take();
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HelperError::Failed("gaze helper stdout is unavailable".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| HelperError::Failed("gaze helper stderr is unavailable".into()))?;
-    let input = input.map(<[u8]>::to_vec);
-    let writer = thread::spawn(move || -> io::Result<()> {
-        if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            stdin.write_all(&input)?;
-        }
-        Ok(())
-    });
-    let reader = thread::spawn(move || read_limited(stdout, MAX_HELPER_OUTPUT));
-    let error_reader = thread::spawn(move || read_limited(stderr, MAX_HELPER_OUTPUT));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_pipe_workers(writer, reader, error_reader);
-                return Err(HelperError::Unavailable(
-                    "gaze helper exceeded its time limit".into(),
-                ));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_pipe_workers(writer, reader, error_reader);
-                return Err(HelperError::Unavailable(
-                    "gaze helper process failed".into(),
-                ));
-            }
-        }
-    };
-    let writer_result = writer.join();
-    let stdout_result = reader.join();
-    let stderr_result = error_reader.join();
-    if !matches!(writer_result, Ok(Ok(()))) {
-        return Err(HelperError::Failed(
-            "gaze helper could not consume the complete input".into(),
-        ));
-    }
-    let stdout = stdout_result
-        .map_err(|_| HelperError::Failed("gaze helper output worker stopped".into()))?
-        .map_err(|_| HelperError::Failed("gaze helper output exceeded its bound".into()))?;
-    let _stderr = stderr_result
-        .map_err(|_| HelperError::Failed("gaze helper error worker stopped".into()))?
-        .map_err(|_| HelperError::Failed("gaze helper error output exceeded its bound".into()))?;
-    Ok(HelperOutput { status, stdout })
-}
-
-fn join_pipe_workers(
-    writer: thread::JoinHandle<io::Result<()>>,
-    reader: thread::JoinHandle<io::Result<Vec<u8>>>,
-    error_reader: thread::JoinHandle<io::Result<Vec<u8>>>,
-) {
-    let _ = writer.join();
-    let _ = reader.join();
-    let _ = error_reader.join();
-}
-
-fn read_limited(mut reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(max_bytes.min(4096));
-    let mut buffer = [0u8; 2048];
-    loop {
-        let remaining = max_bytes.saturating_add(1).saturating_sub(output.len());
-        if remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "output limit exceeded",
-            ));
-        }
-        let read_size = remaining.min(buffer.len());
-        let read = reader.read(&mut buffer[..read_size])?;
-        if read == 0 {
-            break;
-        }
-        output.extend_from_slice(&buffer[..read]);
-        if output.len() > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "output limit exceeded",
-            ));
+        GazeProvenance {
+            component_id: "proctoring.native.gaze.mediapipe",
+            component_version: env!("CARGO_PKG_VERSION").into(),
+            runtime_version: None,
+            model_id: None,
+            model_version: None,
+            model_sha256: None,
+            configuration_id: None,
         }
     }
-    Ok(output)
+
+    fn estimate(&self, _bgr_320x320: &[u8]) -> Result<GazeFeatures, GazeBackendError> {
+        Err(GazeBackendError::Unavailable(
+            Self::unavailable_reason().into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1332,157 +1035,25 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn helper_script(
-        helper_version: &str,
-        runtime_version: &str,
-        model_id: &str,
-        model_version: &str,
-        model_sha256: &str,
-    ) -> String {
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--describe\" ]; then echo '{{\"protocol_version\":1,\"detector\":\"gaze_features\",\"model_id\":\"{model_id}\",\"helper_version\":\"{helper_version}\",\"runtime_version\":\"{runtime_version}\",\"model_version\":\"{model_version}\",\"model_sha256\":\"{model_sha256}\",\"input_width\":320,\"input_height\":320}}'; exit 0; fi\n[ \"$(wc -c)\" -eq 307200 ] || exit 3\necho '{{\"version\":1,\"feature_x\":0.25,\"feature_y\":-0.1,\"confidence\":0.8,\"qualified\":false}}'\n"
-        )
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn helper_protocol_attests_exact_helper_runtime_and_model_pins() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory =
-            std::env::temp_dir().join(format!("gaze-helper-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let helper = directory.join("beloai-gaze");
-        let model = directory.join("model.task");
-        std::fs::write(&model, b"synthetic-model").unwrap();
-        let digest = hex_digest(Sha256::digest(b"synthetic-model"));
-        let pins = GazeRuntimePins {
-            helper_version: "1.2.3".into(),
-            runtime_version: "0.10.32".into(),
-            model_id: DEFAULT_MODEL_ID.into(),
-            model_version: "1.0.0".into(),
-            model_sha256: digest.clone(),
-        };
-        let write_helper = |helper_version: &str,
-                            runtime_version: &str,
-                            model_id: &str,
-                            model_version: &str,
-                            model_sha256: &str| {
-            std::fs::write(
-                &helper,
-                helper_script(
-                    helper_version,
-                    runtime_version,
-                    model_id,
-                    model_version,
-                    model_sha256,
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
-        write_helper("1.2.3", "0.10.32", DEFAULT_MODEL_ID, "1.0.0", &digest);
-        let backend =
-            MediaPipeGazeCliBackend::discover(helper.clone(), model.clone(), pins.clone()).unwrap();
-        let features = backend.estimate(&vec![0; FRAME_BYTES]).unwrap();
-        assert_eq!(features.x, 0.25);
-        assert_eq!(features.y, -0.1);
-
-        let bad_digest = "b".repeat(64);
-        let mismatches = [
-            (
-                "9.9.9",
-                "0.10.32",
-                DEFAULT_MODEL_ID,
-                "1.0.0",
-                digest.as_str(),
-            ),
-            ("1.2.3", "9.9.9", DEFAULT_MODEL_ID, "1.0.0", digest.as_str()),
-            (
-                "1.2.3",
-                "0.10.32",
-                DEFAULT_MODEL_ID,
-                "9.9.9",
-                digest.as_str(),
-            ),
-            (
-                "1.2.3",
-                "0.10.32",
-                "another-model",
-                "1.0.0",
-                digest.as_str(),
-            ),
-            (
-                "1.2.3",
-                "0.10.32",
-                DEFAULT_MODEL_ID,
-                "1.0.0",
-                bad_digest.as_str(),
-            ),
-        ];
-        for (helper_version, runtime_version, model_id, model_version, model_sha256) in mismatches {
-            write_helper(
-                helper_version,
-                runtime_version,
-                model_id,
-                model_version,
-                model_sha256,
-            );
-            assert!(
-                MediaPipeGazeCliBackend::discover(helper.clone(), model.clone(), pins.clone())
-                    .is_err()
-            );
-        }
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn model_symlinks_are_rejected_before_helper_discovery() {
-        use std::os::unix::fs::symlink;
-        let directory =
-            std::env::temp_dir().join(format!("gaze-symlink-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let target = directory.join("real.task");
-        let link = directory.join("model.task");
-        std::fs::write(&target, b"synthetic-model").unwrap();
-        symlink(&target, &link).unwrap();
-        let error = MediaPipeGazeCliBackend::discover(
-            directory.join("missing-helper"),
-            link,
-            GazeRuntimePins {
-                helper_version: "1.2.3".into(),
-                runtime_version: "0.10.32".into(),
-                model_id: DEFAULT_MODEL_ID.into(),
-                model_version: "1.0.0".into(),
-                model_sha256: "a".repeat(64),
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("symbolic link"));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn timeout_kills_child_and_joins_all_pipe_workers() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("while :; do :; done")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let started = Instant::now();
-        let error = run_helper(
-            &mut command,
-            Some(&vec![0; FRAME_BYTES]),
-            Duration::from_millis(50),
-        )
-        .unwrap_err();
-        assert!(matches!(error, HelperError::Unavailable(_)));
-        assert!(started.elapsed() < Duration::from_secs(2));
+    fn mediapipe_backend_is_explicitly_unavailable_without_approved_inputs() {
+        let availability = MediaPipeGazeBackend::availability();
+        assert!(!availability.available);
+        assert!(availability.reason.is_some());
+        let serialized = serde_json::to_value(&availability).unwrap();
+        assert_eq!(serialized["available"], false);
+        assert!(serialized["reason"].as_str().is_some());
+        assert!(MediaPipeGazeBackend::require_available().is_err());
+        let reason = MediaPipeGazeBackend::discover_from_env().unwrap_err();
+        assert!(reason.contains("approved MediaPipe native binding"));
+        let backend = MediaPipeGazeBackend;
+        assert!(matches!(
+            backend.estimate(&vec![0; FRAME_BYTES]),
+            Err(GazeBackendError::Unavailable(_))
+        ));
+        let provenance = backend.provenance();
+        assert!(provenance.runtime_version.is_none());
+        assert!(provenance.model_id.is_none());
+        assert!(provenance.model_sha256.is_none());
     }
 }
