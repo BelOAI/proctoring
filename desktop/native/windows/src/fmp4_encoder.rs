@@ -2,14 +2,20 @@
 //! sink and encoder transforms. The MP4 sink accepts encoded H.264/AAC while
 //! SinkWriter supplies the platform encoder from raw BGRA/PCM input.
 
-use std::{fs::OpenOptions, marker::PhantomData, path::Path, ptr, rc::Rc};
+use std::{
+    fs::OpenOptions,
+    marker::PhantomData,
+    path::{Path, PathBuf},
+    ptr,
+    rc::Rc,
+};
 use thiserror::Error;
 use windows::{
+    core::{Interface, HSTRING},
     Win32::{
         Media::MediaFoundation::*,
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
     },
-    core::{HSTRING, Interface},
 };
 
 const HNS_PER_SECOND: i64 = 10_000_000;
@@ -55,6 +61,8 @@ pub enum Fmp4EncoderError {
     WrongTrack,
     #[error("Media Foundation encoder did not expose the codec headers required by the MP4 sink")]
     CodecHeadersUnavailable,
+    #[error("could not normalize Media Foundation fragmented MP4: {0}")]
+    Normalization(String),
     #[error("encoder configuration or sample timing is invalid")]
     InvalidConfiguration,
     #[error("file operation failed: {0}")]
@@ -70,8 +78,9 @@ enum Track {
 /// One output file and exactly one media track.
 pub struct Fmp4Encoder {
     writer: Option<IMFSinkWriter>,
-    sink: IMFMediaSink,
+    sink: Option<IMFMediaSink>,
     stream: u32,
+    path: PathBuf,
     track: Track,
     audio_frames_written: u64,
     codec_headers_set: bool,
@@ -193,8 +202,9 @@ impl Fmp4Encoder {
             startup_guard.0 = false;
             Ok(Self {
                 writer: Some(writer),
-                sink,
+                sink: Some(sink),
                 stream,
+                path: path.to_owned(),
                 track,
                 audio_frames_written: 0,
                 codec_headers_set,
@@ -279,8 +289,12 @@ impl Fmp4Encoder {
             sample.SetSampleDuration(duration)?;
             writer.WriteSample(self.stream, &sample)?;
             if !self.codec_headers_set {
-                self.codec_headers_set =
-                    update_sink_codec_headers(writer, &self.sink, self.stream, self.track)?;
+                self.codec_headers_set = update_sink_codec_headers(
+                    writer,
+                    self.sink.as_ref().ok_or(Fmp4EncoderError::Finalized)?,
+                    self.stream,
+                    self.track,
+                )?;
                 if !self.codec_headers_set {
                     return Err(Fmp4EncoderError::CodecHeadersUnavailable);
                 }
@@ -290,14 +304,22 @@ impl Fmp4Encoder {
     }
 
     pub fn finish(mut self) -> Result<(), Fmp4EncoderError> {
-        let finalize = self
-            .writer
-            .take()
-            .map(|writer| unsafe { writer.Finalize() });
+        let finalize = self.writer.take().map(|writer| {
+            let result = unsafe { writer.Finalize() };
+            drop(writer);
+            result
+        });
+        drop(self.sink.take());
         let shutdown = unsafe { MFShutdown() };
         self.mf_started = false;
         finalize.unwrap_or(Ok(()))?;
         shutdown?;
+        let kind = match self.track {
+            Track::Video { .. } => proctoring_contracts::fmp4::TrackKind::Video,
+            Track::Audio { .. } => proctoring_contracts::fmp4::TrackKind::Audio,
+        };
+        crate::fmp4_normalize::normalize_file(&self.path, kind)
+            .map_err(Fmp4EncoderError::Normalization)?;
         Ok(())
     }
 }
@@ -437,7 +459,7 @@ fn file_path_from_canonical(canonical: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proctoring_contracts::fmp4::{TrackKind, validate};
+    use proctoring_contracts::fmp4::{validate, TrackKind};
     use std::{
         fs,
         io::Read,
@@ -459,7 +481,7 @@ mod tests {
         ))
     }
 
-    fn assert_valid_file(path: &Path, kind: TrackKind) {
+    fn assert_valid_file(path: &Path, kind: TrackKind, min_fragments: usize) {
         let mut file = std::fs::File::open(path).expect("Media Foundation output exists");
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
@@ -489,7 +511,145 @@ mod tests {
                 &bytes[..bytes.len().min(128)]
             );
         }
+        if min_fragments > 1 {
+            let top = box_spans(&bytes, 0, bytes.len());
+            let moofs = top
+                .iter()
+                .filter(|item| item.kind == *b"moof")
+                .copied()
+                .collect::<Vec<_>>();
+            assert!(
+                moofs.len() >= min_fragments,
+                "expected at least {min_fragments} fragments, found {}",
+                moofs.len()
+            );
+            let mut expected_decode_time = 0_u64;
+            for moof in moofs {
+                let traf = one_box(&bytes, moof, *b"traf");
+                let tfdt = one_box(&bytes, traf, *b"tfdt");
+                let body = tfdt.start + tfdt.header;
+                let decode_time = match bytes[body] {
+                    0 => u64::from(u32::from_be_bytes(
+                        bytes[body + 4..body + 8].try_into().unwrap(),
+                    )),
+                    1 => u64::from_be_bytes(bytes[body + 4..body + 12].try_into().unwrap()),
+                    version => panic!("unsupported tfdt version {version}"),
+                };
+                assert_eq!(decode_time, expected_decode_time);
+                expected_decode_time += fragment_duration(&bytes, traf);
+            }
+        }
         fs::remove_file(path).expect("remove test output");
+    }
+
+    #[derive(Clone, Copy)]
+    struct BoxSpan {
+        kind: [u8; 4],
+        start: usize,
+        size: usize,
+        header: usize,
+    }
+
+    fn box_spans(bytes: &[u8], start: usize, end: usize) -> Vec<BoxSpan> {
+        let mut spans = Vec::new();
+        let mut cursor = start;
+        while cursor + 8 <= end {
+            let short_size = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+            let kind = bytes[cursor + 4..cursor + 8].try_into().unwrap();
+            let (size, header) = if short_size == 1 {
+                (
+                    u64::from_be_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap()) as usize,
+                    16,
+                )
+            } else if short_size == 0 {
+                (end - cursor, 8)
+            } else {
+                (short_size as usize, 8)
+            };
+            assert!(
+                size >= header && cursor + size <= end,
+                "invalid MP4 box size"
+            );
+            spans.push(BoxSpan {
+                kind,
+                start: cursor,
+                size,
+                header,
+            });
+            cursor += size;
+        }
+        assert_eq!(cursor, end, "invalid MP4 box boundary");
+        spans
+    }
+
+    fn one_box(bytes: &[u8], parent: BoxSpan, kind: [u8; 4]) -> BoxSpan {
+        let children = box_spans(
+            bytes,
+            parent.start + parent.header,
+            parent.start + parent.size,
+        );
+        let mut matching = children.into_iter().filter(|item| item.kind == kind);
+        let child = matching.next().expect("required MP4 child box");
+        assert!(matching.next().is_none(), "duplicate MP4 child box");
+        child
+    }
+
+    fn fragment_duration(bytes: &[u8], traf: BoxSpan) -> u64 {
+        let tfhd = one_box(bytes, traf, *b"tfhd");
+        let tfhd_body = tfhd.start + tfhd.header;
+        let tfhd_flags =
+            u32::from_be_bytes(bytes[tfhd_body..tfhd_body + 4].try_into().unwrap()) & 0x00ff_ffff;
+        let mut tfhd_cursor = tfhd_body + 8;
+        if tfhd_flags & 1 != 0 {
+            tfhd_cursor += 8;
+        }
+        if tfhd_flags & 2 != 0 {
+            tfhd_cursor += 4;
+        }
+        let default_duration = if tfhd_flags & 8 != 0 {
+            u32::from_be_bytes(bytes[tfhd_cursor..tfhd_cursor + 4].try_into().unwrap())
+        } else {
+            0
+        };
+        let mut total = 0_u64;
+        for trun in box_spans(bytes, traf.start + traf.header, traf.start + traf.size)
+            .into_iter()
+            .filter(|item| item.kind == *b"trun")
+        {
+            let body = trun.start + trun.header;
+            let fullbox = u32::from_be_bytes(bytes[body..body + 4].try_into().unwrap());
+            let flags = fullbox & 0x00ff_ffff;
+            let count = u32::from_be_bytes(bytes[body + 4..body + 8].try_into().unwrap());
+            let mut cursor = body + 8;
+            if flags & 1 != 0 {
+                cursor += 4;
+            }
+            if flags & 4 != 0 {
+                cursor += 4;
+            }
+            for _ in 0..count {
+                let duration = if flags & 0x100 != 0 {
+                    let value = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                    cursor += 4;
+                    value
+                } else {
+                    default_duration
+                };
+                assert_ne!(duration, 0, "fragment sample has no duration");
+                total += u64::from(duration);
+                if flags & 0x200 != 0 {
+                    cursor += 4;
+                }
+                if flags & 0x400 != 0 {
+                    cursor += 4;
+                }
+                if flags & 0x800 != 0 {
+                    cursor += 4;
+                }
+            }
+            assert_eq!(cursor, trun.start + trun.size);
+        }
+        total
     }
 
     #[test]
@@ -527,7 +687,7 @@ mod tests {
         let path = output_path("video");
         let mut writer =
             Fmp4Encoder::video(&path, 64, 64, 30, 500_000).expect("create H264 writer");
-        for frame in 0..3_i64 {
+        for frame in 0..90_i64 {
             let mut bgra = vec![0; 64 * 64 * 4];
             for pixel in bgra.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[0x20 + frame as u8 * 20, 0x80, 0xE0, 0xFF]);
@@ -537,18 +697,18 @@ mod tests {
                 .expect("encode video frame");
         }
         writer.finish().expect("finalize H264 MP4");
-        assert_valid_file(&path, TrackKind::Video);
+        assert_valid_file(&path, TrackKind::Video, 2);
     }
 
     #[test]
     fn media_foundation_writes_parser_valid_aac_fragmented_mp4() {
         let path = output_path("audio");
         let mut writer = Fmp4Encoder::audio(&path, 48_000, 96_000).expect("create AAC writer");
-        let pcm = vec![0_u8; 4 * 4_800];
+        let pcm = vec![0_u8; 4 * 48_000 * 3];
         writer
             .write_audio(&pcm, 48_000, 0)
             .expect("encode PCM audio");
         writer.finish().expect("finalize AAC MP4");
-        assert_valid_file(&path, TrackKind::Audio);
+        assert_valid_file(&path, TrackKind::Audio, 2);
     }
 }

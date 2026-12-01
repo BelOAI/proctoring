@@ -22,6 +22,7 @@ use std::{
 mod camera;
 pub use camera::{CameraDevice, enumerate_cameras};
 mod fmp4_encoder;
+pub(crate) mod fmp4_normalize;
 pub use fmp4_encoder::{Fmp4Encoder, Fmp4EncoderError};
 mod activity;
 pub use activity::{

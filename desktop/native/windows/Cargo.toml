@@ -30,10 +30,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 ] }
 windows-future = { version = "0.3.2", features = ["std"] }
 proctoring-analysis-runtime = { path = "../../../crates/analysis-runtime" }
+proctoring-contracts = { path = "../../../crates/contracts" }
 
 [patch.crates-io]
 windows-capture = { path = "vendor/windows-capture" }
-
-[dev-dependencies]
-proctoring-contracts = { path = "../../../crates/contracts" }
-
