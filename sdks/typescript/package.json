@@ -3,13 +3,26 @@
   "version": "0.1.0",
   "type": "module",
   "license": "Apache-2.0",
-  "exports": "./src/index.ts",
+  "repository": "https://github.com/BelOAI/proctoring.git",
+  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
   "scripts": {
     "contract:generate": "openapi-typescript ../../docs/openapi.yaml --output src/generated/openapi.ts",
     "contract:check": "node scripts/check-openapi.mjs",
+    "build": "tsc --project tsconfig.build.json",
+    "prepack": "npm run build",
     "test": "node --experimental-strip-types --test test/*.test.mjs"
   },
   "devDependencies": {
-    "openapi-typescript": "7.6.1"
+    "openapi-typescript": "7.6.1",
+    "typescript": "~5.8.0"
   }
 }

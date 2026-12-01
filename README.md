@@ -16,6 +16,7 @@ and uploads finalized evidence directly to an S3-compatible object store.
 - `docs/openapi.yaml`: canonical HTTP contract.
 - `sdks`: TypeScript/Python SDKs and reusable React review components.
 - `deploy/chart`: independent Helm deployment.
+- `docs/releasing.md`: immutable package, image, chart, and desktop release flow.
 
 ## Development
 

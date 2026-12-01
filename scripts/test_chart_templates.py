@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CHART = ROOT / "deploy" / "chart"
+PINNER = ROOT / "scripts" / "pin-release-chart.py"
+
+
+def helm_template(*args: str, chart: Path = CHART) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["helm", "template", "proctoring", str(chart), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+class ChartTemplateTests(unittest.TestCase):
+    def test_default_chart_has_api_and_migration_job_but_optional_services_are_off(self):
+        result = helm_template()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kind: Deployment", result.stdout)
+        self.assertIn("name: proctoring-migrate", result.stdout)
+        self.assertIn("command: [proctoring-server, migrate]", result.stdout)
+        self.assertIn("name: proctoring-server-secrets", result.stdout)
+        self.assertIn("name: proctoring-migration-secrets", result.stdout)
+        self.assertIn("name: SKIP_MIGRATIONS", result.stdout)
+        self.assertNotIn("name: proctoring-analysis-worker", result.stdout)
+        self.assertNotIn("name: proctoring-platform-entitlements", result.stdout)
+
+    def test_optional_worker_entitlements_ingress_monitor_and_network_policy_render(self):
+        result = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "platformEntitlements.enabled=true",
+            "--set", "ingress.enabled=true",
+            "--set", 'ingress.hosts[0].host=proctoring.example.test',
+            "--set", 'ingress.hosts[0].paths[0].path=/',
+            "--set", "metrics.enabled=true",
+            "--set", "metrics.serviceMonitor.enabled=true",
+            "--set", "networkPolicy.enabled=true",
+            "--set", "networkPolicy.ingressNamespaces[0]=hydra",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kind: StatefulSet", result.stdout)
+        self.assertIn("name: proctoring-analysis-worker", result.stdout)
+        self.assertIn("PROCTORING_ANALYSIS_WORKER_MODE", result.stdout)
+        self.assertIn("kind: ServiceMonitor", result.stdout)
+        self.assertIn("kind: Ingress", result.stdout)
+        self.assertIn("proctoring.example.test", result.stdout)
+        self.assertIn("kind: NetworkPolicy", result.stdout)
+        self.assertIn("proctoring-platform-entitlements", result.stdout)
+        self.assertIn("proctoring-platform-entitlements-secrets", result.stdout)
+        self.assertIn("proctoring-platform-entitlements-migrate", result.stdout)
+        self.assertIn("proctoring-platform-entitlements-migration-secrets", result.stdout)
+        self.assertIn("volumeClaimTemplates:", result.stdout)
+
+    def test_worker_concurrency_is_bounded_to_verified_serial_mode(self):
+        result = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.concurrency=2",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("concurrency must be 1", result.stderr)
+
+    def test_service_monitor_requires_metrics(self):
+        result = helm_template("--set", "metrics.serviceMonitor.enabled=true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires metrics.enabled=true", result.stderr)
+
+    def test_ingress_requires_a_host(self):
+        result = helm_template("--set", "ingress.enabled=true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires at least one ingress host", result.stderr)
+
+    def test_migrations_cannot_be_disabled_with_runtime_ddl_disabled(self):
+        result = helm_template("--set", "migrations.enabled=false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("migrations.enabled must remain true", result.stderr)
+
+    def test_release_pinner_pins_all_three_image_digests_and_rejects_mutable_fallbacks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            copied = Path(temp) / "chart"
+            subprocess.run(["cp", "-R", str(CHART), str(copied)], check=True)
+            digests = [
+                "sha256:" + "a" * 64,
+                "sha256:" + "b" * 64,
+                "sha256:" + "c" * 64,
+            ]
+            subprocess.run(
+                ["python3", str(PINNER), str(copied), "BelOAI", *digests],
+                check=True,
+            )
+            result = helm_template(
+                "--set", "analysisWorker.enabled=true",
+                "--set", "platformEntitlements.enabled=true",
+                chart=copied,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for digest in digests:
+                self.assertIn(digest, result.stdout)
+            self.assertIn("ghcr.io/beloai/proctoring-server@", result.stdout)
+
+            invalid = helm_template(
+                "--set", "analysisWorker.enabled=true",
+                "--set", "images.analysisWorker.digest=",
+                chart=copied,
+            )
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("analysisWorker.digest", invalid.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

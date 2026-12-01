@@ -25,7 +25,12 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    thread,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -48,11 +53,15 @@ const API_RETRY_BASE: Duration = Duration::from_millis(250);
 const API_RETRY_MAX: Duration = Duration::from_secs(5);
 const ANALYZER_COMPONENT: &str = "proctoring.analysis-worker.audio-extraction";
 const ANALYZER_CONFIG: &str = "libav-mono-s16le-16000;window=30s;pipeline=1";
+const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const LEASE_SAFETY_MARGIN_SECS: i64 = 30;
 
 struct Config {
     api_base: String,
     token: Option<Zeroizing<String>>,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
+    worker_mode: bool,
+    worker_secret: Option<Zeroizing<String>>,
     state_dir: PathBuf,
     temp_dir: PathBuf,
 }
@@ -61,16 +70,47 @@ impl Config {
     fn from_env() -> Result<Self, String> {
         let api_base = env::var("PROCTORING_API_BASE")
             .map_err(|_| "PROCTORING_API_BASE is required".to_owned())?;
+        let worker_mode = match env::var("PROCTORING_ANALYSIS_WORKER_MODE") {
+            Ok(value) if value.eq_ignore_ascii_case("queue") => true,
+            Ok(value) if value.is_empty() || value.eq_ignore_ascii_case("single-session") => false,
+            Ok(_) => {
+                return Err(
+                    "PROCTORING_ANALYSIS_WORKER_MODE must be queue or single-session".into(),
+                );
+            }
+            Err(env::VarError::NotPresent) => false,
+            Err(_) => return Err("PROCTORING_ANALYSIS_WORKER_MODE could not be read".into()),
+        };
         let token = env::var("PROCTORING_ANALYSIS_TOKEN")
             .ok()
             .map(Zeroizing::new);
         let session_id = env::var("PROCTORING_SESSION_ID")
-            .map_err(|_| "PROCTORING_SESSION_ID is required".to_owned())?
-            .parse::<Uuid>()
-            .map_err(|_| "PROCTORING_SESSION_ID must be a UUID".to_owned())?;
-        let state_dir = env::var_os("PROCTORING_ANALYZER_STATE_DIR")
+            .ok()
+            .map(|value| {
+                value
+                    .parse::<Uuid>()
+                    .map_err(|_| "PROCTORING_SESSION_ID must be a UUID".to_owned())
+            })
+            .transpose()?;
+        let worker_secret = env::var("ANALYSIS_WORKER_SECRET").ok().map(Zeroizing::new);
+        if worker_mode {
+            if worker_secret.as_ref().is_none_or(|value| {
+                value.len() < 32
+                    || value
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+            }) {
+                return Err(
+                    "ANALYSIS_WORKER_SECRET must be at least 32 bytes in queue mode".into(),
+                );
+            }
+        } else if session_id.is_none() || token.is_none() {
+            return Err("PROCTORING_SESSION_ID and PROCTORING_ANALYSIS_TOKEN are required outside queue mode".into());
+        }
+        let state_dir = env::var_os("PROCTORING_WORKER_STATE_DIR")
+            .or_else(|| env::var_os("PROCTORING_ANALYZER_STATE_DIR"))
             .map(PathBuf::from)
-            .ok_or_else(|| "PROCTORING_ANALYZER_STATE_DIR is required".to_owned())?;
+            .ok_or_else(|| "PROCTORING_WORKER_STATE_DIR is required".to_owned())?;
         let temp_dir = env::var_os("PROCTORING_TRANSCRIPTION_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| state_dir.join("tmp"));
@@ -96,6 +136,8 @@ impl Config {
             api_base: api_base.trim_end_matches('/').to_owned(),
             token,
             session_id,
+            worker_mode,
+            worker_secret,
             state_dir,
             temp_dir,
         })
@@ -139,31 +181,67 @@ fn has_userinfo_delimiter(value: &str) -> bool {
 
 struct Api {
     root: String,
-    token: Zeroizing<String>,
+    token: Arc<Mutex<Zeroizing<String>>>,
     client: Client,
+    heartbeat: Option<HeartbeatController>,
+}
+
+struct HeartbeatController {
+    stop: mpsc::Sender<()>,
+    join: Option<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for HeartbeatController {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
 }
 
 impl Api {
-    fn new(config: &Config) -> Result<Self, String> {
+    fn new(config: &Config, token: &str, lease: Option<QueueLease>) -> Result<Self, String> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "Could not initialize bounded API client".to_owned())?;
+        let token = Arc::new(Mutex::new(Zeroizing::new(token.to_owned())));
+        let heartbeat = if let Some(lease) = lease.clone() {
+            let error = Arc::new(Mutex::new(None));
+            let (stop, stop_rx) = mpsc::channel();
+            let heartbeat_token = token.clone();
+            let heartbeat_error = error.clone();
+            let join = thread::Builder::new()
+                .name("analysis-lease-heartbeat".into())
+                .spawn(move || heartbeat_loop(lease, heartbeat_token, heartbeat_error, stop_rx))
+                .map_err(|_| "Could not start analysis lease heartbeat".to_owned())?;
+            Some(HeartbeatController {
+                stop,
+                join: Some(join),
+                error,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             root: format!("{}/v1", config.api_base),
-            token: config
-                .token
-                .as_ref()
-                .map(|token| Zeroizing::new(token.to_string()))
-                .ok_or_else(|| "PROCTORING_ANALYSIS_TOKEN is required".to_owned())?,
+            token,
             client,
+            heartbeat,
         })
     }
 
     fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        self.check_heartbeat()?;
         let url = format!("{}{}", self.root, path);
-        let response = send_with_retry(|| self.client.get(&url).bearer_auth(self.token.as_str()))?;
+        let token = self
+            .token
+            .lock()
+            .map_err(|_| "Worker credential state is unavailable".to_owned())?;
+        let response = send_with_retry(|| self.client.get(&url).bearer_auth(token.as_str()))?;
         decode_response(response)
     }
 
@@ -172,14 +250,33 @@ impl Api {
         path: &str,
         body: &B,
     ) -> Result<T, String> {
+        self.check_heartbeat()?;
         let url = format!("{}{}", self.root, path);
+        let token = self
+            .token
+            .lock()
+            .map_err(|_| "Worker credential state is unavailable".to_owned())?;
         let response = send_with_retry(|| {
             self.client
                 .post(&url)
-                .bearer_auth(self.token.as_str())
+                .bearer_auth(token.as_str())
                 .json(body)
         })?;
         decode_response(response)
+    }
+
+    fn check_heartbeat(&self) -> Result<(), String> {
+        if let Some(heartbeat) = &self.heartbeat {
+            if let Some(error) = heartbeat
+                .error
+                .lock()
+                .map_err(|_| "Worker lease state is unavailable".to_owned())?
+                .as_ref()
+            {
+                return Err(error.clone());
+            }
+        }
+        Ok(())
     }
 
     fn post_finding(
@@ -188,6 +285,180 @@ impl Api {
         body: &AutomatedFindingCreate,
     ) -> Result<AutomatedFinding, String> {
         self.post_json(&format!("/sessions/{session}/analysis/findings"), body)
+    }
+}
+
+#[derive(Serialize)]
+struct QueueIdentity {
+    worker_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct ClaimedJob {
+    id: Uuid,
+    session_id: Uuid,
+    collection_id: Uuid,
+    profile_version: i32,
+    retention_deadline: i64,
+    lease_expires_at: i64,
+    task_credential: String,
+}
+
+#[derive(Deserialize)]
+struct ClaimResponse {
+    job: Option<ClaimedJob>,
+}
+
+#[derive(Deserialize)]
+struct HeartbeatResponse {
+    lease_expires_at: i64,
+    task_credential: String,
+}
+
+#[derive(Serialize)]
+struct FailureRequest {
+    worker_id: Uuid,
+    error_code: &'static str,
+}
+
+#[derive(Serialize)]
+struct WorkerTaskRequest {
+    worker_id: Uuid,
+}
+
+struct QueueClient {
+    root: String,
+    secret: Zeroizing<String>,
+    worker_id: Uuid,
+    client: Client,
+}
+
+impl QueueClient {
+    fn new(config: &Config) -> Result<Self, String> {
+        let secret = config
+            .worker_secret
+            .as_ref()
+            .ok_or_else(|| "ANALYSIS_WORKER_SECRET is required".to_owned())?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "Could not initialize bounded queue client".to_owned())?;
+        Ok(Self {
+            root: format!("{}/internal/v1/analysis", config.api_base),
+            secret: Zeroizing::new(secret.to_string()),
+            worker_id: Uuid::new_v4(),
+            client,
+        })
+    }
+
+    fn post<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let response = self
+            .client
+            .post(format!("{}{}", self.root, path))
+            .bearer_auth(self.secret.as_str())
+            .json(body)
+            .send()
+            .map_err(|_| "Analysis queue request failed".to_owned())?;
+        decode_response(response)
+    }
+
+    fn claim(&self) -> Result<Option<ClaimedJob>, String> {
+        let response: ClaimResponse = self.post(
+            "/jobs/claim",
+            &QueueIdentity {
+                worker_id: self.worker_id,
+            },
+        )?;
+        Ok(response.job)
+    }
+
+    fn heartbeat(&self, job_id: Uuid, worker_id: Uuid) -> Result<HeartbeatResponse, String> {
+        self.post(
+            &format!("/jobs/{job_id}/heartbeat"),
+            &WorkerTaskRequest { worker_id },
+        )
+    }
+
+    fn complete(&self, job_id: Uuid) -> Result<(), String> {
+        let _: serde_json::Value = self.post(
+            &format!("/jobs/{job_id}/complete"),
+            &WorkerTaskRequest {
+                worker_id: self.worker_id,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn fail(&self, job_id: Uuid) -> Result<(), String> {
+        let _: serde_json::Value = self.post(
+            &format!("/jobs/{job_id}/fail"),
+            &FailureRequest {
+                worker_id: self.worker_id,
+                error_code: "worker_processing_failed",
+            },
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct QueueLease {
+    client: Arc<QueueClient>,
+    job_id: Uuid,
+    worker_id: Uuid,
+    heartbeat_path: PathBuf,
+    lease_expires_at: Arc<AtomicI64>,
+}
+
+fn heartbeat_loop(
+    lease: QueueLease,
+    token: Arc<Mutex<Zeroizing<String>>>,
+    error: Arc<Mutex<Option<String>>>,
+    stop: mpsc::Receiver<()>,
+) {
+    loop {
+        match stop.recv_timeout(LEASE_HEARTBEAT_INTERVAL) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let result = (|| {
+            // Hold the credential lock for the whole heartbeat round trip. The
+            // server revokes the previous task token as it issues the next one.
+            // API requests hold this same lock until their response is read.
+            let mut current = token
+                .lock()
+                .map_err(|_| "Worker credential state is unavailable".to_owned())?;
+            let renewed = lease.client.heartbeat(lease.job_id, lease.worker_id)?;
+            if renewed.lease_expires_at <= now_seconds() {
+                return Err("Analysis job lease expired".to_owned());
+            }
+            *current = Zeroizing::new(renewed.task_credential);
+            lease
+                .lease_expires_at
+                .store(renewed.lease_expires_at, Ordering::Release);
+            write_heartbeat(&lease.heartbeat_path)?;
+            Ok::<(), String>(())
+        })();
+        if let Err(reason) = result {
+            let expiry = lease.lease_expires_at.load(Ordering::Acquire);
+            if now_seconds() >= expiry.saturating_sub(LEASE_SAFETY_MARGIN_SECS) {
+                if let Ok(mut fatal) = error.lock() {
+                    *fatal = Some(format!("Analysis job heartbeat failed: {reason}"));
+                }
+                return;
+            }
+            // The prior credential and lease are still valid. Retry promptly,
+            // while preserving the safety margin before lease expiry.
+            match stop.recv_timeout(Duration::from_secs(5)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 
@@ -261,6 +532,21 @@ fn decode_response<T: for<'de> Deserialize<'de>>(response: Response) -> Result<T
 }
 
 fn main() {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["healthcheck"] {
+        if let Err(error) = healthcheck() {
+            eprintln!("analysis worker healthcheck failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.as_slice() == ["--self-test"] {
+        if let Err(error) = self_test() {
+            eprintln!("analysis worker self-test failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run() {
         eprintln!("analysis worker failed: {error}");
         std::process::exit(1);
@@ -269,7 +555,140 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let config = Config::from_env()?;
-    let session = config.session_id;
+    if config.worker_mode {
+        return run_queue(&config);
+    }
+    let session = config
+        .session_id
+        .ok_or_else(|| "PROCTORING_SESSION_ID is required outside queue mode".to_owned())?;
+    let token = config
+        .token
+        .as_ref()
+        .ok_or_else(|| "PROCTORING_ANALYSIS_TOKEN is required outside queue mode")?;
+    run_session(&config, session, token, None)
+}
+
+fn run_queue(config: &Config) -> Result<(), String> {
+    if env::var("ANALYSIS_WORKER_CONCURRENCY")
+        .ok()
+        .is_some_and(|value| value != "1")
+    {
+        return Err("ANALYSIS_WORKER_CONCURRENCY must be 1 for this worker build".into());
+    }
+    let client = Arc::new(QueueClient::new(config)?);
+    let heartbeat_path = config.state_dir.join("worker-heartbeat");
+    loop {
+        write_heartbeat(&heartbeat_path)?;
+        match client.claim() {
+            Ok(Some(job)) => {
+                if job.collection_id.is_nil()
+                    || job.profile_version != 1
+                    || job.retention_deadline <= now_seconds()
+                    || job.lease_expires_at <= now_seconds()
+                {
+                    let _ = client.fail(job.id);
+                    continue;
+                }
+                let lease = QueueLease {
+                    client: client.clone(),
+                    job_id: job.id,
+                    worker_id: client.worker_id,
+                    heartbeat_path: heartbeat_path.clone(),
+                    lease_expires_at: Arc::new(AtomicI64::new(job.lease_expires_at)),
+                };
+                let result = run_session(config, job.session_id, &job.task_credential, Some(lease));
+                match result {
+                    Ok(()) => {
+                        if let Err(error) = client.complete(job.id) {
+                            eprintln!(
+                                "analysis job {} completion acknowledgement failed ({error}); lease recovery will retry",
+                                job.id
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("analysis job {} failed ({error}); scheduling retry", job.id);
+                        if let Err(queue_error) = client.fail(job.id) {
+                            eprintln!(
+                                "analysis job {} failure acknowledgement failed ({queue_error}); lease recovery will retry",
+                                job.id
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => thread::sleep(Duration::from_secs(2)),
+            Err(error) => {
+                eprintln!("analysis queue unavailable ({error}); retrying");
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+fn write_heartbeat(path: &Path) -> Result<(), String> {
+    let timestamp = now_seconds().to_string();
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, timestamp)
+        .map_err(|_| "Could not persist worker heartbeat".to_owned())?;
+    fs::rename(&temporary, path).map_err(|_| "Could not finalize worker heartbeat".to_owned())
+}
+
+fn healthcheck() -> Result<(), String> {
+    let state_dir = env::var_os("PROCTORING_WORKER_STATE_DIR")
+        .or_else(|| env::var_os("PROCTORING_ANALYZER_STATE_DIR"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "PROCTORING_WORKER_STATE_DIR is required".to_owned())?;
+    let heartbeat = fs::read_to_string(state_dir.join("worker-heartbeat"))
+        .map_err(|_| "Worker heartbeat is missing".to_owned())?;
+    let timestamp = heartbeat
+        .parse::<i64>()
+        .map_err(|_| "Worker heartbeat is invalid".to_owned())?;
+    if now_seconds().saturating_sub(timestamp) > 180 {
+        return Err("Worker heartbeat is stale".into());
+    }
+    Ok(())
+}
+
+fn self_test() -> Result<(), String> {
+    audio_decode::initialize()?;
+    let fixture = env::var_os("PROCTORING_SELF_TEST_FIXTURE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/share/proctoring/test-fixtures/fmp4-audio.mp4"));
+    if !audio_decode::has_audio(&fixture)? {
+        return Err("native_decoder_fixture_has_no_audio".into());
+    }
+    let temp_path = env::temp_dir().join(format!(
+        "proctoring-analysis-self-test-{}.wav",
+        Uuid::new_v4()
+    ));
+    let result = audio_decode::extract_window(&fixture, &temp_path, 500, 300);
+    let _ = fs::remove_file(&temp_path);
+    result?;
+    let model_status = match WhisperCppBackend::discover() {
+        Ok(backend)
+            if matches!(
+                backend.availability(),
+                proctoring_analysis_runtime::transcription::TranscriptionAvailability::Available
+            ) =>
+        {
+            "available"
+        }
+        _ => "model_unavailable",
+    };
+    let (libavcodec, libavformat) = audio_decode::versions();
+    println!(
+        "{{\"result\":\"pass\",\"audio_decode\":\"pass\",\"model_status\":\"{model_status}\",\"libavcodec\":\"{libavcodec}\",\"libavformat\":\"{libavformat}\"}}"
+    );
+    Ok(())
+}
+
+fn run_session(
+    config: &Config,
+    session: Uuid,
+    token: &str,
+    lease: Option<QueueLease>,
+) -> Result<(), String> {
     let store = Store::open(config.state_dir.join(format!("session-{session}.sqlite3")))?;
     if store
         .retention_deadline()?
@@ -279,7 +698,7 @@ fn run() -> Result<(), String> {
         println!("Session retention has ended; pending local transcript data was purged.");
         return Ok(());
     }
-    let api = Api::new(&config)?;
+    let api = Api::new(config, token, lease)?;
     let retention: RetentionStatus = api.get_json(&format!("/sessions/{session}/retention"))?;
     if retention.session_id != session {
         return Err("Retention API returned a different session".into());
@@ -341,6 +760,7 @@ fn run() -> Result<(), String> {
             item,
         )
     })?;
+    api.check_heartbeat()?;
     println!(
         "Analysis complete: {prepared} transcript windows prepared or confirmed; {finding_count} findings exist or were confirmed."
     );
@@ -2175,6 +2595,28 @@ mod tests {
     }
 
     #[test]
+    fn credential_rotation_waits_for_in_flight_request_and_serializes_new_token() {
+        let credential = Arc::new(Mutex::new(Zeroizing::new("old-token".to_owned())));
+        let request_guard = credential.lock().unwrap();
+        let rotation_credential = credential.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let rotation = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let mut token = rotation_credential.lock().unwrap();
+            *token = Zeroizing::new("new-token".to_owned());
+        });
+        started_rx.recv().unwrap();
+        assert_eq!(request_guard.as_str(), "old-token");
+        assert!(matches!(
+            credential.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        drop(request_guard);
+        rotation.join().unwrap();
+        assert_eq!(credential.lock().unwrap().as_str(), "new-token");
+    }
+
+    #[test]
     fn audio_source_filter_excludes_video_and_accepts_platform_audio_names() {
         assert!(is_audio_source("audio:microphone:x"));
         assert!(is_audio_source("microphone:BuiltIn"));
@@ -2218,7 +2660,9 @@ mod tests {
         let config = Config {
             api_base: "https://api.invalid".into(),
             token: None,
-            session_id: Uuid::from_u128(1),
+            session_id: Some(Uuid::from_u128(1)),
+            worker_mode: false,
+            worker_secret: None,
             state_dir: PathBuf::new(),
             temp_dir: PathBuf::new(),
         };
@@ -2460,7 +2904,9 @@ mod tests {
         let config = Config {
             api_base: "https://api.invalid".into(),
             token: None,
-            session_id: Uuid::from_u128(33),
+            session_id: Some(Uuid::from_u128(33)),
+            worker_mode: false,
+            worker_secret: None,
             state_dir: root.clone(),
             temp_dir: root.join("tmp"),
         };

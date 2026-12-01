@@ -314,6 +314,67 @@ def inside_compose(args: argparse.Namespace) -> int:
             for window in source["windows"]:
                 window["media_validation_status"] = validation_status_by_id.get(window["object_id"])
 
+        worker_secret = os.environ.get("FMP4_E2E_WORKER_SECRET")
+        if not worker_secret or len(worker_secret) < 32:
+            raise RuntimeError("synthetic analysis worker secret is missing or too short")
+        worker_id = str(uuid.uuid4())
+        worker_headers = {"Authorization": f"Bearer {worker_secret}"}
+        status, body, _ = request(
+            f"{api}/internal/v1/analysis/jobs/claim", "POST",
+            body={"worker_id": worker_id}, headers=worker_headers,
+        )
+        job = expect(status, (200,), body, "claim completed-session analysis job").get("job")
+        if not job or job.get("session_id") != session_id or job.get("collection_id") != collection_id:
+            raise RuntimeError("completed session did not enqueue exactly scoped analysis work")
+        job_id = job["id"]
+        original_task_credential = job["task_credential"]
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/playback", "GET", original_task_credential,
+        )
+        expect(status, (200,), body, "task-scoped playback read")
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/annotations", "GET", original_task_credential,
+        )
+        if status not in (401, 403):
+            raise RuntimeError(
+                "analysis task credential did not fail closed for reviewer annotations "
+                f"(HTTP {status})"
+            )
+        status, body, _ = request(
+            f"{api}/internal/v1/analysis/jobs/{job_id}/heartbeat", "POST",
+            body={"worker_id": worker_id}, headers=worker_headers,
+        )
+        heartbeat = expect(status, (200,), body, "heartbeat analysis job")
+        task_credential = heartbeat.get("task_credential")
+        if not task_credential or task_credential == original_task_credential:
+            raise RuntimeError("heartbeat did not rotate the task-scoped credential")
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/playback", "GET", original_task_credential,
+        )
+        if status not in (401, 403):
+            raise RuntimeError("heartbeat left the old task credential usable")
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/playback", "GET", task_credential,
+        )
+        expect(status, (200,), body, "rotated task-scoped playback read")
+        complete_body = {"worker_id": worker_id}
+        status, body, _ = request(
+            f"{api}/internal/v1/analysis/jobs/{job_id}/complete", "POST",
+            body=complete_body, headers=worker_headers,
+        )
+        expect(status, (200,), body, "complete analysis job")
+        status, body, _ = request(
+            f"{api}/internal/v1/analysis/jobs/{job_id}/complete", "POST",
+            body=complete_body, headers=worker_headers,
+        )
+        expect(status, (200,), body, "retry lost analysis completion response")
+        status, body, _ = request(
+            f"{api}/internal/v1/analysis/jobs/claim", "POST",
+            body={"worker_id": worker_id}, headers=worker_headers,
+        )
+        if expect(status, (200,), body, "verify no duplicate analysis work").get("job") is not None:
+            raise RuntimeError("completed analysis job was returned as duplicate work")
+
         finished_wall_ms = int(time.time() * 1000)
         manifest = {
             "manifest_id": manifest_receipt["manifest_id"], "coverage": coverage,
@@ -350,6 +411,9 @@ def inside_compose(args: argparse.Namespace) -> int:
                 "session_admitted": True, "registered_objects": 4,
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
                 "server_fmp4_validation_valid": 4, "session_media_validation_status": "complete",
+                "analysis_job_enqueued_once": True, "analysis_task_session_scope": True,
+                "analysis_task_annotation_denied": True, "analysis_heartbeat_rotates_credential": True,
+                "analysis_completion_retry_idempotent": True,
                 "session_revision_after_admission": 1,
                 "session_revision_after_manifest": expected_session_revision - 5,
                 "session_revision_after_validation": snapshot["revision"],

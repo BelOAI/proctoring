@@ -42,6 +42,7 @@ services:
     environment:
       DATABASE_URL: postgres://proctoring:e2e-only-password@postgres:5432/proctoring
       SESSION_CREDENTIAL_PEPPER: disposable-local-e2e-pepper-0123456789
+      ANALYSIS_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
       OIDC_ISSUER: http://oidc:8765
       OIDC_JWKS_URL: http://oidc:8765/jwks
       OIDC_AUDIENCE: proctoring-synthetic
@@ -67,6 +68,7 @@ services:
     environment:
       FMP4_E2E_API_URL: http://server:8080
       FMP4_E2E_ISSUER: http://oidc:8765
+      FMP4_E2E_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
     volumes:
       - ${FMP4_E2E_REPO}:/workspace:ro
       - ${FMP4_E2E_KEY_DIR}:/keys:ro

@@ -11,26 +11,80 @@ image:
   digest: ""
   requireDigest: false
   pullPolicy: IfNotPresent
+images:
+  analysisWorker:
+    repository: ghcr.io/beloai/proctoring-analysis-worker
+    tag: ""
+    digest: ""
+    requireDigest: false
+    pullPolicy: IfNotPresent
+  platformEntitlements:
+    repository: ghcr.io/beloai/proctoring-platform-entitlements
+    tag: ""
+    digest: ""
+    requireDigest: false
+    pullPolicy: IfNotPresent
 service:
+  type: ClusterIP
   port: 8080
+  annotations: {}
 server:
   apiMaxInFlight: 512
   databaseMaxConnections: 20
   changeWsMaxConnections: 64
-metrics:
+  resources:
+    requests: { cpu: 250m, memory: 256Mi, ephemeral-storage: 1Gi }
+    limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 21Gi }
+  podAnnotations: {}
+  extraEnv: []
+analysisWorker:
   enabled: false
-podSecurityContext:
-  runAsNonRoot: true
-  runAsUser: 10001
-  runAsGroup: 10001
-  fsGroup: 10001
-  seccompProfile:
-    type: RuntimeDefault
-containerSecurityContext:
-  allowPrivilegeEscalation: false
-  readOnlyRootFilesystem: true
-  capabilities:
-    drop: [ALL]
+  replicaCount: 1
+  concurrency: 1
+  pollIntervalSeconds: 5
+  shutdownGracePeriodSeconds: 120
+  existingSecret: proctoring-analysis-worker-secrets
+  state:
+    size: 5Gi
+    storageClassName: ""
+    accessModes: [ReadWriteOnce]
+  models:
+    existingClaim: ""
+    mountPath: /models
+  serviceAccount:
+    create: true
+    annotations: {}
+  podAnnotations: {}
+  resources:
+    requests: { cpu: 500m, memory: 1Gi, ephemeral-storage: 1Gi }
+    limits: { cpu: "4", memory: 8Gi, ephemeral-storage: 4Gi }
+  extraEnv: []
+platformEntitlements:
+  enabled: false
+  replicaCount: 1
+  existingSecret: proctoring-platform-entitlements-secrets
+  migrations:
+    enabled: true
+    existingSecret: proctoring-platform-entitlements-migration-secrets
+    backoffLimit: 3
+    ttlSecondsAfterFinished: 86400
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: "1", memory: 512Mi }
+  service:
+    port: 8080
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  extraEnv: []
+migrations:
+  enabled: true
+  existingSecret: proctoring-migration-secrets
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
 mediaValidation:
   workers: 1
   ffprobePath: ffprobe
@@ -43,8 +97,35 @@ oidc:
   allowedAlgorithms: "RS256"
   proctoringClaimPath: "ext.proctoring"
 existingSecret: proctoring-server-secrets
-resources:
-  requests: { cpu: 250m, memory: 256Mi, ephemeral-storage: 1Gi }
-  limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 21Gi }
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+metrics:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    bearerTokenSecret: proctoring-server-secrets
+    bearerTokenKey: METRICS_BEARER_TOKEN
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
 podDisruptionBudget:
   minAvailable: 1
+networkPolicy:
+  enabled: false
+  ingressNamespaces: []

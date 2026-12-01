@@ -1,11 +1,11 @@
-# Deploying the control plane
+# Deploying the proctoring services
 
-The Helm chart deploys the API; each process also runs a database-claimed,
-retryable retention purge loop. Provision PostgreSQL, S3-compatible storage
-(including the bucket), OIDC/JWKS, and LiveKit separately. Keep each
-environment's database, object namespace and credentials isolated. The API
-issues short LiveKit grants from durable viewing leases and runs a lease reaper;
-it does not deploy the LiveKit media servers or their shared Redis.
+The Helm chart deploys the API and can enable the analysis worker and the
+Platform entitlement API. It does not install PostgreSQL, S3-compatible
+storage (including the bucket), OIDC/JWKS, LiveKit, or LiveKit's shared Redis.
+Keep each environment's database, object namespace, and credentials isolated.
+The API issues short LiveKit grants from durable viewing leases and runs a
+lease reaper; it does not deploy the LiveKit media servers.
 
 ## Required configuration
 
@@ -25,8 +25,16 @@ Set the public OIDC configuration and reference a Kubernetes Secret using
 | `LIVEKIT_API_KEY` | LiveKit API key |
 | `LIVEKIT_API_SECRET` | LiveKit API secret |
 | `METRICS_BEARER_TOKEN` | At least 32 random bytes; required when `metrics.enabled=true` |
+| `ANALYSIS_WORKER_SECRET` | At least 32 random bytes shared only by the API and analysis worker |
 
-The chart injects the secret as environment variables and passes issuer,
+The API secret also contains `DATABASE_URL` for a runtime database role
+without DDL privileges. Configure `migrations.existingSecret` separately
+with a `DATABASE_URL` whose role can apply SQLx migrations. The chart runs
+the `proctoring-server migrate` command as a Helm pre-install/pre-upgrade Job,
+then starts API replicas with `SKIP_MIGRATIONS=true`. Do not reuse the
+migration credential in the API Deployment.
+
+The chart injects the API secret as environment variables and passes issuer,
 audience, JWKS URL, entitlement claim path (`ext.proctoring` by default),
 allowed signing algorithms (RS256 by default) and HTTP port as configuration.
 The first implementation accepts RSA `RS256`, `RS384`, and
@@ -45,6 +53,55 @@ worker's maximum of four concurrent 5 GiB objects. The pod has a 21 GiB
 ephemeral-storage limit. Size the node's ephemeral disk and worker count for
 your deployment; otherwise validation reports unavailable/retry outcomes when
 scratch space is exhausted.
+
+## Analysis worker
+
+The worker is disabled by default. Enable it with
+`analysisWorker.enabled=true` after creating its dedicated Secret. The worker
+Secret contains the shared `ANALYSIS_WORKER_SECRET` and approved model
+configuration; it must not contain `DATABASE_URL`. The API creates durable
+analysis work when a session is completed. Worker replicas claim tasks from
+the API's internal queue and receive credentials restricted to one session,
+collection, operation set, and retention deadline. No host trigger or message
+broker is required.
+
+Each worker replica has a dedicated persistent volume for its SQLite WAL state
+and queued result payloads. Set `analysisWorker.state.size` and, when needed,
+`analysisWorker.state.storageClassName` for the cluster. Do not point
+multiple replicas at one shared SQLite volume. Configure model files through a
+read-only existing PVC using `analysisWorker.models.existingClaim`; verify the
+configured model IDs and SHA-256 digests against the approved model manifest.
+The chart does not download, bundle, or implicitly approve model artifacts.
+Keep `analysisWorker.enabled=false` until the model and inference runtime are
+available to the selected deployment.
+
+## Platform entitlement API
+
+The Platform entitlement API is disabled by default because it reads a
+trusted host-owned eligibility projection and accepts a Hydra-only service
+credential. To enable it, set `platformEntitlements.enabled=true` and provide
+`platformEntitlements.existingSecret` with the runtime projection
+`DATABASE_URL` and `HYDRA_CONSENT_SERVICE_TOKEN`. Configure
+`platformEntitlements.migrations.existingSecret` separately with a DDL-capable
+`DATABASE_URL` for its pre-install/pre-upgrade migration Job. Keep this API
+private to Hydra and the trusted projection writer. The chart does not create
+or populate eligibility records.
+
+## Ingress and monitoring
+
+The API Service is `ClusterIP` by default. Enable `ingress.enabled` and
+configure `ingress.hosts`, TLS, and controller annotations only when the
+cluster's ingress controller terminates TLS. Metrics stay on the internal
+Service; `metrics.serviceMonitor.enabled=true` requires both
+`metrics.enabled=true` and the Prometheus Operator CRD. The ServiceMonitor
+references the bearer-token Secret and key configured under
+`metrics.serviceMonitor`.
+
+`networkPolicy.enabled=true` restricts API ingress to pods in the release
+namespace and explicitly listed `networkPolicy.ingressNamespaces`. Egress
+stays open so the API can reach its configured PostgreSQL, OIDC,
+object-storage, and LiveKit endpoints; apply provider-specific egress policy
+in the cluster layer.
 
 ## Rolling deployment and rollback
 
@@ -72,7 +129,7 @@ The source chart keeps `requireDigest: false` for local rendering and
 development installs; production deployments should use the published OCI
 package.
 
-Database migrations run during server startup. Keep migrations additive while
+Database migrations run in a dedicated Helm hook Job before API rollout. Keep migrations additive while
 old and new replicas overlap, and verify that compatibility window in staging
 before rollout. Helm rollback changes the workload/chart; it does not undo
 PostgreSQL migrations or object-store changes. Before each release, retain a

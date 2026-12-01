@@ -363,16 +363,17 @@ async fn review_context(
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(not_found)?;
-    let expected_kinds: &[&str] = if required_scope == "analysis:write" {
-        &["analysis", "analyzer"]
-    } else {
-        &["reviewer"]
+    let expected_kinds: &[&str] = match required_scope {
+        "analysis:write" => &["analysis", "analyzer", "system_analysis"],
+        "review:read" => &["reviewer", "system_analysis"],
+        _ => &["reviewer"],
     };
+    let effective_scope = required_scope;
     let permitted = principal.grants.iter().any(|grant| {
         expected_kinds.contains(&grant.kind.as_str())
             && grant.collection_id == row.0
             && (grant.session_id == Some(session_id) || grant.session_id.is_none())
-            && grant.scopes.iter().any(|scope| scope == required_scope)
+            && grant.scopes.iter().any(|scope| scope == effective_scope)
     });
     if !permitted {
         return Err(forbidden());

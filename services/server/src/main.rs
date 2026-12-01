@@ -36,6 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 mod analysis;
+mod analysis_jobs;
 mod live_view;
 mod media_validation;
 mod metrics;
@@ -52,6 +53,7 @@ struct AppState {
     db: PgPool,
     oidc: Arc<OidcVerifier>,
     credential_key: Arc<Vec<u8>>,
+    analysis_worker_secret: Arc<Vec<u8>>,
     storage: Arc<ObjectStorage>,
     storage_slots: Arc<Semaphore>,
     live_view: LiveViewService,
@@ -101,6 +103,27 @@ async fn health() -> Json<Health> {
         status: "ok",
         api_version: API_VERSION,
     })
+}
+
+async fn migrate_database(database_url: &str) -> Result<(), sqlx::Error> {
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url)
+        .await?;
+    sqlx::migrate!().run(&db).await?;
+    db.close().await;
+    Ok(())
+}
+
+fn migrations_skipped() -> bool {
+    match env::var("SKIP_MIGRATIONS") {
+        Ok(value) if value.eq_ignore_ascii_case("true") => true,
+        Ok(value) if value.is_empty() || value.eq_ignore_ascii_case("false") => false,
+        Ok(_) => panic!("SKIP_MIGRATIONS must be true or false"),
+        Err(env::VarError::NotPresent) => false,
+        Err(error) => panic!("could not read SKIP_MIGRATIONS: {error}"),
+    }
 }
 
 /// Readiness reflects the dependency needed for every durable API operation.
@@ -164,6 +187,8 @@ struct OidcVerifier {
 
 struct OidcAnalysisAuthorizer {
     oidc: Arc<OidcVerifier>,
+    db: PgPool,
+    credential_key: Arc<Vec<u8>>,
 }
 
 impl AnalysisAuthorizer for OidcAnalysisAuthorizer {
@@ -174,6 +199,29 @@ impl AnalysisAuthorizer for OidcAnalysisAuthorizer {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .ok_or(AnalysisAuthError::Unauthorized)?;
+            let task_grant = if is_worker_task_credential(token) {
+                worker_task_grant(&self.db, &self.credential_key, token)
+                    .await
+                    .map_err(|_| AnalysisAuthError::Unavailable)?
+            } else {
+                None
+            };
+            if let Some(grant) = task_grant {
+                return Ok(AnalysisPrincipal {
+                    subject: grant.subject,
+                    token_expires_at: grant.expires_at,
+                    grants: vec![AnalysisGrant {
+                        kind: "system_analysis".into(),
+                        session_id: Some(grant.session_id),
+                        collection_id: grant.collection_id,
+                        scopes: vec![
+                            "review:read".into(),
+                            "analysis:write".into(),
+                            "retention:read".into(),
+                        ],
+                    }],
+                });
+            }
             let claims = self.oidc.validate(token).await.map_err(|error| {
                 if error.code == "unauthorized" {
                     AnalysisAuthError::Unauthorized
@@ -432,6 +480,88 @@ fn configured_proctoring_claim_path() -> Vec<String> {
     );
     segments
 }
+struct WorkerTaskGrant {
+    job_id: Uuid,
+    session_id: Uuid,
+    collection_id: Uuid,
+    capture_policy_version: i32,
+    recording_deadline: i64,
+    upload_deadline: i64,
+    retention_deadline: i64,
+    expires_at: i64,
+    subject: String,
+}
+
+async fn worker_task_grant(
+    db: &PgPool,
+    credential_key: &[u8],
+    token: &str,
+) -> Result<Option<WorkerTaskGrant>, ApiError> {
+    let token_hash = hex::encode(Sha256::digest([credential_key, token.as_bytes()].concat()));
+    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i32, i64, i64, i64, i64)>(
+        "SELECT j.id,s.id,s.collection_id,s.capture_policy_version,
+           extract(epoch from s.recording_deadline)::bigint,
+           extract(epoch from s.upload_deadline)::bigint,
+           extract(epoch from s.retention_deadline)::bigint,
+           extract(epoch from c.expires_at)::bigint
+         FROM analysis_task_credentials c
+         JOIN analysis_jobs j ON j.id=c.job_id
+         JOIN sessions s ON s.id=j.session_id
+         WHERE c.token_hash=$1 AND c.expires_at>now()
+           AND c.worker_id=j.worker_id AND j.state='leased' AND j.lease_expires_at>now()
+           AND s.status='completed' AND s.retention_deadline>now()",
+    )
+    .bind(token_hash)
+    .fetch_optional(db)
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(row.map(|row| WorkerTaskGrant {
+        job_id: row.0,
+        session_id: row.1,
+        collection_id: row.2,
+        capture_policy_version: row.3,
+        recording_deadline: row.4,
+        upload_deadline: row.5,
+        retention_deadline: row.6,
+        expires_at: row.7,
+        subject: format!("system:analysis-worker:{}", row.0),
+    }))
+}
+
+fn is_worker_task_credential(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn worker_task_claims(state: &AppState, grant: &WorkerTaskGrant) -> HostClaims {
+    let entitlement = serde_json::json!({
+        "id": format!("system-analysis-{}", grant.job_id),
+        "kind": "system_analysis",
+        "host_reference": null,
+        "session_id": grant.session_id,
+        "collection_id": grant.collection_id,
+        "scopes": ["review:read", "analysis:write", "retention:read"],
+        "capture_policy_version": grant.capture_policy_version,
+        "recording_deadline": grant.recording_deadline,
+        "upload_deadline": grant.upload_deadline,
+        "retention_deadline": grant.retention_deadline
+    });
+    let mut claim_value = serde_json::json!({"schema_version": 1, "entitlements": [entitlement]});
+    for segment in state.oidc.proctoring_claim_path.iter().rev() {
+        let mut parent = serde_json::Map::new();
+        parent.insert(segment.clone(), claim_value);
+        claim_value = serde_json::Value::Object(parent);
+    }
+    let additional = claim_value.as_object().cloned().unwrap_or_default();
+    HostClaims {
+        iss: state.oidc.issuer.clone(),
+        sub: grant.subject.clone(),
+        aud: Audiences::One(state.oidc.audience.clone()),
+        exp: grant.expires_at.max(0) as usize,
+        nbf: None,
+        additional,
+    }
+}
+
 async fn request_claims(state: &AppState, headers: &HeaderMap) -> Result<HostClaims, ApiError> {
     let value = headers
         .get(AUTHORIZATION)
@@ -441,6 +571,11 @@ async fn request_claims(state: &AppState, headers: &HeaderMap) -> Result<HostCla
         .strip_prefix("Bearer ")
         .filter(|v| !v.is_empty())
         .ok_or_else(unauthorized)?;
+    if is_worker_task_credential(token) {
+        if let Some(grant) = worker_task_grant(&state.db, &state.credential_key, token).await? {
+            return Ok(worker_task_claims(state, &grant));
+        }
+    }
     state.oidc.validate(token).await
 }
 async fn admit(
@@ -577,6 +712,26 @@ fn entitlement_grants_session(
             .session_id
             .is_none_or(|authorized_session| authorized_session == session_id)
         && ent.scopes.iter().any(|scope| scope == required_scope)
+}
+
+fn review_access_allowed(
+    grants: &[Entitlement],
+    session_id: Uuid,
+    collection_id: Uuid,
+    required_scope: &str,
+) -> bool {
+    let reviewer_scope = if required_scope == "review:annotation:read" {
+        "review:read"
+    } else {
+        required_scope
+    };
+    grants.iter().any(|grant| {
+        (grant.kind == "reviewer"
+            && entitlement_grants_session(grant, session_id, collection_id, reviewer_scope))
+            || (grant.kind == "system_analysis"
+                && required_scope == "review:read"
+                && entitlement_grants_session(grant, session_id, collection_id, "review:read"))
+    })
 }
 
 fn participant_entitlement_has_valid_shape(ent: &Entitlement) -> bool {
@@ -1412,7 +1567,7 @@ async fn complete_manifest(
     let digest = hex::encode(Sha256::digest(canonical));
     let coverage_json = serde_json::to_value(&body.coverage).map_err(|_| invalid_request())?;
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let session = sqlx::query_as::<_, (String,i64,String,String,String,String)>("SELECT status,last_sequence,capture_status,storage_status,media_validation_status,review_status FROM sessions WHERE id=$1 FOR UPDATE")
+    let session = sqlx::query_as::<_, (String,i64,String,String,String,String,Uuid,i32,i64,i64,i64)>("SELECT status,last_sequence,capture_status,storage_status,media_validation_status,review_status,collection_id,capture_policy_version,extract(epoch from recording_deadline)::bigint,extract(epoch from upload_deadline)::bigint,extract(epoch from retention_deadline)::bigint FROM sessions WHERE id=$1 FOR UPDATE")
         .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(unauthorized)?;
     let prior = sqlx::query_as::<_, (Uuid,i32,String,i64)>("SELECT manifest_id,cardinality(object_ids),sha256,extract(epoch from completed_at)::bigint FROM session_manifests WHERE session_id=$1")
         .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
@@ -1550,6 +1705,8 @@ async fn complete_manifest(
         .bind(session_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
     sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.storage_completed',jsonb_build_object('session_id',$1::text,'manifest_id',$3::text,'manifest_sha256',$4::text,'object_count',$5::integer,'final_event_sequence',$6::bigint,'coverage',$7::jsonb,'media_validation_status','pending','review_status','pending'))")
         .bind(session_id).bind(revision).bind(body.manifest_id).bind(&digest).bind(object_ids.len() as i32).bind(body.final_event_sequence).bind(coverage_json).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version) VALUES($1,$2,$3,1) ON CONFLICT(session_id,profile_version) DO NOTHING")
+        .bind(Uuid::new_v4()).bind(session_id).bind(session.6).execute(&mut *tx).await.map_err(|_| unavailable())?;
     tx.commit().await.map_err(|_| unavailable())?;
     Ok((
         StatusCode::CREATED,
@@ -1971,10 +2128,7 @@ async fn authorized_review_session(
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(session_not_found)?;
-    let allowed = grants.iter().any(|grant| {
-        grant.kind == "reviewer"
-            && entitlement_grants_session(grant, session_id, session.0, required_scope)
-    });
+    let allowed = review_access_allowed(&grants, session_id, session.0, required_scope);
     if !allowed {
         return Err(forbidden());
     }
@@ -2554,7 +2708,7 @@ async fn list_review_annotations(
     axum::extract::Query(query): axum::extract::Query<ReviewAnnotationQuery>,
 ) -> Result<Json<ReviewAnnotationPage>, ApiError> {
     let (actor, _, _, _, _) =
-        authorized_review_session(&state, session_id, &headers, "review:read").await?;
+        authorized_review_session(&state, session_id, &headers, "review:annotation:read").await?;
     let after_sequence = query.after_sequence.unwrap_or(0);
     if after_sequence < 0 {
         return Err(invalid_request());
@@ -2885,6 +3039,26 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["migrate"] {
+        let database_url = match env::var("DATABASE_URL") {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("proctoring-server migrate requires DATABASE_URL");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = migrate_database(&database_url).await {
+            tracing::error!(%error, "database migration failed");
+            std::process::exit(1);
+        }
+        tracing::info!("database migrations applied successfully");
+        return;
+    }
+    if !args.is_empty() {
+        eprintln!("usage: proctoring-server [migrate]");
+        std::process::exit(2);
+    }
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL is required");
     let pepper =
         env::var("SESSION_CREDENTIAL_PEPPER").expect("SESSION_CREDENTIAL_PEPPER is required");
@@ -2903,7 +3077,9 @@ async fn main() {
         .connect(&database_url)
         .await
         .expect("connect PostgreSQL");
-    sqlx::migrate!().run(&db).await.expect("apply migrations");
+    if !migrations_skipped() {
+        sqlx::migrate!().run(&db).await.expect("apply migrations");
+    }
     metrics::start_database_sampler(db.clone());
     let live_view = LiveViewService::new(
         db.clone(),
@@ -2957,6 +3133,15 @@ async fn main() {
         db,
         oidc: Arc::new(oidc),
         credential_key: Arc::new(pepper.into_bytes()),
+        analysis_worker_secret: Arc::new({
+            let secret =
+                env::var("ANALYSIS_WORKER_SECRET").expect("ANALYSIS_WORKER_SECRET is required");
+            assert!(
+                secret.len() >= 32,
+                "ANALYSIS_WORKER_SECRET must be at least 32 bytes"
+            );
+            secret.into_bytes()
+        }),
         storage,
         storage_slots: Arc::new(Semaphore::new(24)),
         live_view: live_view.clone(),
@@ -2982,7 +3167,14 @@ async fn main() {
         state.db.clone(),
         Arc::new(OidcAnalysisAuthorizer {
             oidc: state.oidc.clone(),
+            db: state.db.clone(),
+            credential_key: state.credential_key.clone(),
         }),
+    ));
+    let analysis_jobs_api = analysis_jobs::router(analysis_jobs::AnalysisJobsState::new(
+        state.db.clone(),
+        state.analysis_worker_secret.as_ref().clone(),
+        state.credential_key.clone(),
     ));
     tokio::spawn(retention_worker(state.clone()));
     tokio::spawn(live_view_worker(live_view));
@@ -3066,6 +3258,7 @@ async fn main() {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics::endpoint))
         .nest("/v1", api)
+        .nest("/internal/v1/analysis", analysis_jobs_api)
         .layer(Extension(readiness_db));
     let app = app.layer(middleware::from_fn(metrics::http_middleware));
     let port = env::var("PORT")
@@ -3122,6 +3315,60 @@ fn configured_bounded_usize(name: &str, default: usize, maximum: usize) -> usize
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+
+    #[test]
+    fn system_analysis_grant_is_exact_session_read_only_and_cannot_read_annotations() {
+        let session_id = Uuid::new_v4();
+        let collection_id = Uuid::new_v4();
+        let grant = Entitlement {
+            id: "system-analysis-test".into(),
+            kind: "system_analysis".into(),
+            host_reference: None,
+            session_id: Some(session_id),
+            collection_id,
+            scopes: vec![
+                "review:read".into(),
+                "analysis:write".into(),
+                "retention:read".into(),
+            ],
+            capture_policy_version: 1,
+            process_risk_policy: None,
+            live_media_policy: None,
+            recording_deadline: 100,
+            upload_deadline: 200,
+            retention_deadline: 300,
+        };
+        assert!(review_access_allowed(
+            std::slice::from_ref(&grant),
+            session_id,
+            collection_id,
+            "review:read"
+        ));
+        assert!(!review_access_allowed(
+            std::slice::from_ref(&grant),
+            session_id,
+            collection_id,
+            "review:annotation:read"
+        ));
+        assert!(!review_access_allowed(
+            std::slice::from_ref(&grant),
+            Uuid::new_v4(),
+            collection_id,
+            "review:read"
+        ));
+        assert!(!review_access_allowed(
+            std::slice::from_ref(&grant),
+            session_id,
+            Uuid::new_v4(),
+            "review:read"
+        ));
+        assert!(!grant.scopes.iter().any(|scope| {
+            matches!(
+                scope.as_str(),
+                "evidence:write" | "live:publish" | "review:annotate"
+            )
+        }));
+    }
 
     #[test]
     fn same_source_recording_intervals_must_not_overlap() {

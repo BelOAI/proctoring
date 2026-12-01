@@ -109,6 +109,15 @@ async fn migrations_apply_and_preserve_operational_invariants() {
         .await,
         "oldest pending upload metric must use the uploading-only queue index"
     );
+    assert!(
+        has_index(
+            &pool,
+            "analysis_jobs_session_id_profile_version_key",
+            "UNIQUE INDEX analysis_jobs_session_id_profile_version_key ON public.analysis_jobs USING btree (session_id, profile_version)",
+        )
+        .await,
+        "only one durable job per session and analysis profile may exist"
+    );
     let removal_columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='live_view_leases' AND column_name IN ('removal_attempts','removal_retry_at','removal_claimed_until') ORDER BY column_name",
     )
@@ -218,6 +227,37 @@ async fn migrations_apply_and_preserve_operational_invariants() {
     .execute(&mut *tx)
     .await
     .expect("insert representative session");
+
+    sqlx::query("UPDATE sessions SET status='completed',storage_status='complete',media_validation_status='failed' WHERE id=$1")
+        .bind(session_id).execute(&mut *tx).await.expect("complete representative media validation");
+    let analysis_job_id = Uuid::new_v4();
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version) VALUES($1,$2,$3,1) ON CONFLICT(session_id,profile_version) DO NOTHING")
+            .bind(Uuid::new_v4()).bind(session_id).bind(collection_id).execute(&mut *tx).await.expect("enqueue analysis idempotently");
+    }
+    let analysis_jobs_for_session: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM analysis_jobs WHERE session_id=$1 AND profile_version=1",
+    )
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("count analysis jobs");
+    assert_eq!(
+        analysis_jobs_for_session, 1,
+        "repeated completion must not create duplicate work"
+    );
+    sqlx::query("UPDATE analysis_jobs SET id=$2 WHERE session_id=$1")
+        .bind(session_id)
+        .bind(analysis_job_id)
+        .execute(&mut *tx)
+        .await
+        .expect("retain deterministic fixture job ID");
+    let terminal_validation_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM analysis_jobs j JOIN sessions s ON s.id=j.session_id WHERE j.id=$1 AND s.status='completed' AND s.storage_status='complete' AND s.media_validation_status IN ('complete','failed') AND s.retention_deadline>now()")
+        .bind(analysis_job_id).fetch_one(&mut *tx).await.expect("select jobs after terminal media validation");
+    assert_eq!(
+        terminal_validation_jobs, 1,
+        "terminal failed media validation must not strand the analysis job"
+    );
 
     let default_live_media_policy: serde_json::Value =
         sqlx::query_scalar("SELECT live_media_policy FROM sessions WHERE id=$1")

@@ -18,5 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 proctoring
 COPY --from=build /src/target/release/proctoring-analysis-worker /usr/local/bin/proctoring-analysis-worker
+RUN mkdir -p /usr/share/proctoring/test-fixtures
+COPY --from=build /src/crates/contracts/tests/fixtures/fmp4-audio.mp4 /usr/share/proctoring/test-fixtures/fmp4-audio.mp4
 USER 10001
 ENTRYPOINT ["/usr/local/bin/proctoring-analysis-worker"]

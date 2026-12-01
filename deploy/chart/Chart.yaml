@@ -1,6 +1,6 @@
 apiVersion: v2
 name: proctoring
-description: Independent proctoring toolkit server
+description: Proctoring API, analysis worker, and optional host entitlement API
 type: application
 version: 0.1.0
 appVersion: 0.1.0

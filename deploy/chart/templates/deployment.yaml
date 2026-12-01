@@ -1,13 +1,12 @@
+{{- if not .Values.migrations.enabled }}
+{{- fail "migrations.enabled must remain true; runtime server credentials are not allowed to apply DDL" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
-{{- if .Values.image.requireDigest }}
-{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest) }}
-{{- fail "release chart requires image.digest to be a sha256 OCI digest" }}
-{{- end }}
-{{- end }}
 metadata:
   name: {{ .Release.Name }}
-  labels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+  labels:
+    {{- include "proctoring.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   strategy:
@@ -18,19 +17,29 @@ spec:
   minReadySeconds: {{ .Values.deployment.minReadySeconds }}
   progressDeadlineSeconds: {{ .Values.deployment.progressDeadlineSeconds }}
   selector:
-    matchLabels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+    matchLabels:
+      app.kubernetes.io/name: proctoring
+      app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
-      labels: { app.kubernetes.io/name: proctoring, app.kubernetes.io/instance: {{ .Release.Name }} }
+      labels:
+        app.kubernetes.io/name: proctoring
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- with .Values.server.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
+      automountServiceAccountToken: false
       securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.deployment.terminationGracePeriodSeconds }}
       containers:
         - name: server
-          image: {{- if .Values.image.digest }} {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}{{- else }} {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}{{- end }}
+          image: {{ include "proctoring.serverImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-          ports: [{ name: http, containerPort: {{ .Values.service.port }} }]
+          ports:
+            - { name: http, containerPort: {{ .Values.service.port }} }
           volumeMounts:
             - name: media-validation-tmp
               mountPath: {{ .Values.mediaValidation.tmpdir | quote }}
@@ -38,6 +47,7 @@ spec:
             - secretRef: { name: {{ .Values.existingSecret }} }
           env:
             - { name: PORT, value: {{ .Values.service.port | quote }} }
+            - { name: SKIP_MIGRATIONS, value: "true" }
             - { name: OIDC_ISSUER, value: {{ .Values.oidc.issuer | quote }} }
             - { name: OIDC_AUDIENCE, value: {{ .Values.oidc.audience | quote }} }
             - { name: OIDC_JWKS_URL, value: {{ .Values.oidc.jwksUrl | quote }} }
@@ -50,9 +60,25 @@ spec:
             - { name: MEDIA_VALIDATION_WORKERS, value: {{ .Values.mediaValidation.workers | quote }} }
             - { name: FFPROBE_PATH, value: {{ .Values.mediaValidation.ffprobePath | quote }} }
             - { name: MEDIA_VALIDATION_TMPDIR, value: {{ .Values.mediaValidation.tmpdir | quote }} }
-          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 2 }
-          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
-          resources: {{- toYaml .Values.resources | nindent 12 }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources: {{- toYaml .Values.server.resources | nindent 12 }}
       volumes:
         - name: media-validation-tmp
           emptyDir:

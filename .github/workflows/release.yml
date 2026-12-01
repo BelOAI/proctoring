@@ -145,12 +145,123 @@ jobs:
             "$desktop_check/proctoring-desktop-toolkit/scripts/verify_desktop_toolkit.py" \
             "$desktop_check/proctoring-desktop-toolkit"
 
+      - name: Publish TypeScript SDKs to GitHub Packages
+        working-directory: ${{ github.workspace }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for package in proctoring-sdk proctoring-review; do
+            archive="dist/beloai-${package}-${VERSION}.tgz"
+            name="@beloai/${package}"
+            if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+              npm publish "$archive" --registry=https://npm.pkg.github.com
+            fi
+            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
+            [[ "$actual" == "$expected" ]] || { echo "Published ${name}@${VERSION} differs from the checked release tarball" >&2; exit 1; }
+          done
+          for package in proctoring-sdk proctoring-review; do
+            name="@beloai/${package}"
+            package_name="%40beloai%2F${package}"
+            visibility="$(gh api "orgs/${OWNER}/packages/npm/${package_name}" --jq '.visibility')"
+            [[ "$visibility" == public ]] || {
+              echo "${name} is ${visibility}. An organization package admin must make both SDK packages public, then rerun this tag; the workflow will reuse the identical published versions." >&2
+              exit 1
+            }
+          done
+
+      - name: Download checked desktop installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-installer-*
+          path: ${{ runner.temp }}/proctoring-desktop-installers
+
+      - name: Attach desktop installers to the release bundle
+        env:
+          INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil
+          from pathlib import Path
+
+          root = Path(os.environ["INSTALLERS_DIR"])
+          dist = Path("dist")
+          packages = []
+          expected = {
+              "desktop-installer-linux-deb-ubuntu-22.04",
+              "desktop-installer-linux-deb-ubuntu-24.04",
+              "desktop-installer-linux-rpm",
+              "desktop-installer-linux-appimage",
+              "desktop-installer-windows-nsis-x64",
+              "desktop-installer-macos-dmg-x64",
+              "desktop-installer-macos-dmg-arm64",
+          }
+          found = {path.name for path in root.iterdir() if path.is_dir()}
+          if found != expected:
+              raise SystemExit(f"Expected all seven desktop installer artifacts; found {sorted(found)}")
+          for artifact in sorted(found):
+              folder = root / artifact
+              metadata_path = folder / "test-build.json"
+              sums_path = folder / "SHA256SUMS"
+              if not metadata_path.is_file() or not sums_path.is_file():
+                  raise SystemExit(f"{artifact} is missing build metadata or checksums")
+              metadata = json.loads(metadata_path.read_text())
+              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
+                  raise SystemExit(f"{artifact} was built from a different source SHA")
+              matches = []
+              for line in sums_path.read_text().splitlines():
+                  expected_hash, filename = line.split("  ", 1)
+                  source = folder / filename
+                  if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
+                      raise SystemExit(f"Checksum mismatch for {artifact}/{filename}")
+                  safe_artifact = re.sub(r"[^a-zA-Z0-9.-]+", "-", artifact)
+                  target_name = f"{safe_artifact}-{source.name}"
+                  target = dist / target_name
+                  shutil.copy2(source, target)
+                  actual = hashlib.sha256(target.read_bytes()).hexdigest()
+                  matches.append({"artifact": artifact, "file": target_name, "sha256": actual})
+                  (dist / f"test-build-{safe_artifact}.json").write_text(
+                      json.dumps(metadata, indent=2) + "\n"
+                  )
+              packages.extend(matches)
+          (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
+          PY
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse existing immutable OCI version tags
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${OWNER,,}"
+          for image in proctoring-server proctoring-analysis-worker proctoring-platform-entitlements; do
+            for tag in "$VERSION" "$SOURCE_SHA"; do
+              reference="ghcr.io/${owner}/${image}:${tag}"
+              if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
+                echo "Refusing to overwrite existing release image tag ${reference}" >&2
+                exit 1
+              fi
+            done
+          done
+          chart_ref="oci://ghcr.io/${owner}/charts/proctoring:${VERSION}"
+          if helm show chart "$chart_ref" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing Helm chart ${chart_ref}" >&2
+            exit 1
+          fi
 
       - name: Publish server image
         id: image
@@ -194,21 +305,45 @@ jobs:
           subject-digest: ${{ steps.platform_image.outputs.digest }}
           push-to-registry: true
 
+      - name: Publish post-session analysis worker image
+        id: analysis_worker_image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/analysis-worker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker:${{ github.sha }}
+          provenance: true
+          sbom: true
+
+      - name: Attest analysis worker image digest
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/proctoring-analysis-worker
+          subject-digest: ${{ steps.analysis_worker_image.outputs.digest }}
+          push-to-registry: true
+
       - name: Package chart pinned to the published image digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
           OWNER: ${{ github.repository_owner }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ANALYSIS_WORKER_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           chart_dir="$RUNNER_TEMP/proctoring-chart"
           cp -R deploy/chart "$chart_dir"
-          python3 scripts/pin-release-chart.py "$chart_dir" "$OWNER" "$IMAGE_DIGEST"
+          python3 scripts/pin-release-chart.py "$chart_dir" "$OWNER" "$IMAGE_DIGEST" "$ANALYSIS_WORKER_IMAGE_DIGEST" "${{ steps.platform_image.outputs.digest }}"
           CHART_DIR="$chart_dir" helm lint "$chart_dir"
           CHART_DIR="$chart_dir" helm package "$chart_dir" --version "$VERSION" --app-version "$VERSION" --destination dist
           helm template proctoring "dist/proctoring-$VERSION.tgz" | grep -F "image: ghcr.io/${OWNER,,}/proctoring-server@$IMAGE_DIGEST"
+          helm template proctoring "dist/proctoring-$VERSION.tgz" --set analysisWorker.enabled=true | grep -F "image: ghcr.io/${OWNER,,}/proctoring-analysis-worker@$ANALYSIS_WORKER_IMAGE_DIGEST"
           if helm template proctoring "dist/proctoring-$VERSION.tgz" --set image.digest='' >/dev/null 2>&1; then
             echo "Packaged release chart accepted an empty image digest" >&2
             exit 1
@@ -235,6 +370,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           PLATFORM_IMAGE_DIGEST: ${{ steps.platform_image.outputs.digest }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |
@@ -247,9 +383,11 @@ jobs:
           owner = os.environ["GITHUB_REPOSITORY"].split("/", 1)[0].lower()
           digest = os.environ["IMAGE_DIGEST"]
           platform_digest = os.environ["PLATFORM_IMAGE_DIGEST"]
+          worker_digest = os.environ["ANALYSIS_WORKER_IMAGE_DIGEST"]
           chart_digest = os.environ["CHART_DIGEST"]
           rust_libraries = Path(f"dist/proctoring-rust-libraries-{version}.tar.gz")
           desktop_toolkit = Path(f"dist/proctoring-desktop-toolkit-{version}.tar.gz")
+          desktop_installers = json.loads(Path("dist/desktop-installers.json").read_text())
           image = f"ghcr.io/{owner}/proctoring-server"
           compatibility = {
               "version": version,
@@ -261,6 +399,12 @@ jobs:
                   "image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
                   "digest": platform_digest,
                   "role": "trusted Hydra consent entitlement preparation; requires the host eligibility and season-retention projector",
+              },
+              "analysis_worker": {
+                  "version": version,
+                  "image": f"ghcr.io/{owner}/proctoring-analysis-worker",
+                  "digest": worker_digest,
+                  "queue": "PostgreSQL-backed system queue; tasks are enqueued on completed sessions",
               },
               "chart": {
                   "version": version,
@@ -287,23 +431,22 @@ jobs:
                 "consumption": "Extract outside the host repository and depend on its exact-version crate paths; keep the host Cargo.lock for third-party dependencies.",
               },
               "desktop": {
-                  "status": "source-only",
-                  "packaged_client": False,
+                  "status": "unsigned-installers",
+                  "packaged_client": True,
+                  "signed": False,
+                  "updater_feed_published": False,
+                  "installers": desktop_installers,
                   "toolkit_artifact": desktop_toolkit.name,
                   "toolkit_sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
                   "toolkit_version": version,
                   "source_commit": os.environ["GITHUB_SHA"],
                   "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
-                  "reason": "Native capture source is integrated on selected platforms, but packaged client and OS parity qualification have not passed.",
+                  "reason": "Installers are built and cold-start checked; code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates.",
               },
               "models": {
                   "status": "not-published",
                   "manifest": "model-manifest.json",
                   "reason": "Manifest records legacy SHA-256 pins only; licenses, export provenance, redistribution, and target qualification are not approved. No model bytes are bundled.",
-              },
-              "analysis_worker": {
-                  "status": "source-only",
-                  "reason": "Requires scoped analyzer/reviewer/retention credentials, compatible native libav libraries, and approved model artifacts. Whisper uses the pinned native library API. End-to-end analysis remains unqualified.",
               },
           }
           Path("dist/compatibility.json").write_text(json.dumps(compatibility, indent=2) + "\n")
@@ -314,12 +457,15 @@ jobs:
               "container_digest": digest,
               "platform_entitlements_image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
               "platform_entitlements_digest": platform_digest,
+              "analysis_worker_image": f"ghcr.io/{owner}/proctoring-analysis-worker",
+              "analysis_worker_digest": worker_digest,
               "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
               "chart_digest": chart_digest,
               "desktop_toolkit": {
                   "artifact": desktop_toolkit.name,
                   "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
               },
+              "desktop_installers": desktop_installers,
           }
           Path("dist/build-manifest.json").write_text(json.dumps(build, indent=2) + "\n")
           PY

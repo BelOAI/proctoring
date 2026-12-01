@@ -67,17 +67,26 @@ HYDRA_CONSENT_SERVICE_TOKEN=<at least 32 random bytes>
 BIND_ADDRESS=0.0.0.0:8080 # optional
 ```
 
-The service applies embedded SQLx migrations on startup. `/healthz` is a
-liveness check; `/readyz` verifies PostgreSQL connectivity. Run with
+By default the service applies embedded SQLx migrations on startup. Production
+charts should run the one-shot `migrate` command with a DDL-capable secret, then
+set `SKIP_MIGRATIONS=true` in the runtime container. The migration command
+requires only `DATABASE_URL`, applies the same embedded SQLx migration set,
+exits 0 after success, and exits non-zero on connection or migration failure;
+it does not load the Hydra service token or start HTTP endpoints. With
+`SKIP_MIGRATIONS=true`, `/readyz` still verifies PostgreSQL connectivity but
+does not assert that migrations were applied. `/healthz` is a liveness check.
+Run the service with
 `cargo run --locked --manifest-path services/platform-entitlements/Cargo.toml`.
+Run migrations with
+`cargo run --locked --manifest-path services/platform-entitlements/Cargo.toml -- migrate`.
 Build its container with the repository root as the Docker context and this
 service's Dockerfile.
 
 Immutable release tags publish `proctoring-platform-entitlements` as a
 multi-architecture GHCR image with provenance, SBOM, and an attested digest.
-Pin that digest in the host deployment. The image is intentionally not in the
-toolkit server Helm chart because it uses host eligibility data and a Hydra-only
-service credential.
+Pin that digest in the host deployment. The chart's optional entitlement
+component must use the Platform eligibility projection and a Hydra-only service
+credential; keep it disabled where that trusted projection is not configured.
 
 ## API behavior
 

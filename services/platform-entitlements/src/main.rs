@@ -311,6 +311,27 @@ fn required_env(key: &str) -> Result<String, String> {
     env::var(key).map_err(|_| format!("{key} is required"))
 }
 
+fn migrations_skipped() -> Result<bool, String> {
+    match env::var("SKIP_MIGRATIONS") {
+        Ok(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Ok(value) if value.is_empty() || value.eq_ignore_ascii_case("false") => Ok(false),
+        Ok(_) => Err("SKIP_MIGRATIONS must be true or false".to_owned()),
+        Err(env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(format!("could not read SKIP_MIGRATIONS: {error}")),
+    }
+}
+
+async fn apply_migrations(database_url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(database_url.parse::<PgConnectOptions>()?)
+        .await?;
+    sqlx::migrate!("./migrations").run(&db).await?;
+    db.close().await;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -319,6 +340,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["migrate"] {
+        apply_migrations(&required_env("DATABASE_URL")?).await?;
+        tracing::info!("platform entitlement database migrations applied");
+        return Ok(());
+    }
+    if !args.is_empty() {
+        return Err("usage: proctoring-platform-entitlements [migrate]".into());
+    }
     let database_url = required_env("DATABASE_URL")?;
     let service_token = required_env("HYDRA_CONSENT_SERVICE_TOKEN")?;
     if service_token.len() < 32 || service_token.len() > MAX_SERVICE_TOKEN_BYTES {
@@ -341,7 +371,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .connect_with(connect_options)
         .await?;
-    sqlx::migrate!("./migrations").run(&db).await?;
+    if !migrations_skipped()? {
+        sqlx::migrate!("./migrations").run(&db).await?;
+    }
     let digest = Sha256::digest(service_token.as_bytes()).into();
     let state = AppState {
         db,

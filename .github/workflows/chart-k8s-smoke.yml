@@ -1,0 +1,352 @@
+name: Helm KinD smoke
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-k8s-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-upgrade-rollback:
+    name: Install chart with PostgreSQL and S3Mock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+
+      - uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: proctoring-chart-smoke
+          wait: 120s
+
+      - name: Build the exact server source image
+        run: |
+          set -euo pipefail
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --file services/server/Dockerfile \
+            --tag proctoring-ci/server:chart-smoke \
+            .
+          kind load docker-image proctoring-ci/server:chart-smoke --name proctoring-chart-smoke
+
+      - name: Start PostgreSQL and S3Mock in KinD
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl create namespace proctoring-dependencies
+          kubectl create namespace proctoring
+          cat > "$RUNNER_TEMP/chart-smoke-dependencies.yaml" <<'YAML'
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: proctoring-postgres-init
+            namespace: proctoring-dependencies
+          data:
+            010-roles.sql: |
+              CREATE ROLE proctoring_runtime LOGIN PASSWORD 'runtime-only-password';
+              CREATE ROLE proctoring_migrator LOGIN PASSWORD 'migration-only-password';
+              GRANT CONNECT ON DATABASE proctoring TO proctoring_runtime, proctoring_migrator;
+              GRANT USAGE, CREATE ON SCHEMA public TO proctoring_migrator;
+              GRANT USAGE ON SCHEMA public TO proctoring_runtime;
+              ALTER DEFAULT PRIVILEGES FOR ROLE proctoring_migrator IN SCHEMA public
+                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO proctoring_runtime;
+              ALTER DEFAULT PRIVILEGES FOR ROLE proctoring_migrator IN SCHEMA public
+                GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO proctoring_runtime;
+          ---
+          apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: proctoring-postgres
+            namespace: proctoring-dependencies
+          spec:
+            serviceName: proctoring-postgres
+            replicas: 1
+            selector:
+              matchLabels: { app: proctoring-postgres }
+            template:
+              metadata:
+                labels: { app: proctoring-postgres }
+              spec:
+                containers:
+                  - name: postgres
+                    image: postgres:16-alpine
+                    env:
+                      - { name: POSTGRES_USER, value: postgres }
+                      - { name: POSTGRES_PASSWORD, value: smoke-postgres-password }
+                      - { name: POSTGRES_DB, value: proctoring }
+                    ports:
+                      - { name: postgres, containerPort: 5432 }
+                    readinessProbe:
+                      exec:
+                        command: [pg_isready, -U, postgres, -d, proctoring]
+                      periodSeconds: 2
+                      timeoutSeconds: 2
+                      failureThreshold: 30
+                    volumeMounts:
+                      - { name: data, mountPath: /var/lib/postgresql/data }
+                      - { name: init, mountPath: /docker-entrypoint-initdb.d/010-roles.sql, subPath: 010-roles.sql, readOnly: true }
+                volumes:
+                  - name: data
+                    emptyDir: {}
+                  - name: init
+                    configMap:
+                      name: proctoring-postgres-init
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: proctoring-postgres
+            namespace: proctoring-dependencies
+          spec:
+            selector: { app: proctoring-postgres }
+            ports:
+              - { name: postgres, port: 5432, targetPort: postgres }
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: proctoring-s3
+            namespace: proctoring-dependencies
+          spec:
+            replicas: 1
+            selector:
+              matchLabels: { app: proctoring-s3 }
+            template:
+              metadata:
+                labels: { app: proctoring-s3 }
+              spec:
+                containers:
+                  - name: s3mock
+                    image: adobe/s3mock:5.0.0
+                    env:
+                      - name: COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS
+                        value: proctoring-e2e
+                      - name: COM_ADOBE_TESTING_S3MOCK_STORE_REGION
+                        value: us-east-1
+                    ports:
+                      - { name: http, containerPort: 9090 }
+                    readinessProbe:
+                      tcpSocket: { port: http }
+                      periodSeconds: 2
+                      timeoutSeconds: 2
+                      failureThreshold: 30
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: proctoring-s3
+            namespace: proctoring-dependencies
+          spec:
+            selector: { app: proctoring-s3 }
+            ports:
+              - { name: http, port: 9090, targetPort: http }
+          YAML
+          kubectl apply -f "$RUNNER_TEMP/chart-smoke-dependencies.yaml"
+          kubectl wait --namespace proctoring-dependencies \
+            --for=condition=ready pod -l app=proctoring-postgres --timeout=180s
+          kubectl wait --namespace proctoring-dependencies \
+            --for=condition=available deployment/proctoring-s3 --timeout=180s
+
+      - name: Create isolated runtime and migration secrets
+        run: |
+          set -euo pipefail
+          runtime_database_url='postgres://proctoring_runtime:runtime-only-password@proctoring-postgres.proctoring-dependencies.svc.cluster.local:5432/proctoring'
+          migration_database_url='postgres://proctoring_migrator:migration-only-password@proctoring-postgres.proctoring-dependencies.svc.cluster.local:5432/proctoring'
+          if [[ "$runtime_database_url" == "$migration_database_url" ]]; then
+            echo "Runtime and migration database credentials must differ" >&2
+            exit 1
+          fi
+          kubectl create secret generic proctoring-server-secrets \
+            --namespace proctoring \
+            --from-literal=DATABASE_URL="$runtime_database_url" \
+            --from-literal=SESSION_CREDENTIAL_PEPPER=smoke-only-session-pepper-0123456789 \
+            --from-literal=ANALYSIS_WORKER_SECRET=smoke-only-analysis-worker-secret-0123456789 \
+            --from-literal=S3_ENDPOINT=http://proctoring-s3.proctoring-dependencies.svc.cluster.local:9090 \
+            --from-literal=S3_REGION=us-east-1 \
+            --from-literal=S3_ACCESS_KEY_ID=smoke-access-key \
+            --from-literal=S3_SECRET_ACCESS_KEY=smoke-only-storage-secret \
+            --from-literal=S3_BUCKET=proctoring-e2e \
+            --from-literal=LIVEKIT_URL=ws://127.0.0.1:7880 \
+            --from-literal=LIVEKIT_API_KEY=smoke-livekit-key \
+            --from-literal=LIVEKIT_API_SECRET=smoke-only-livekit-secret-0123456789
+          kubectl create secret generic proctoring-migration-secrets \
+            --namespace proctoring \
+            --from-literal=DATABASE_URL="$migration_database_url"
+
+      - name: Install chart and run migration hook
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
+          replicaCount: 1
+          image:
+            repository: proctoring-ci/server
+            tag: chart-smoke
+            digest: ""
+            requireDigest: false
+            pullPolicy: Never
+          existingSecret: proctoring-server-secrets
+          migrations:
+            enabled: true
+            existingSecret: proctoring-migration-secrets
+          oidc:
+            issuer: http://oidc-smoke.invalid
+            audience: proctoring-chart-smoke
+            jwksUrl: http://oidc-smoke.invalid/jwks
+          metrics:
+            enabled: false
+          YAML
+          helm upgrade --install proctoring deploy/chart \
+            --namespace proctoring \
+            --values "$RUNNER_TEMP/chart-smoke-values.yaml" \
+            --wait --timeout 5m
+          kubectl rollout status --namespace proctoring \
+            deployment/proctoring --timeout=180s
+
+      - name: Verify readiness, migration schema, and least privilege
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/chart-smoke-diagnostics"
+          kubectl port-forward --namespace proctoring \
+            service/proctoring 18080:8080 \
+            > "$RUNNER_TEMP/chart-smoke-diagnostics/port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" >/dev/null 2>&1 || true' EXIT
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error http://127.0.0.1:18080/readyz >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            echo "Chart API did not become ready" >&2
+            exit 1
+          fi
+          migrations="$(kubectl exec --namespace proctoring-dependencies \
+            proctoring-postgres-0 -- psql -U postgres -d proctoring -Atqc \
+            'SELECT COUNT(*) FROM _sqlx_migrations WHERE success')"
+          if [[ ! "$migrations" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Expected successful SQLx migrations, observed: $migrations" >&2
+            exit 1
+          fi
+          analysis_jobs="$(kubectl exec --namespace proctoring-dependencies \
+            proctoring-postgres-0 -- psql -U postgres -d proctoring -Atqc \
+            "SELECT to_regclass('public.analysis_jobs') IS NOT NULL")"
+          if [[ "$analysis_jobs" != t ]]; then
+            echo "Expected the durable analysis_jobs schema" >&2
+            exit 1
+          fi
+          kubectl exec --namespace proctoring-dependencies proctoring-postgres-0 -- \
+            psql -U postgres -d proctoring -v ON_ERROR_STOP=1 -c \
+            'SET ROLE proctoring_runtime; SELECT COUNT(*) FROM sessions; SELECT COUNT(*) FROM analysis_jobs' \
+            > "$RUNNER_TEMP/chart-smoke-diagnostics/runtime-read-check.txt"
+          set +e
+          kubectl exec --namespace proctoring-dependencies proctoring-postgres-0 -- \
+            psql -U postgres -d proctoring -v ON_ERROR_STOP=1 -c \
+            'SET ROLE proctoring_runtime; CREATE TABLE chart_smoke_ddl_must_fail(id integer)' \
+            > "$RUNNER_TEMP/chart-smoke-diagnostics/runtime-ddl-check.txt" 2>&1
+          ddl_status=$?
+          set -e
+          if [[ "$ddl_status" -eq 0 ]]; then
+            echo "Runtime database role unexpectedly has DDL privileges" >&2
+            exit 1
+          fi
+          grep -qi 'permission denied' \
+            "$RUNNER_TEMP/chart-smoke-diagnostics/runtime-ddl-check.txt"
+
+      - name: Upgrade and roll back the chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl port-forward --namespace proctoring \
+            service/proctoring 18080:8080 \
+            > "$RUNNER_TEMP/chart-smoke-upgrade-port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" >/dev/null 2>&1 || true' EXIT
+          helm upgrade proctoring deploy/chart \
+            --namespace proctoring \
+            --reuse-values \
+            --set server.apiMaxInFlight=513 \
+            --wait --timeout 5m
+          kubectl rollout status --namespace proctoring \
+            deployment/proctoring --timeout=180s
+          observed="$(kubectl get deployment proctoring --namespace proctoring -o json | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(e["value"] for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"]=="API_MAX_IN_FLIGHT"))')"
+          [[ "$observed" == 513 ]]
+          helm rollback proctoring 1 --namespace proctoring --wait --timeout 5m
+          kubectl rollout status --namespace proctoring \
+            deployment/proctoring --timeout=180s
+          observed="$(kubectl get deployment proctoring --namespace proctoring -o json | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(e["value"] for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"]=="API_MAX_IN_FLIGHT"))')"
+          [[ "$observed" == 512 ]]
+          ready=false
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18080/readyz >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          [[ "$ready" == true ]]
+
+      - name: Collect and sanitize failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          output="$RUNNER_TEMP/chart-smoke-diagnostics"
+          mkdir -p "$output"
+          kubectl get nodes -o wide > "$output/nodes.txt" 2>&1
+          kubectl get all,events --all-namespaces -o wide > "$output/resources-events.txt" 2>&1
+          kubectl describe pods --all-namespaces > "$output/pod-descriptions.txt" 2>&1
+          for namespace in proctoring proctoring-dependencies; do
+            kubectl logs --namespace "$namespace" -l app.kubernetes.io/instance=proctoring \
+              --all-containers=true --prefix --tail=300 > "$output/${namespace}-application-logs.txt" 2>&1
+            kubectl logs --namespace "$namespace" -l app=proctoring-postgres \
+              --all-containers=true --prefix --tail=300 > "$output/${namespace}-postgres-logs.txt" 2>&1
+            kubectl logs --namespace "$namespace" -l app=proctoring-s3 \
+              --all-containers=true --prefix --tail=300 > "$output/${namespace}-s3mock-logs.txt" 2>&1
+          done
+          python3 - "$output" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          secret_keys = (
+              "DATABASE_URL", "PASSWORD", "SECRET", "TOKEN", "ACCESS_KEY_ID",
+              "SESSION_CREDENTIAL_PEPPER", "ANALYSIS_WORKER_SECRET",
+          )
+          key_pattern = re.compile(
+              r"(?i)(" + "|".join(map(re.escape, secret_keys)) + r")(\s*[:=]\s*)\S+"
+          )
+          jwt_pattern = re.compile(r"\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,}\b")
+          url_pattern = re.compile(r"(://)[^/@\s]+:[^/@\s]+@")
+          for path in root.glob("*.txt"):
+              text = path.read_text(errors="replace")
+              text = key_pattern.sub(r"\1\2[REDACTED]", text)
+              text = jwt_pattern.sub("[REDACTED_JWT]", text)
+              text = url_pattern.sub(r"\1[REDACTED]@", text)
+              path.write_text(text)
+          PY
+
+      - name: Upload sanitized failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chart-k8s-smoke-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/chart-smoke-diagnostics
+          if-no-files-found: warn
+          retention-days: 14

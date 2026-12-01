@@ -116,3 +116,25 @@ The tool handles one session per process. Run it only after session completion
 and storage validation. It does not perform face, gaze, speech classification,
 or misconduct inference, and it does not convert a failed/unavailable result
 into a human conclusion.
+
+## Managed queue mode
+
+The server now inserts one durable analysis job in the same transaction that
+accepts a completed manifest. The worker can run as a long-lived process with
+`PROCTORING_ANALYSIS_WORKER_MODE=queue`, `PROCTORING_API_BASE`,
+`ANALYSIS_WORKER_SECRET` (the shared server/workload secret), and
+`PROCTORING_WORKER_STATE_DIR`. Keep this directory on persistent storage: it
+contains the SQLite WAL spool for transcript/finding writes awaiting server
+acknowledgement. Queue mode claims one session at a time, renews its lease and
+task-scoped API credential while processing, then acknowledges success or
+submits a bounded error code for retry. It never calls the host to obtain a
+token. A server-issued credential is limited to the exact session and
+collection and cannot read review annotations, publish live media, or mutate
+participant evidence.
+
+Set `ANALYSIS_WORKER_CONCURRENCY=1` for this build. The worker checks its
+process heartbeat using `proctoring-analysis-worker healthcheck`; the OCI
+image's `proctoring-analysis-worker --self-test` initializes libav and decodes
+the bundled synthetic fMP4 audio fixture through the in-process API. It prints
+`model_unavailable` when the model is not configured. The model file remains an
+external, hash-pinned mount and is not downloaded or bundled.
