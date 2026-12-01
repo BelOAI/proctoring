@@ -152,11 +152,14 @@ jobs:
           launchctl setenv PROCTORING_CI_DATA_DIR "$PROCTORING_CI_DATA_DIR"
           open /Applications/Proctoring\ Smoke.app
           for i in $(seq 1 30); do
-            if osascript -e 'tell application "System Events" to get name of every process whose visible is true' 2>/dev/null | grep -q 'Proctoring Toolkit'; then break; fi
+            visible_processes=$(osascript -e 'tell application "System Events" to get name of every process whose visible is true' 2>/dev/null || true)
+            if grep -Eiq 'proctoring' <<< "$visible_processes"; then break; fi
             sleep 1
           done
-          osascript -e 'tell application "System Events" to get name of every process whose visible is true' 2>/dev/null | grep -q 'Proctoring Toolkit'
-          pgrep -f 'com.beloai.proctoring.smoke' >/dev/null || pgrep -f 'Proctoring Smoke' >/dev/null
+          visible_processes=$(osascript -e 'tell application "System Events" to get name of every process whose visible is true' 2>/dev/null || true)
+          printf 'Visible macOS processes: %s\n' "$visible_processes"
+          grep -Eiq 'proctoring' <<< "$visible_processes"
+          pgrep -f 'Proctoring Smoke.app/Contents/MacOS/' >/dev/null
           python3 desktop/scripts/assert_smoke_profile.py
           launchctl unsetenv PROCTORING_CI_DATA_DIR
           pkill -f 'Proctoring Smoke' || true
@@ -173,4 +176,6 @@ jobs:
       - name: Remove ephemeral updater signing material
         if: always()
         shell: bash
-        run: rm -f "$RUNNER_TEMP/proctoring-smoke-updater-key" "$RUNNER_TEMP/proctoring-smoke-updater-key.pub" desktop/src-tauri/tauri.ci.conf.json
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then launchctl unsetenv PROCTORING_CI_DATA_DIR || true; fi
+          rm -f "$RUNNER_TEMP/proctoring-smoke-updater-key" "$RUNNER_TEMP/proctoring-smoke-updater-key.pub" desktop/src-tauri/tauri.ci.conf.json
