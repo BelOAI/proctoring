@@ -982,14 +982,20 @@ async fn register_evidence(
 ) -> Result<(StatusCode, Json<EvidenceUpload>), ApiError> {
     authorize_evidence_write(&state, session_id, &headers).await?;
     validate_evidence(&body)?;
-    let mut tx = state.db.begin().await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
+    let mut tx = state.db.begin().await.map_err(|error| {
+        tracing::error!(error = %error, "evidence registration database operation failed");
+        unavailable()
+    })?;
     let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>, String)>(
         "SELECT status,upload_deadline,storage_status FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
+    .map_err(|error| {
+        tracing::error!(error = %error, "evidence registration database operation failed");
+        unavailable()
+    })?
     .ok_or_else(unauthorized)?;
     if !matches!(
         session.0.as_str(),
@@ -1069,7 +1075,10 @@ async fn register_evidence(
     .await
     .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
     .ok_or_else(conflict)?;
-    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
+    tx.commit().await.map_err(|error| {
+        tracing::error!(error = %error, "evidence registration database operation failed");
+        unavailable()
+    })?;
     if row.0 == "verified" {
         let multipart = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
@@ -1134,7 +1143,10 @@ async fn register_evidence(
         .content_md5(&body.content_md5)
         .checksum_sha256(sha_b64.clone())
         .presigned(
-            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?,
+            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|error| {
+                tracing::error!(error = %error, "evidence registration database operation failed");
+                unavailable()
+            })?,
         )
         .await
         .map_err(|error| {
@@ -1341,7 +1353,10 @@ async fn authorize_evidence_write(
             .bind(session_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|error| { tracing::error!(error = %error, "evidence write authorization lookup failed"); unavailable() })?
+            .map_err(|error| {
+                tracing::error!(error = %error, "evidence write authorization lookup failed");
+                unavailable()
+            })?
             .ok_or_else(unauthorized)?;
     if scopes.iter().any(|scope| scope == "evidence:write") {
         Ok(())
