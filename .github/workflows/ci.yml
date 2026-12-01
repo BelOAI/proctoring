@@ -112,8 +112,6 @@ jobs:
           - runner: ubuntu-22.04
           - runner: ubuntu-24.04
           - runner: windows-latest
-          - runner: macos-15-intel
-          - runner: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -171,19 +169,21 @@ jobs:
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
       - name: Compile native shell
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
-      - name: Test native macOS capture and export synthetic fMP4 objects
-        if: runner.os == 'macOS'
-        env:
-          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
-          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
-        run: swift test -c release --package-path desktop/native/macos
-      - name: Validate native macOS fMP4 against the shared contract
-        if: runner.os == 'macOS'
-        env:
-          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/proctoring-macos-fmp4
-        run: cargo test --locked -p proctoring-contracts validates_exported_native_macos_objects_when_requested
       - name: Run platform-specific desktop recovery tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+  desktop-macos-arm:
+    uses: ./.github/workflows/desktop-macos.yml
+    with:
+      runner: macos-15
+    permissions:
+      contents: read
+  desktop-macos-intel:
+    needs: [desktop-macos-arm]
+    uses: ./.github/workflows/desktop-macos.yml
+    with:
+      runner: macos-15-intel
+    permissions:
+      contents: read
   desktop-toolkit-bundle:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
@@ -344,7 +344,7 @@ jobs:
     permissions:
       contents: read
   desktop-installers:
-    needs: [desktop]
+    needs: [desktop, desktop-macos-intel]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
@@ -361,6 +361,8 @@ jobs:
       - native-capture
       - review-package
       - desktop
+      - desktop-macos-arm
+      - desktop-macos-intel
       - desktop-toolkit-bundle
       - rust
       - platform-entitlements
