@@ -39,7 +39,10 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-const KEYRING_SERVICE: &str = "by.beloai.proctoring";
+const KEYRING_SERVICE: &str = match option_env!("PROCTORING_KEYRING_SERVICE") {
+    Some(service) => service,
+    None => "by.beloai.proctoring",
+};
 const REDIRECT_URI: &str = "proctoring://oauth/callback";
 const PENDING_FLOW_USER: &str = "pending-oauth-flow";
 const AUTHORIZATION_TTL_SECS: i64 = 10 * 60;

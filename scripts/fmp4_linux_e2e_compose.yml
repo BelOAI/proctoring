@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: proctoring
+      POSTGRES_PASSWORD: e2e-only-password
+      POSTGRES_DB: proctoring
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proctoring -d proctoring"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    tmpfs: [/var/lib/postgresql/data]
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: e2e-access-key
+      MINIO_ROOT_PASSWORD: e2e-only-secret-key
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    tmpfs: [/data]
+
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["mc alias set e2e http://minio:9000 e2e-access-key e2e-only-secret-key && mc mb --ignore-existing e2e/proctoring-e2e"]
+
+  oidc:
+    image: python:3.12-alpine
+    command: ["python", "/workspace/scripts/fmp4_e2e_oidc.py"]
+    volumes:
+      - ${FMP4_E2E_REPO}:/workspace:ro
+      - ${FMP4_E2E_KEY_DIR}:/keys:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/jwks', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  server:
+    build:
+      context: ${FMP4_E2E_REPO}
+      dockerfile: services/server/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      oidc:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://proctoring:e2e-only-password@postgres:5432/proctoring
+      SESSION_CREDENTIAL_PEPPER: disposable-local-e2e-pepper-0123456789
+      OIDC_ISSUER: http://oidc:8765
+      OIDC_JWKS_URL: http://oidc:8765/jwks
+      OIDC_AUDIENCE: proctoring-synthetic
+      OIDC_ALLOWED_ALGORITHMS: RS256
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: e2e-access-key
+      S3_SECRET_ACCESS_KEY: e2e-only-secret-key
+      S3_BUCKET: proctoring-e2e
+      LIVEKIT_URL: ws://127.0.0.1:7880
+      LIVEKIT_API_KEY: e2e-key
+      LIVEKIT_API_SECRET: e2e-secret
+    ports:
+      - "127.0.0.1:${FMP4_E2E_API_PORT:-18080}:8080"
+
+  runner:
+    image: python:3.12-slim
+    profiles: ["runner"]
+    depends_on:
+      server:
+        condition: service_started
+    entrypoint: ["python", "/workspace/scripts/fmp4_linux_e2e.py", "--inside-compose"]
+    environment:
+      FMP4_E2E_API_URL: http://server:8080
+      FMP4_E2E_ISSUER: http://oidc:8765
+    volumes:
+      - ${FMP4_E2E_REPO}:/workspace:ro
+      - ${FMP4_E2E_KEY_DIR}:/keys:ro
+      - ${FMP4_E2E_REPORT_DIR}:/reports

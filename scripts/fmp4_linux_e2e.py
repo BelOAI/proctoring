@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Run a disposable Linux API/storage/media-validation fMP4 integration check.
+
+The Compose wrapper starts PostgreSQL, MinIO, a synthetic OIDC JWKS endpoint,
+and the repository server. The runner submits actual repository fMP4 fixtures.
+It does not launch the desktop client or claim live capture qualification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+VIDEO_FIXTURE = ROOT / "crates/contracts/tests/fixtures/fmp4-video.mp4"
+AUDIO_FIXTURE = ROOT / "crates/contracts/tests/fixtures/fmp4-audio.mp4"
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+synthetic = load_module("synthetic_control_load", SCRIPTS / "synthetic_control_load.py")
+qualification = load_module("fmp4_qualification_report", SCRIPTS / "fmp4_qualification_report.py")
+
+
+def request(url: str, method: str, token: str | None = None,
+            body: dict[str, Any] | None = None, raw: bytes | None = None,
+            headers: dict[str, str] | None = None, timeout: float = 30) -> tuple[int, bytes, dict[str, str]]:
+    data = raw if raw is not None else (
+        json.dumps(body, separators=(",", ":")).encode() if body is not None else None
+    )
+    outgoing = {"Accept": "application/json"}
+    if body is not None:
+        outgoing["Content-Type"] = "application/json"
+    if token:
+        outgoing["Authorization"] = f"Bearer {token}"
+    if headers:
+        outgoing.update(headers)
+    req = urllib.request.Request(url, data=data, headers=outgoing, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, response.read(2 * 1024 * 1024), dict(response.headers.items())
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(2 * 1024 * 1024), dict(error.headers.items())
+
+
+def expect(status: int, expected: tuple[int, ...], body: bytes, phase: str) -> dict[str, Any]:
+    if status not in expected:
+        raise RuntimeError(f"{phase} returned HTTP {status}: {body[:400].decode('utf-8', 'replace')}")
+    if not body:
+        return {}
+    try:
+        value = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{phase} returned invalid JSON") from error
+    if not isinstance(value, dict):
+        raise RuntimeError(f"{phase} returned an unexpected response")
+    return value
+
+
+def validate_compose_storage_url(url: str) -> urllib.parse.ParseResult:
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.scheme != "http" or parsed.hostname != "minio" or parsed.port != 9000
+            or parsed.username or parsed.password):
+        raise RuntimeError("signed storage URL did not target the isolated Compose MinIO service")
+    return parsed
+
+
+def inside_compose(args: argparse.Namespace) -> int:
+    api = os.environ.get("FMP4_E2E_API_URL", "http://server:8080").rstrip("/")
+    issuer = os.environ.get("FMP4_E2E_ISSUER", "http://oidc:8765")
+    report_dir = Path("/reports")
+    report_dir.mkdir(parents=True, exist_ok=True)
+    run_id, collection_id = str(uuid.uuid4()), str(uuid.uuid4())
+    started_wall_ms = int(time.time() * 1000)
+    started_mono = time.monotonic()
+    try:
+        key_dir = Path("/keys")
+        jwks = json.loads((key_dir / "synthetic-jwks.json").read_text(encoding="utf-8"))
+        key_path = key_dir / "synthetic-oidc-private.pem"
+        if not key_path.is_file() or not jwks.get("keys"):
+            raise RuntimeError("synthetic OIDC key material is missing")
+        kid = jwks["keys"][0]["kid"]
+        readiness_deadline = time.monotonic() + 120
+        while True:
+            try:
+                health_status, health_body, _ = request(f"{api}/readyz", "GET", timeout=3)
+                if health_status == 200:
+                    break
+            except (OSError, TimeoutError):
+                pass
+            if time.monotonic() >= readiness_deadline:
+                raise RuntimeError("server did not become ready within 120 seconds")
+            time.sleep(1)
+
+        now_s = int(time.time())
+        entitlement_id = f"fmp4-e2e-{run_id}"
+        entitlement = {
+            "id": entitlement_id, "kind": "participant", "host_reference": f"synthetic:{run_id}",
+            "session_id": None, "collection_id": collection_id,
+            "scopes": ["session:create", "session:write", "evidence:write"],
+            "capture_policy_version": 1, "recording_deadline": now_s + 3600,
+            "upload_deadline": now_s + 86400, "retention_deadline": now_s + 31 * 86400,
+        }
+        host_token = synthetic.jwt_for_session(
+            key_path, kid, issuer, "proctoring-synthetic", f"synthetic:{run_id}", entitlement, now_s + 3600
+        )
+        status, body, _ = request(
+            f"{api}/v1/sessions/admit", "POST", host_token,
+            {"entitlement_id": entitlement_id, "idempotency_key": str(uuid.uuid4())},
+        )
+        admitted = expect(status, (200, 201), body, "session admission")
+        session_id, credential = admitted["session_id"], admitted["credential"]
+        reviewer_entitlement = {
+            "id": f"fmp4-review-{run_id}", "kind": "reviewer", "host_reference": None,
+            "session_id": session_id, "collection_id": collection_id,
+            "scopes": ["review:read"], "capture_policy_version": 1,
+            "recording_deadline": now_s + 3600, "upload_deadline": now_s + 86400,
+            "retention_deadline": now_s + 31 * 86400,
+        }
+        reviewer_token = synthetic.jwt_for_session(
+            key_path, kid, issuer, "proctoring-synthetic", f"synthetic:reviewer:{run_id}",
+            reviewer_entitlement, now_s + 3600,
+        )
+        started_wall_ms = int(time.time() * 1000)
+
+        fixtures = [
+            ("camera:0", VIDEO_FIXTURE, "video/mp4"),
+            ("microphone:0", AUDIO_FIXTURE, "audio/mp4"),
+        ]
+        sources: list[dict[str, Any]] = []
+        e2e_objects: list[dict[str, Any]] = []
+        finalization_baseline = int(time.time() * 1000)
+        for source_index, (source_id, fixture_path, content_type) in enumerate(fixtures):
+            fixture = synthetic.read_media_fixture(fixture_path, content_type)
+            windows: list[dict[str, Any]] = []
+            for segment_index in range(2):
+                object_id = str(uuid.uuid4())
+                # Session-relative intervals are the exact values sent to the
+                # server. They describe the fixture contract, not captured frames.
+                started_at_ms = 1_000 + segment_index * 1_000
+                ended_at_ms = started_at_ms + 1_000
+                finalized_at_ms = int(time.time() * 1000)
+                transfer_started_at_ms = int(time.time() * 1000)
+                registration = {
+                    "object_id": object_id, "source_id": source_id,
+                    "segment_index": segment_index, "started_at_ms": started_at_ms,
+                    "ended_at_ms": ended_at_ms, "size_bytes": fixture["size"],
+                    "content_type": content_type, "media_profile": "fmp4-v1",
+                    "sha256": fixture["sha256"], "content_md5": fixture["content_md5"],
+                }
+                status, body, _ = request(
+                    f"{api}/v1/sessions/{session_id}/evidence", "POST", credential, registration
+                )
+                upload = expect(status, (200, 201), body, "evidence registration")
+                if upload.get("object_id") != object_id or upload.get("state") != "uploading":
+                    raise RuntimeError("evidence registration did not return the expected upload")
+                ack_ms = int(time.time() * 1000)
+                storage_url = upload.get("upload_url")
+                required_headers = upload.get("required_headers")
+                if not isinstance(storage_url, str) or not isinstance(required_headers, dict):
+                    raise RuntimeError("evidence registration omitted the signed storage upload")
+                validate_compose_storage_url(storage_url)
+                put = urllib.request.Request(storage_url, data=fixture["bytes"],
+                                             headers=required_headers, method="PUT")
+                try:
+                    with synthetic.HTTP_OPENER.open(put, timeout=30) as response:
+                        if response.status not in (200, 201, 204):
+                            raise RuntimeError(f"object PUT returned HTTP {response.status}")
+                except urllib.error.HTTPError as error:
+                    raise RuntimeError(f"object PUT returned HTTP {error.code}") from error
+                uploaded_at_ms = int(time.time() * 1000)
+                status, body, _ = request(
+                    f"{api}/v1/sessions/{session_id}/evidence/{object_id}/complete",
+                    "POST", credential, {"sha256": fixture["sha256"]},
+                )
+                receipt = expect(status, (200,), body, "storage checksum confirmation")
+                confirmed_at_ms = int(time.time() * 1000)
+                if (receipt.get("object_id") != object_id or receipt.get("state") != "verified"
+                        or receipt.get("size_bytes") != fixture["size"]
+                        or receipt.get("sha256") != fixture["sha256"]):
+                    raise RuntimeError("storage receipt did not match uploaded bytes")
+                window = {
+                    **registration, "finalized_at_ms": finalized_at_ms,
+                    "transfer_started_at_ms": transfer_started_at_ms,
+                    "acknowledged_at_ms": ack_ms, "uploaded_at_ms": uploaded_at_ms,
+                    "receipt": {"object_id": object_id, "state": "verified",
+                                "size_bytes": fixture["size"], "sha256": fixture["sha256"],
+                                "confirmed_at_ms": confirmed_at_ms},
+                }
+                windows.append(window)
+                e2e_objects.append({"object_id": object_id, "source_id": source_id,
+                                    "fixture": fixture_path.name, "sha256": fixture["sha256"]})
+            sources.append({"source_id": source_id, "windows": windows})
+
+        coverage = [
+            {"source_id": source["source_id"], "started_at_ms": window["started_at_ms"],
+             "ended_at_ms": window["ended_at_ms"], "state": "captured"}
+            for source in sources for window in source["windows"]
+        ]
+        manifest_id = str(uuid.uuid4())
+        manifest_request = {
+            "manifest_id": manifest_id,
+            "expected_object_ids": [window["object_id"] for source in sources for window in source["windows"]],
+            "coverage": coverage, "final_event_sequence": 0,
+        }
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/manifest/complete", "POST", credential, manifest_request
+        )
+        manifest_receipt = expect(status, (200, 201), body, "manifest completion")
+        if manifest_receipt.get("storage_status") != "complete" or manifest_receipt.get("object_count") != 4:
+            raise RuntimeError("manifest receipt did not complete for all four verified fixtures")
+
+        deadline = time.monotonic() + 90
+        playback: dict[str, Any] = {}
+        snapshot: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            status, body, _ = request(f"{api}/v1/sessions/{session_id}/playback", "GET", reviewer_token)
+            playback = expect(status, (200,), body, "playback status read")
+            status, body, _ = request(f"{api}/v1/sessions/{session_id}", "GET", credential)
+            snapshot = expect(status, (200,), body, "session status read")
+            items = playback.get("items", [])
+            if len(items) == 4 and all(item.get("media_validation_status") == "valid" for item in items):
+                break
+            if any(item.get("media_validation_status") in ("invalid", "unavailable") for item in items):
+                raise RuntimeError("server media validator rejected or could not validate an uploaded fixture")
+            time.sleep(1)
+        items = playback.get("items", [])
+        if len(items) != 4 or any(item.get("media_validation_status") != "valid" for item in items):
+            raise RuntimeError("server media validation did not finish valid for all four fixtures")
+        if snapshot.get("media_validation_status") != "complete":
+            raise RuntimeError("session media_validation_status did not reach complete")
+
+        finished_wall_ms = int(time.time() * 1000)
+        manifest = {
+            "manifest_id": manifest_receipt["manifest_id"], "coverage": coverage,
+            "expected_object_ids": manifest_request["expected_object_ids"],
+            "manifest_sha256": manifest_receipt["manifest_sha256"],
+            "session_media_validation_status": snapshot["media_validation_status"],
+            "receipt": manifest_receipt,
+        }
+        run = {
+            "schema_version": 1, "run_id": run_id,
+            "artifact_version": os.environ.get("GITHUB_SHA", "local-source-tree"),
+            "environment": "Linux Compose API/storage integration using prebuilt repository fMP4 fixtures; no live capture",
+            "capture_started_at_ms": started_wall_ms,
+            "capture_stopped_at_ms": finished_wall_ms,
+            "queue_initially_empty": False,
+            "available_upload_bits_per_sec": 0,
+            "aggregate_media_bits_per_sec": 1,
+            "sources": sources, "manifest": manifest,
+        }
+        # Keep an honest schema report. This short fixture exercise does not
+        # qualify a five-minute capture, empty upload queue, or measured headroom.
+        qualification_report = qualification.qualify(run)
+        qualification_report["limitations"].append(
+            "This Compose E2E uses prebuilt format fixtures; the recorded registration intervals do not prove a live client capture timeline."
+        )
+        (report_dir / "fmp4-e2e-run.json").write_text(json.dumps(run, indent=2, sort_keys=True) + "\n")
+        (report_dir / "fmp4-qualification-report.json").write_text(
+            json.dumps(qualification_report, indent=2, sort_keys=True) + "\n"
+        )
+        e2e = {
+            "schema_version": 1, "result": "pass", "qualification_claimed": False,
+            "environment": "Linux Compose PostgreSQL + MinIO + OIDC + repository server",
+            "checks": {
+                "session_admitted": True, "registered_objects": 4,
+                "provider_checksum_receipts": 4, "manifest_storage_complete": True,
+                "server_fmp4_validation_valid": 4, "session_media_validation_status": "complete",
+            },
+            "objects": e2e_objects,
+            "qualification_report_result": qualification_report["result"],
+            "qualification_report_failures": qualification_report["failures"],
+            "duration_seconds": round(time.monotonic() - started_mono, 3),
+            "limitations": [
+                "Uses prebuilt audio/video format fixtures; does not launch the desktop client or capture camera, microphone, or display devices.",
+                "Does not establish the five-minute run duration, empty-queue start, upload headroom, restart recovery, or production qualification gates.",
+                "The qualification report is expected to fail its omitted gates and must never be presented as a passing qualification.",
+            ],
+        }
+        (report_dir / "fmp4-linux-e2e.json").write_text(json.dumps(e2e, indent=2, sort_keys=True) + "\n")
+        print(json.dumps({"result": "pass", "qualification_report_result": qualification_report["result"],
+                          "report_dir": str(report_dir)}, sort_keys=True))
+        return 0
+    except Exception as error:
+        failure = {
+            "schema_version": 1, "result": "fail", "qualification_claimed": False,
+            "error": f"{type(error).__name__}: {error}",
+            "limitations": ["No success is reported unless server storage receipts, manifest, and media validation are independently observed."],
+        }
+        (report_dir / "fmp4-linux-e2e.json").write_text(json.dumps(failure, indent=2) + "\n")
+        print(f"fMP4 Linux E2E failed: {failure['error']}", file=sys.stderr)
+        return 1
+
+
+def run_compose(args: argparse.Namespace) -> int:
+    docker = shutil.which("docker")
+    if docker is None:
+        print("docker is required for the Linux E2E harness", file=sys.stderr)
+        return 2
+    compose = [docker, "compose", "-f", str(SCRIPTS / "fmp4_linux_e2e_compose.yml")]
+    with tempfile.TemporaryDirectory(prefix="fmp4-linux-e2e-") as temp:
+        temp_path = Path(temp)
+        key_dir, report_dir = temp_path / "keys", temp_path / "reports"
+        report_dir.mkdir()
+        synthetic.create_keypair(key_dir, "fmp4-linux-e2e")
+        env = os.environ.copy()
+        env.update({
+            "FMP4_E2E_REPO": str(ROOT), "FMP4_E2E_KEY_DIR": str(key_dir),
+            "FMP4_E2E_REPORT_DIR": str(report_dir), "FMP4_E2E_API_PORT": str(args.port),
+        })
+        status = 1
+        try:
+            up_status = subprocess.run(
+                compose + ["up", "-d", "--build", "server"], env=env, timeout=40 * 60
+            ).returncode
+            if up_status:
+                subprocess.run(compose + ["logs", "--no-color"], env=env, check=False, timeout=60)
+            else:
+                status = subprocess.run(
+                    compose + ["--profile", "runner", "run", "--rm", "runner"],
+                    env=env, timeout=10 * 60,
+                ).returncode
+                subprocess.run(
+                    compose + ["logs", "--no-color", "server"],
+                    env=env, check=False, timeout=60,
+                )
+        finally:
+            down = subprocess.run(
+                compose + ["down", "--volumes", "--remove-orphans"],
+                env=env, check=False, timeout=120,
+            )
+        target = args.output_dir
+        target.mkdir(parents=True, exist_ok=True)
+        for path in report_dir.iterdir():
+            shutil.copy2(path, target / path.name)
+        if down.returncode:
+            print("warning: compose cleanup returned nonzero", file=sys.stderr)
+        return status
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inside-compose", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/fmp4-linux-e2e"))
+    parser.add_argument("--port", type=int, default=18080)
+    args = parser.parse_args()
+    if args.inside_compose:
+        return inside_compose(args)
+    return run_compose(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

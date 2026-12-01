@@ -257,13 +257,50 @@ jobs:
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $keyPath, "$keyPath.pub", $configPath
           }
+      - name: Prepare checksummed test installer artifact
+        env:
+          INSTALLER_GLOB: ${{ matrix.installer_path }}
+          ARTIFACT_DIR: ${{ runner.temp }}/proctoring-test-installer
+          SOURCE_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          root = Path("desktop")
+          output = Path(os.environ["ARTIFACT_DIR"])
+          output.mkdir(parents=True, exist_ok=True)
+          installers = sorted(root.glob(os.environ["INSTALLER_GLOB"]))
+          if not installers:
+              raise SystemExit("No installer matched the qualification artifact path")
+          hashes = []
+          for installer in installers:
+              destination = output / installer.name
+              shutil.copy2(installer, destination)
+              digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+              hashes.append(f"{digest}  {destination.name}")
+          (output / "SHA256SUMS").write_text("\n".join(hashes) + "\n", encoding="utf-8")
+          metadata = {
+              "schema_version": 1,
+              "source_sha": os.environ["SOURCE_SHA"],
+              "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
+              "runner": os.environ["RUNNER_LABEL"],
+              "installers": [line.split("  ", 1)[1] for line in hashes],
+          }
+          (output / "test-build.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          PY
       - name: Upload installer for qualification inspection
         uses: actions/upload-artifact@v4
         with:
           name: desktop-installer-${{ matrix.artifact_suffix }}
-          path: desktop/${{ matrix.installer_path }}
+          path: ${{ runner.temp }}/proctoring-test-installer
           if-no-files-found: error
-          retention-days: 5
+          retention-days: ${{ github.ref == 'refs/heads/main' && 30 || 5 }}
   desktop-toolkit-bundle:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
@@ -417,3 +454,42 @@ jobs:
           grep -Fq 'maxSurge: 1' "$RUNNER_TEMP/proctoring.yaml"
           grep -Fq 'maxUnavailable: 0' "$RUNNER_TEMP/proctoring.yaml"
           grep -Fq 'terminationGracePeriodSeconds: 45' "$RUNNER_TEMP/proctoring.yaml"
+  desktop-smoke:
+    uses: ./.github/workflows/desktop-smoke.yml
+    permissions:
+      contents: read
+  fmp4-linux-e2e:
+    uses: ./.github/workflows/fmp4-linux-e2e.yml
+    permissions:
+      contents: read
+  proctoring-ci:
+    name: proctoring-ci
+    if: always()
+    needs:
+      - native-capture
+      - review-package
+      - desktop
+      - desktop-toolkit-bundle
+      - rust
+      - platform-entitlements
+      - chart
+      - desktop-smoke
+      - fmp4-linux-e2e
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every platform and integration job to pass
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          results = json.loads(os.environ["JOB_RESULTS"])
+          failures = [name for name, result in results.items() if result["result"] != "success"]
+          if failures:
+              print("Required proctoring checks did not pass: " + ", ".join(failures), file=sys.stderr)
+              raise SystemExit(1)
+          print(f"All {len(results)} required proctoring checks passed.")
+          PY

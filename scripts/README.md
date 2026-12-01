@@ -125,3 +125,41 @@ Remove the temporary key directory after the run. Retain reports only when
 they contain no secrets or production identifiers; synthetic reports must be
 labelled with the server image, chart/database configuration, and run date when
 they are added to a qualification record.
+
+# Linux fMP4 API, storage, and validation E2E
+
+`fmp4_linux_e2e.py` starts the repository server with disposable PostgreSQL,
+MinIO, and a synthetic OIDC JWKS endpoint using
+`fmp4_linux_e2e_compose.yml`. It admits one synthetic session, uploads the
+repository's real video and audio fMP4 parser fixtures twice each through the
+server-issued S3 URLs, confirms provider checksums, completes the manifest,
+and waits for the server's media validator and reviewer playback API to report
+all four objects valid.
+
+Run on Linux with Docker Compose v2 and Python 3:
+
+```sh
+python3 scripts/fmp4_linux_e2e.py --output-dir artifacts/fmp4-linux-e2e
+```
+
+The wrapper creates a temporary synthetic RSA key, builds and starts the stack,
+runs the client inside its private Compose network, copies JSON artifacts, and
+removes the containers and temporary volumes. It never points at an externally
+configured service. `fmp4-linux-e2e.json` reports the API/storage/validation
+integration result; `fmp4-qualification-report.json` and
+`fmp4-e2e-run.json` retain the separate qualification reconciliation. A passing
+integration run is expected to have a **failing** qualification report because
+the fixture runner does not perform live capture, a five-minute run, an empty
+queue start, or a measured upload-headroom trial. It does not launch the Linux
+desktop client or use camera, microphone, or display devices.
+
+The reusable workflow `.github/workflows/fmp4-linux-e2e.yml` is called by the
+CI aggregator on pull requests; it also runs nightly and by manual dispatch.
+Its artifacts contain synthetic IDs and fixture digests only, not credentials
+or signed URLs.
+
+The narrow local harness tests are:
+
+```sh
+python3 -m unittest scripts/test_fmp4_qualification_report.py scripts/test_fmp4_linux_e2e.py
+```
