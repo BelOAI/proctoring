@@ -748,7 +748,7 @@ async fn authorize_session(
         .ok_or_else(unauthorized)?;
     let secret = URL_SAFE_NO_PAD.decode(bearer).map_err(|_| unauthorized())?;
     let row = sqlx::query_as::<_, (String, i64, String)>("SELECT credential_hash, revision, status FROM sessions WHERE id=$1 AND upload_deadline > now() AND status <> 'revoked'")
-        .bind(session_id).fetch_optional(&state.db).await.map_err(|_| unavailable())?.ok_or_else(unauthorized)?;
+        .bind(session_id).fetch_optional(&state.db).await.map_err(|error| { tracing::error!(error = %error, "session credential lookup failed"); unavailable() })?.ok_or_else(unauthorized)?;
     let calculated = hex::encode(Sha256::digest(
         [state.credential_key.as_slice(), &secret].concat(),
     ));
@@ -982,14 +982,14 @@ async fn register_evidence(
 ) -> Result<(StatusCode, Json<EvidenceUpload>), ApiError> {
     authorize_evidence_write(&state, session_id, &headers).await?;
     validate_evidence(&body)?;
-    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let mut tx = state.db.begin().await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>, String)>(
         "SELECT status,upload_deadline,storage_status FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
     .ok_or_else(unauthorized)?;
     if !matches!(
         session.0.as_str(),
@@ -1001,7 +1001,7 @@ async fn register_evidence(
     }
     let object_key = format!("sessions/{session_id}/{}", body.object_id);
     let existing = sqlx::query_as::<_, (String,String,String,i64,i64,i64,String,i64,Option<String>)>("SELECT source_id,sha256,content_md5,size_bytes,started_at_ms,ended_at_ms,content_type,segment_index,media_profile FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
-        .bind(session_id).bind(body.object_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+        .bind(session_id).bind(body.object_id).fetch_optional(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     let had_existing = existing.is_some();
     let insert_lost = if let Some(row) = existing {
         if row.0 != body.source_id
@@ -1019,13 +1019,13 @@ async fn register_evidence(
         false
     } else {
         let result = sqlx::query("INSERT INTO evidence_objects(session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,content_type,sha256,content_md5,object_key,media_profile) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING")
-            .bind(session_id).bind(body.object_id).bind(&body.source_id).bind(body.segment_index as i64).bind(body.started_at_ms).bind(body.ended_at_ms).bind(body.size_bytes as i64).bind(&body.content_type).bind(&body.sha256).bind(&body.content_md5).bind(&object_key).bind(&body.media_profile).execute(&mut *tx).await.map_err(|_| unavailable())?;
+            .bind(session_id).bind(body.object_id).bind(&body.source_id).bind(body.segment_index as i64).bind(body.started_at_ms).bind(body.ended_at_ms).bind(body.size_bytes as i64).bind(&body.content_type).bind(&body.sha256).bind(&body.content_md5).bind(&object_key).bind(&body.media_profile).execute(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
         result.rows_affected() == 0
     };
     if insert_lost {
         let identical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM evidence_objects WHERE session_id=$1 AND object_id=$2 AND source_id=$3 AND segment_index=$4 AND started_at_ms=$5 AND ended_at_ms=$6 AND size_bytes=$7 AND content_type=$8 AND sha256=$9 AND content_md5=$10 AND media_profile IS NOT DISTINCT FROM $11)")
             .bind(session_id).bind(body.object_id).bind(&body.source_id).bind(body.segment_index as i64).bind(body.started_at_ms).bind(body.ended_at_ms).bind(body.size_bytes as i64).bind(&body.content_type).bind(&body.sha256).bind(&body.content_md5).bind(&body.media_profile)
-            .fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+            .fetch_one(&mut *tx).await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
         if !identical {
             return Err(conflict());
         }
@@ -1037,7 +1037,7 @@ async fn register_evidence(
         .bind(session_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
         sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.upload_registered',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'source_id',$4::text,'segment_index',$5::bigint,'started_at_ms',$6::bigint,'ended_at_ms',$7::bigint,'size_bytes',$8::bigint,'sha256',$9::text))")
             .bind(session_id)
             .bind(revision)
@@ -1050,7 +1050,7 @@ async fn register_evidence(
             .bind(&body.sha256)
             .execute(&mut *tx)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     }
     let row = sqlx::query_as::<
         _,
@@ -1067,9 +1067,9 @@ async fn register_evidence(
     .bind(body.object_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
     .ok_or_else(conflict)?;
-    tx.commit().await.map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     if row.0 == "verified" {
         let multipart = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
@@ -1078,7 +1078,7 @@ async fn register_evidence(
         .bind(body.object_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
         let integrity_verification = integrity_verification_for_verified_object(
             &body.sha256,
             row.2.as_deref(),
@@ -1105,7 +1105,7 @@ async fn register_evidence(
     .bind(body.object_id)
     .fetch_one(&state.db)
     .await
-    .map_err(|_| unavailable())?;
+    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     if multipart_active {
         return Ok((
             StatusCode::OK,
@@ -1134,7 +1134,7 @@ async fn register_evidence(
         .content_md5(&body.content_md5)
         .checksum_sha256(sha_b64.clone())
         .presigned(
-            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|_| unavailable())?,
+            PresigningConfig::expires_in(Duration::from_secs(ttl)).map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?,
         )
         .await
         .map_err(|error| {
@@ -1341,7 +1341,7 @@ async fn authorize_evidence_write(
             .bind(session_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|error| { tracing::error!(error = %error, "evidence write authorization lookup failed"); unavailable() })?
             .ok_or_else(unauthorized)?;
     if scopes.iter().any(|scope| scope == "evidence:write") {
         Ok(())
