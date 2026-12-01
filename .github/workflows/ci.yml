@@ -178,7 +178,6 @@ jobs:
     permissions:
       contents: read
   desktop-macos-intel:
-    needs: [desktop-macos-arm]
     uses: ./.github/workflows/desktop-macos.yml
     with:
       runner: macos-15-intel
@@ -344,7 +343,7 @@ jobs:
     permissions:
       contents: read
   desktop-installers:
-    needs: [desktop, desktop-macos-intel]
+    needs: [desktop, desktop-macos-arm, desktop-macos-intel]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
