@@ -499,3 +499,131 @@ jobs:
               raise SystemExit(1)
           print(f"All {len(results)} required proctoring checks passed.")
           PY
+  publish-test-images:
+    name: Publish checked test images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.proctoring-ci.result == 'success'
+    needs: [proctoring-ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download exact tested OCI candidates
+        uses: actions/download-artifact@v4
+        with:
+          name: oci-test-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proctoring-candidates
+      - name: Download checked installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-installer-*
+          path: ${{ runner.temp }}/proctoring-installers
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Load and verify the tested candidates
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mapfile -t source_metadata < "$RUNNER_TEMP/proctoring-candidates/source.txt"
+          test "${source_metadata[0]}" = "$SOURCE_SHA"
+          test "${source_metadata[1]}" = "$RUN_ID"
+          test "${source_metadata[2]}" = "$RUN_ATTEMPT"
+          docker load -i "$RUNNER_TEMP/proctoring-candidates/images.tar"
+          for image in server analysis-worker; do
+            candidate="proctoring-ci/${image}:candidate"
+            test "$(docker image inspect "$candidate" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          done
+      - name: Publish and verify both tested images by digest
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proctoring-published"
+          : > "$RUNNER_TEMP/proctoring-published/images.tsv"
+          for name in server analysis-worker; do
+            image="${IMAGE_PREFIX,,}/${name}"
+            candidate="proctoring-ci/${name}:candidate"
+            sha_tag="${image}:sha-${SOURCE_SHA}"
+            run_tag="${image}:sha-${SOURCE_SHA}-${RUN_ID}-${RUN_ATTEMPT}"
+            docker tag "$candidate" "$sha_tag"
+            docker tag "$candidate" "$run_tag"
+            docker push "$sha_tag"
+            docker push "$run_tag"
+            docker buildx imagetools inspect --raw "$sha_tag" > "$RUNNER_TEMP/proctoring-published/${name}-manifest.json"
+            digest="sha256:$(sha256sum "$RUNNER_TEMP/proctoring-published/${name}-manifest.json" | cut -d' ' -f1)"
+            docker pull "${image}@${digest}"
+            docker image inspect "${image}@${digest}" --format '{{.Os}}/{{.Architecture}} {{ index .Config.Labels "org.opencontainers.image.revision" }}' | grep -Fx "linux/amd64 ${SOURCE_SHA}"
+            printf '%s\t%s\t%s\n' "$name" "$image" "$digest" >> "$RUNNER_TEMP/proctoring-published/images.tsv"
+          done
+      - name: Build combined test build manifest
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          installer_root = root / "proctoring-installers"
+          images = {}
+          for line in (root / "proctoring-published/images.tsv").read_text().splitlines():
+              name, image, digest = line.split("\t")
+              images[name] = {"reference": f"{image}@{digest}", "digest": digest, "platform": "linux/amd64"}
+          if set(images) != {"server", "analysis-worker"}:
+              raise SystemExit("Both published OCI images must be present")
+
+          installers = []
+          for artifact_dir in sorted(path for path in installer_root.iterdir() if path.is_dir()):
+              metadata_path = artifact_dir / "test-build.json"
+              sums_path = artifact_dir / "SHA256SUMS"
+              if not metadata_path.is_file() or not sums_path.is_file():
+                  raise SystemExit(f"Missing installer metadata in {artifact_dir.name}")
+              metadata = json.loads(metadata_path.read_text())
+              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
+                  raise SystemExit(f"Installer artifact {artifact_dir.name} has a different source SHA")
+              for line in sums_path.read_text().splitlines():
+                  expected, filename = line.split("  ", 1)
+                  installer_path = artifact_dir / filename
+                  actual = hashlib.sha256(installer_path.read_bytes()).hexdigest()
+                  if actual != expected:
+                      raise SystemExit(f"Checksum mismatch for {artifact_dir.name}/{filename}")
+                  installers.append({"artifact": artifact_dir.name, "file": filename, "sha256": actual, "runner": metadata.get("runner")})
+          if len({item["artifact"] for item in installers}) != 5:
+              raise SystemExit(f"Expected installers from all five runners, got {sorted({item['artifact'] for item in installers})}")
+
+          manifest = {
+              "schema_version": 2,
+              "source_sha": os.environ["SOURCE_SHA"],
+              "workflow_run_id": int(os.environ["RUN_ID"]),
+              "workflow_run_attempt": int(os.environ["RUN_ATTEMPT"]),
+              "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
+              "installers": installers,
+              "images": images,
+          }
+          output = root / "proctoring-published/test-build.json"
+          output.write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+      - name: Publish combined test build manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: proctoring-test-build-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/proctoring-published/test-build.json
+            ${{ runner.temp }}/proctoring-installers/**/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
