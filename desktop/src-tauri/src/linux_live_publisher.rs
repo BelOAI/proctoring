@@ -1167,7 +1167,10 @@ fn set_stopped(status: &Arc<Mutex<LinuxLivePublisherStatus>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{publisher_source_list_matches, LinuxLivePublisherStatus};
+    use super::{
+        live_system_audio_track_source, live_track_source, publisher_source_list_matches,
+        LinuxLivePublisherStatus, TrackSource,
+    };
 
     fn sources(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
