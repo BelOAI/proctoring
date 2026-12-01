@@ -110,11 +110,9 @@ jobs:
           case "$BUILD_IDENTITY" in
             test)
               config_path="src-tauri/tauri.ci-test.conf.json"
-              features="--features ci-smoke"
               ;;
             release)
               config_path="src-tauri/tauri.release-unsigned.conf.json"
-              features=""
               ;;
             *)
               echo "Unsupported build identity: $BUILD_IDENTITY" >&2
@@ -122,7 +120,6 @@ jobs:
               ;;
           esac
           echo "config_path=$config_path" >> "$GITHUB_OUTPUT"
-          echo "features=$features" >> "$GITHUB_OUTPUT"
       - name: Build Linux package
         if: runner.os == 'Linux'
         shell: bash
@@ -130,30 +127,20 @@ jobs:
         env:
           BUNDLE: ${{ matrix.bundle }}
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
-          FEATURES: ${{ steps.config.outputs.features }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
-          if [[ -n "$FEATURES" ]]; then
-            npx tauri build --bundles "$BUNDLE" $FEATURES --config "$CONFIG_PATH"
-          else
-            npx tauri build --bundles "$BUNDLE" --config "$CONFIG_PATH"
-          fi
+          bash scripts/tauri-linux-build-retry.sh --bundles "$BUNDLE" --config "$CONFIG_PATH"
       - name: Build macOS DMG
         if: runner.os == 'macOS'
         shell: bash
         working-directory: desktop
         env:
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
-          FEATURES: ${{ steps.config.outputs.features }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
-          if [[ -n "$FEATURES" ]]; then
-            bash scripts/tauri-dmg-build-retry.sh --features ci-smoke --config "$CONFIG_PATH"
-          else
-            bash scripts/tauri-dmg-build-retry.sh --config "$CONFIG_PATH"
-          fi
+          bash scripts/tauri-dmg-build-retry.sh --config "$CONFIG_PATH"
       - name: Build Windows NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -163,18 +150,13 @@ jobs:
           BUILD_IDENTITY: ${{ inputs.identity }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
-          if ($env:BUILD_IDENTITY -eq 'test') {
-            npx tauri build --bundles nsis --features ci-smoke --config $env:CONFIG_PATH
-          } else {
-            npx tauri build --bundles nsis --config $env:CONFIG_PATH
-          }
+          npx tauri build --bundles nsis --config $env:CONFIG_PATH
       - name: Install and cold-start Linux package
         if: runner.os == 'Linux'
         shell: bash
         env:
           FORMAT: ${{ matrix.format }}
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_CI_DATA_DIR: ${{ runner.temp }}/proctoring-${{ inputs.identity }}-profile
         run: |
           set -euo pipefail
           package=$(find "desktop/src-tauri/target/release/bundle/${FORMAT}" -maxdepth 1 -type f \
@@ -190,7 +172,6 @@ jobs:
         shell: pwsh
         env:
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_CI_DATA_DIR: ${{ runner.temp }}/proctoring-${{ inputs.identity }}-profile
         run: |
           $installer = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           if (-not $installer) { throw 'NSIS installer not found' }
@@ -200,9 +181,6 @@ jobs:
           Start-Process $installer.FullName -ArgumentList @('/S', "/LOG=$installerLog", "/D=$installDir") -Wait
           $app = Get-ChildItem $installDir -Filter '*.exe' -Recurse | Where-Object { $_.Name -match 'Proctoring' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $app) { Get-Content $installerLog; Get-ChildItem $installDir -Recurse; throw 'Installed app executable not found' }
-          if ($env:BUILD_IDENTITY -eq 'test') {
-            New-Item -ItemType Directory -Force -Path $env:PROCTORING_CI_DATA_DIR | Out-Null
-          }
           $p = Start-Process $app -PassThru
           for ($i = 0; $i -lt 45 -and $p.MainWindowHandle -eq 0 -and -not $p.HasExited; $i++) {
             Start-Sleep -Seconds 1
@@ -217,7 +195,6 @@ jobs:
         shell: bash
         env:
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_CI_DATA_DIR: ${{ runner.temp }}/proctoring-${{ inputs.identity }}-profile
         run: |
           set -euo pipefail
           dmg=$(find desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
@@ -229,12 +206,8 @@ jobs:
           app_dest="$RUNNER_TEMP/Proctoring-$BUILD_IDENTITY.app"
           ditto "$app" "$app_dest"
           hdiutil detach "$RUNNER_TEMP/proctoring-mounted-dmg"
-          if [[ "$BUILD_IDENTITY" == "test" ]]; then
-            mkdir -p "$PROCTORING_CI_DATA_DIR"
-            launchctl setenv PROCTORING_CI_DATA_DIR "$PROCTORING_CI_DATA_DIR"
-          fi
           open "$app_dest"
-          executable=$(PlistBuddy -c 'Print :CFBundleExecutable' "$app_dest/Contents/Info.plist")
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_dest/Contents/Info.plist")
           executable_path="$app_dest/Contents/MacOS/$executable"
           for i in $(seq 1 45); do
             pid=$(pgrep -f "$executable_path" | head -n 1 || true)
@@ -244,7 +217,6 @@ jobs:
           if [[ -z "${pid:-}" ]]; then echo 'macOS app did not remain running after launch' >&2; exit 1; fi
           if [[ "$BUILD_IDENTITY" == "test" ]]; then python3 desktop/scripts/assert_smoke_profile.py; fi
           kill "$pid"
-          if [[ "$BUILD_IDENTITY" == "test" ]]; then launchctl unsetenv PROCTORING_CI_DATA_DIR; fi
       - name: Prepare checksummed installer artifact
         shell: bash
         env:

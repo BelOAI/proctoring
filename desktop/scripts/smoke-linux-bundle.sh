@@ -43,9 +43,6 @@ case "$format" in
     ;;
 esac
 
-if [[ "$check_profile" == "profile" ]]; then
-  mkdir -p "${PROCTORING_CI_DATA_DIR:?PROCTORING_CI_DATA_DIR is required}"
-fi
 export PROCTORING_SMOKE_LOG="$log_path"
 if [[ "$check_profile" == "profile" ]]; then
   export PROCTORING_CHECK_PROFILE=true

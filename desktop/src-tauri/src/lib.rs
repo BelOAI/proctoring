@@ -102,12 +102,6 @@ fn unix_time() -> Result<i64, String> {
 }
 
 fn app_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    #[cfg(feature = "ci-smoke")]
-    let dir = std::env::var_os("PROCTORING_CI_DATA_DIR")
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| app.path().app_data_dir().map_err(|e| e.to_string()))?;
-    #[cfg(not(feature = "ci-smoke"))]
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("proctoring.sqlite3"))
