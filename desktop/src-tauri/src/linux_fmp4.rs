@@ -282,8 +282,11 @@ impl Fmp4Encoder {
             Encoder::Video {
                 context, stream, ..
             } => {
-                context.send_eof().map_err(err)?;
-                drain_video(context, *stream, &mut self.output)?;
+                context
+                    .send_eof()
+                    .map_err(|error| format!("could not send video encoder EOF: {}", err(error)))?;
+                drain_video(context, *stream, &mut self.output)
+                    .map_err(|error| format!("could not drain video packets: {error}"))?;
             }
             Encoder::Audio {
                 context,
@@ -308,7 +311,8 @@ impl Fmp4Encoder {
                             &mut self.output,
                         )
                     },
-                )?;
+                )
+                .map_err(|error| format!("could not flush audio resampler: {error}"))?;
                 if let Some(n) = pending.first().map(Vec::len).filter(|n| *n > 0) {
                     let size = context.frame_size().max(1024) as usize;
                     let mut frame =
@@ -342,14 +346,23 @@ impl Fmp4Encoder {
                         }
                     }
                     frame.set_pts(Some(*pts));
-                    context.send_frame(&frame).map_err(err)?;
-                    drain_audio(context, *stream, &mut self.output)?;
+                    context.send_frame(&frame).map_err(|error| {
+                        format!("could not send padded audio frame: {}", err(error))
+                    })?;
+                    drain_audio(context, *stream, &mut self.output).map_err(|error| {
+                        format!("could not drain padded audio packets: {error}")
+                    })?;
                 }
-                context.send_eof().map_err(err)?;
-                drain_audio(context, *stream, &mut self.output)?;
+                context
+                    .send_eof()
+                    .map_err(|error| format!("could not send audio encoder EOF: {}", err(error)))?;
+                drain_audio(context, *stream, &mut self.output)
+                    .map_err(|error| format!("could not drain final audio packets: {error}"))?;
             }
         }
-        self.output.write_trailer().map_err(err)
+        self.output
+            .write_trailer()
+            .map_err(|error| format!("could not write fragmented MP4 trailer: {}", err(error)))
     }
 }
 
@@ -418,8 +431,11 @@ fn encode_complete_audio_frames(
         }
         encoded.set_pts(Some(*pts));
         *pts += frame_size as i64;
-        context.send_frame(&encoded).map_err(err)?;
-        drain_audio(context, stream, output)?;
+        context
+            .send_frame(&encoded)
+            .map_err(|error| format!("could not send complete audio frame: {}", err(error)))?;
+        drain_audio(context, stream, output)
+            .map_err(|error| format!("could not mux encoded audio packets: {error}"))?;
     }
     Ok(())
 }
@@ -439,7 +455,9 @@ fn flush_resampler(
         let mut converted =
             frame::Audio::new(output_format, MAX_RESAMPLER_FLUSH_SAMPLES, output_layout);
         converted.set_rate(output_rate);
-        resampler.flush(&mut converted).map_err(err)?;
+        resampler
+            .flush(&mut converted)
+            .map_err(|error| format!("could not flush resampler output: {}", err(error)))?;
         let samples = converted.samples();
         if samples > 0 {
             consume(&converted)?;
@@ -485,13 +503,15 @@ fn drain(
                         .ok_or("missing mux stream")?
                         .time_base(),
                 );
-                packet.write_interleaved(output).map_err(err)?;
+                packet
+                    .write_interleaved(output)
+                    .map_err(|error| format!("could not mux encoded packet: {}", err(error)))?;
             }
             Err(ffmpeg::Error::Eof)
             | Err(ffmpeg::Error::Other {
                 errno: ffmpeg::error::EAGAIN,
             }) => break,
-            Err(error) => return Err(err(error)),
+            Err(error) => return Err(format!("could not receive encoded packet: {}", err(error))),
         }
     }
     Ok(())
