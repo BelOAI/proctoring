@@ -479,7 +479,7 @@ async fn admit(
     let live_media_policy_json =
         serde_json::to_value(&live_media_policy).map_err(|_| invalid_request())?;
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let inserted: Option<Uuid> = sqlx::query_scalar("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy) VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14) ON CONFLICT(subject,admission_idempotency_key) DO NOTHING RETURNING id")
+    let inserted: Option<Uuid> = sqlx::query_scalar("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy,revision) VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14,1) ON CONFLICT(subject,admission_idempotency_key) DO NOTHING RETURNING id")
         .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
     if inserted.is_some()
         && !participant_entitlement_is_admissible(ent, chrono::Utc::now().timestamp())
