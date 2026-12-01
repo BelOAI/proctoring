@@ -122,7 +122,8 @@ def inside_compose(args: argparse.Namespace) -> int:
             "session_id": None, "collection_id": collection_id,
             "scopes": ["session:create", "session:write", "evidence:write"],
             "capture_policy_version": 1, "recording_deadline": now_s + 3600,
-            "upload_deadline": now_s + 86400, "retention_deadline": now_s + 31 * 86400,
+            "upload_deadline": now_s + 3600 + 7 * 86400,
+            "retention_deadline": now_s + 31 * 86400,
         }
         host_token = synthetic.jwt_for_session(
             key_path, kid, issuer, "proctoring-synthetic", f"synthetic:{run_id}", entitlement, now_s + 3600
@@ -137,7 +138,7 @@ def inside_compose(args: argparse.Namespace) -> int:
             "id": f"fmp4-review-{run_id}", "kind": "reviewer", "host_reference": None,
             "session_id": session_id, "collection_id": collection_id,
             "scopes": ["review:read"], "capture_policy_version": 1,
-            "recording_deadline": now_s + 3600, "upload_deadline": now_s + 86400,
+            "recording_deadline": now_s + 3600, "upload_deadline": now_s + 3600 + 7 * 86400,
             "retention_deadline": now_s + 31 * 86400,
         }
         reviewer_token = synthetic.jwt_for_session(
