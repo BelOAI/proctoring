@@ -182,8 +182,11 @@ impl Fmp4Encoder {
             let writer = MFCreateSinkWriterFromMediaSink(&sink, None)?;
             let stream = writer.AddStream(&output_type)?;
             writer.SetInputMediaType(stream, &input_type, None)?;
+            let mut codec_headers_set = update_sink_codec_headers(&writer, &sink, stream, track)?;
             writer.BeginWriting()?;
-            let codec_headers_set = update_sink_codec_headers(&writer, &sink, stream, track)?;
+            if !codec_headers_set {
+                codec_headers_set = update_sink_codec_headers(&writer, &sink, stream, track)?;
+            }
             startup_guard.0 = false;
             Ok(Self {
                 writer: Some(writer),
@@ -298,8 +301,8 @@ impl Fmp4Encoder {
 
 /// The MP4 sink needs the encoder's negotiated codec configuration, not merely
 /// the requested output type. Sink Writer exposes the actual per-stream MFT;
-/// copy its generated sequence header/configuration to the sink stream before
-/// finalization so the sample description matches the encoded payload.
+/// copy its generated sequence header/configuration to the matching sink stream
+/// before the first sample so the sample description matches encoded payload.
 fn update_sink_codec_headers(
     writer: &IMFSinkWriter,
     sink: &IMFMediaSink,
@@ -307,9 +310,14 @@ fn update_sink_codec_headers(
     track: Track,
 ) -> Result<bool, Fmp4EncoderError> {
     unsafe {
-        let (subtype, header_attribute, required) = match track {
-            Track::Video { .. } => (MFVideoFormat_H264, MF_MT_MPEG_SEQUENCE_HEADER, true),
-            Track::Audio { .. } => (MFAudioFormat_AAC, MF_MT_USER_DATA, false),
+        let (major_type, subtype, header_attribute, required) = match track {
+            Track::Video { .. } => (
+                MFMediaType_Video,
+                MFVideoFormat_H264,
+                MF_MT_MPEG_SEQUENCE_HEADER,
+                true,
+            ),
+            Track::Audio { .. } => (MFMediaType_Audio, MFAudioFormat_AAC, MF_MT_USER_DATA, false),
         };
         let writer_ex: IMFSinkWriterEx = writer.cast()?;
         let mut encoder_type = None;
@@ -344,18 +352,12 @@ fn update_sink_codec_headers(
         let mut header = vec![0; blob_size as usize];
         encoder_type.GetBlob(&header_attribute, &mut header, None)?;
 
+        let (sink_index, sink_id) = find_sink_stream(sink, major_type, subtype)?;
         #[cfg(test)]
         eprintln!(
-            "Media Foundation negotiated {:?} headers: stream={stream}, attribute={header_attribute:?}, len={}, hex={:02x?}",
-            match track {
-                Track::Video { .. } => "H.264",
-                Track::Audio { .. } => "AAC",
-            },
-            header.len(),
-            header
+            "Media Foundation stream mapping: writer stream={stream}, sink index={sink_index}, sink id={sink_id}"
         );
-
-        let sink_stream = sink.GetStreamSinkByIndex(stream)?;
+        let sink_stream = sink.GetStreamSinkById(sink_id)?;
         let handler = sink_stream.GetMediaTypeHandler()?;
         handler.SetCurrentMediaType(&encoder_type)?;
         let stored_type = handler.GetCurrentMediaType()?;
@@ -366,6 +368,27 @@ fn update_sink_codec_headers(
             return Err(Fmp4EncoderError::CodecHeadersUnavailable);
         }
         Ok(true)
+    }
+}
+
+fn find_sink_stream(
+    sink: &IMFMediaSink,
+    major_type: windows::core::GUID,
+    subtype: windows::core::GUID,
+) -> Result<(u32, u32), Fmp4EncoderError> {
+    unsafe {
+        let count = sink.GetStreamSinkCount()?;
+        for index in 0..count {
+            let stream = sink.GetStreamSinkByIndex(index)?;
+            let handler = stream.GetMediaTypeHandler()?;
+            let media_type = handler.GetCurrentMediaType()?;
+            if media_type.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(major_type)
+                && media_type.GetGUID(&MF_MT_SUBTYPE).ok() == Some(subtype)
+            {
+                return Ok((index, stream.GetIdentifier()?));
+            }
+        }
+        Err(Fmp4EncoderError::CodecHeadersUnavailable)
     }
 }
 
