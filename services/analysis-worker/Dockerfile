@@ -1,4 +1,5 @@
 FROM rust:1.100-slim-bookworm AS build
+ENV CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang cmake libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*

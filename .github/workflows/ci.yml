@@ -6,6 +6,9 @@ on:
   workflow_call:
 permissions:
   contents: read
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "60"
 concurrency:
   group: proctoring-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

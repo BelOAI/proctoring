@@ -1,4 +1,5 @@
 FROM rust:1.100-slim-bookworm AS build
+ENV CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
