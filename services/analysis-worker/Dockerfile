@@ -1,6 +1,6 @@
 FROM rust:1.100-slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev pkg-config \
+    clang cmake libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
