@@ -147,7 +147,8 @@ pub enum UploadError {
 }
 
 impl UploadError {
-    fn retryable(&self) -> bool {
+    /// Whether a later upload-queue pass may succeed without changing the request.
+    pub fn is_retryable(&self) -> bool {
         match self {
             Self::Http(_) | Self::Deadline | Self::ExpiredUploadUrl => true,
             Self::Status { status, .. } => *status == 408 || *status == 429 || *status >= 500,
@@ -160,6 +161,8 @@ impl UploadError {
 pub struct UploadReport {
     pub confirmed: Vec<Uuid>,
     pub failed: Vec<(Uuid, String)>,
+    /// Failed objects whose last error can succeed on a later queue pass.
+    pub retryable_failed: Vec<Uuid>,
     pub acknowledged_events: Option<i64>,
 }
 
@@ -219,7 +222,7 @@ pub fn sync_pending_events(
                     "server acknowledged a different event sequence".into(),
                 ));
             }
-            Err(error) if error.retryable() && attempt + 1 < attempts => {
+            Err(error) if error.is_retryable() && attempt + 1 < attempts => {
                 let delay = retry_delay(attempt, session_id);
                 if Instant::now() + delay >= deadline {
                     return Err(error);
@@ -284,10 +287,16 @@ pub fn upload_next_ready(
     };
     let mut attempt = config.clone();
     attempt.max_attempts = 1;
-    let (object_id, failure) = transfer_claimed(journal, &segment, credential, &attempt)?;
+    let (object_id, failure, retryable) =
+        transfer_claimed(journal, &segment, credential, &attempt)?;
     let mut report = UploadReport::default();
     match failure {
-        Some(message) => report.failed.push((object_id, message)),
+        Some(message) => {
+            report.failed.push((object_id, message));
+            if retryable {
+                report.retryable_failed.push(object_id);
+            }
+        }
         None => report.confirmed.push(object_id),
     }
     Ok(Some(report))
@@ -298,21 +307,22 @@ fn transfer_claimed(
     segment: &FinalizedSegment,
     credential: &str,
     config: &UploadConfig,
-) -> Result<(Uuid, Option<String>), UploadError> {
+) -> Result<(Uuid, Option<String>, bool), UploadError> {
     let id = segment.registration.object_id;
     let result = upload_with_retries(segment, credential, config).and_then(|receipt| {
         lock_journal(journal)?.confirm_upload(&receipt)?;
         Ok(())
     });
     match result {
-        Ok(()) => Ok((id, None)),
+        Ok(()) => Ok((id, None, false)),
         Err(error) => {
+            let retryable = error.is_retryable();
             let message = match error {
                 UploadError::Http(error) => error.without_url().to_string(),
                 error => error.to_string(),
             };
             lock_journal(journal)?.record_upload_failure(id, &message)?;
-            Ok((id, Some(message)))
+            Ok((id, Some(message), retryable))
         }
     }
 }
@@ -375,9 +385,14 @@ fn upload_pending_limited(
                 .collect::<Vec<_>>()
         });
         for outcome in outcomes {
-            let (object_id, failure) = outcome?;
+            let (object_id, failure, retryable) = outcome?;
             match failure {
-                Some(message) => report.failed.push((object_id, message)),
+                Some(message) => {
+                    report.failed.push((object_id, message));
+                    if retryable {
+                        report.retryable_failed.push(object_id);
+                    }
+                }
                 None => report.confirmed.push(object_id),
             }
         }
@@ -389,8 +404,8 @@ fn upload_pending_limited(
 fn join_transfer_worker(
     journal: &Mutex<Journal>,
     object_id: Uuid,
-    outcome: thread::Result<Result<(Uuid, Option<String>), UploadError>>,
-) -> Result<(Uuid, Option<String>), UploadError> {
+    outcome: thread::Result<Result<(Uuid, Option<String>, bool), UploadError>>,
+) -> Result<(Uuid, Option<String>, bool), UploadError> {
     match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -408,7 +423,7 @@ fn join_transfer_worker(
                 }
             };
             guard.record_upload_failure(object_id, &message)?;
-            Ok((object_id, Some(message)))
+            Ok((object_id, Some(message), false))
         }
     }
 }
@@ -526,7 +541,7 @@ fn complete_manifest_with_retries(
             config.request_timeout,
         ) {
             Ok(receipt) => return Ok(receipt),
-            Err(error) if error.retryable() && attempt + 1 < attempts => {
+            Err(error) if error.is_retryable() && attempt + 1 < attempts => {
                 let delay = retry_delay(attempt, session_id);
                 if Instant::now() + delay >= deadline {
                     return Err(error);
@@ -565,7 +580,7 @@ fn upload_with_retries(
         };
         match attempt_result {
             Ok(receipt) => return Ok(receipt),
-            Err(error) if error.retryable() && attempt + 1 < attempts => {
+            Err(error) if error.is_retryable() && attempt + 1 < attempts => {
                 let delay = retry_delay(attempt, segment.registration.object_id);
                 if Instant::now() + delay >= deadline {
                     return Err(error);
@@ -1116,7 +1131,7 @@ mod tests {
                 let _guard = journal.lock().unwrap();
                 panic!("simulated upload worker panic while holding journal")
             });
-            let succeeded = scope.spawn(|| Ok((sibling_id, None)));
+            let succeeded = scope.spawn(|| Ok((sibling_id, None, false)));
             (
                 join_transfer_worker(&journal, failed_id, panicked.join()).unwrap(),
                 join_transfer_worker(&journal, sibling_id, succeeded.join()).unwrap(),
@@ -1125,7 +1140,8 @@ mod tests {
 
         assert_eq!(failed.0, failed_id);
         assert_eq!(failed.1.as_deref(), Some("upload worker panicked"));
-        assert_eq!(sibling, (sibling_id, None));
+        assert_eq!(failed.2, false);
+        assert_eq!(sibling, (sibling_id, None, false));
         let guard = journal.lock().unwrap();
         let (state, error): (String, Option<String>) = guard
             .db
@@ -1950,18 +1966,21 @@ mod tests {
             upload_pending_batch(&journal, session, "session-token", &config).unwrap();
         assert!(interrupted_put.confirmed.is_empty());
         assert_eq!(interrupted_put.failed.len(), 1);
+        assert_eq!(interrupted_put.retryable_failed, vec![object]);
         retry_segment_now(&journal, object);
 
         let lost_part_response =
             upload_pending_batch(&journal, session, "session-token", &config).unwrap();
         assert!(lost_part_response.confirmed.is_empty());
         assert_eq!(lost_part_response.failed.len(), 1);
+        assert_eq!(lost_part_response.retryable_failed, vec![object]);
         retry_segment_now(&journal, object);
 
         let lost_completion_response =
             upload_pending_batch(&journal, session, "session-token", &config).unwrap();
         assert!(lost_completion_response.confirmed.is_empty());
         assert_eq!(lost_completion_response.failed.len(), 1);
+        assert_eq!(lost_completion_response.retryable_failed, vec![object]);
         retry_segment_now(&journal, object);
 
         let resumed = upload_pending_batch(&journal, session, "session-token", &config).unwrap();

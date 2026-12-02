@@ -7,8 +7,8 @@ use crate::capture::{
 };
 use md5::Md5;
 use proctoring_client_core::{
-    upload::{complete_session, upload_pending, UploadConfig},
     Journal,
+    upload::{UploadConfig, complete_session, upload_pending},
 };
 use proctoring_contracts::{
     CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest,
@@ -24,8 +24,9 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -870,17 +871,24 @@ fn run_ci_with_clock(
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
                 Err(mpsc::RecvTimeoutError::Disconnected) => true,
             };
-            let report = upload_pending(
+            let report = match upload_pending(
                 &upload_journal,
                 session_id,
                 "ci-session-token",
                 &upload_config,
-            )
-            .map_err(|error| format!("continuous uploader failed: {error}"))?;
-            if !report.failed.is_empty() {
+            ) {
+                Ok(report) => report,
+                Err(error) if error.is_retryable() => continue,
+                Err(error) => return Err(format!("continuous uploader failed: {error}")),
+            };
+            let permanent_failures = report
+                .failed
+                .iter()
+                .filter(|(object_id, _)| !report.retryable_failed.contains(object_id))
+                .collect::<Vec<_>>();
+            if !permanent_failures.is_empty() {
                 return Err(format!(
-                    "continuous uploader failed objects: {:?}",
-                    report.failed
+                    "continuous uploader failed objects permanently: {permanent_failures:?}"
                 ));
             }
             if !report.confirmed.is_empty() {
@@ -1170,9 +1178,16 @@ fn run_ci_with_clock(
         }
 
         // The bounded uploader runs independently while capture advances.
-        wake_tx
-            .send(false)
-            .map_err(|error| format!("wake continuous uploader: {error}"))?;
+        if let Err(error) = wake_tx.send(false) {
+            let worker_exit = match uploader.join() {
+                Ok(Ok(())) => "uploader exited before receiving the capture wake".to_owned(),
+                Ok(Err(worker_error)) => worker_error,
+                Err(_) => "continuous uploader panicked before receiving the capture wake".into(),
+            };
+            return Err(format!(
+                "wake continuous uploader: {error}; uploader exit: {worker_exit}"
+            ));
+        }
         if window_clock.is_zero() && upload_confirmed.load(Ordering::SeqCst) < 2 {
             let confirm_deadline = std::time::Instant::now() + Duration::from_secs(15);
             while upload_confirmed.load(Ordering::SeqCst) < 2
@@ -2122,7 +2137,11 @@ fn read_request(
 }
 
 fn write_response(stream: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
     stream.write_all(body)
 }
 
@@ -2262,13 +2281,15 @@ mod tests {
                 .count(),
             21
         );
-        assert!(long_records
-            .iter()
-            .filter_map(|record| match record {
-                VirtualRecord::SourceData { data } => Some(data.frame().timestamp_ns),
-                _ => None,
-            })
-            .all(|at| at <= 65_000_000_000));
+        assert!(
+            long_records
+                .iter()
+                .filter_map(|record| match record {
+                    VirtualRecord::SourceData { data } => Some(data.frame().timestamp_ns),
+                    _ => None,
+                })
+                .all(|at| at <= 65_000_000_000)
+        );
     }
 
     #[test]
@@ -2300,14 +2321,18 @@ mod tests {
                     .contains("deterministic virtual source disappearance")
         }));
         assert_eq!(report.first_storage_confirmation_seconds_by_source.len(), 7);
-        assert!(report
-            .first_storage_confirmation_seconds_by_source
-            .values()
-            .all(|seconds| *seconds <= 60.0));
-        assert!(report
-            .segments
-            .iter()
-            .all(|segment| segment.media_source == "virtual_source" && segment.decode_verified));
+        assert!(
+            report
+                .first_storage_confirmation_seconds_by_source
+                .values()
+                .all(|seconds| *seconds <= 60.0)
+        );
+        assert!(
+            report
+                .segments
+                .iter()
+                .all(|segment| segment.media_source == "virtual_source" && segment.decode_verified)
+        );
         assert_eq!(
             report.stage_status.get("media_decode").map(String::as_str),
             Some("complete")
@@ -2334,19 +2359,23 @@ mod tests {
             );
         }
         assert_eq!(scenarios.get("lost_server_response"), Some(&"executed"));
-        assert!(report
-            .failure_scenarios
-            .iter()
-            .find(|scenario| scenario.scenario == "lost_server_response")
-            .is_some_and(|scenario| scenario.evidence.contains("dropped its response")));
-        assert!(report
-            .failure_scenarios
-            .iter()
-            .find(|scenario| scenario.scenario == "interrupted_put_multipart")
-            .is_some_and(|scenario| {
-                scenario.status == "executed"
-                    && scenario.evidence.contains("first part PUT")
-                    && scenario.evidence.contains("production queue retried")
-            }));
+        assert!(
+            report
+                .failure_scenarios
+                .iter()
+                .find(|scenario| scenario.scenario == "lost_server_response")
+                .is_some_and(|scenario| scenario.evidence.contains("dropped its response"))
+        );
+        assert!(
+            report
+                .failure_scenarios
+                .iter()
+                .find(|scenario| scenario.scenario == "interrupted_put_multipart")
+                .is_some_and(|scenario| {
+                    scenario.status == "executed"
+                        && scenario.evidence.contains("first part PUT")
+                        && scenario.evidence.contains("production queue retried")
+                })
+        );
     }
 }
