@@ -457,8 +457,8 @@ fn encode_audio(inputs: &[Input<'_>], path: &Path, base_timestamp_ns: u64) -> Re
             _ => None,
         })
         .ok_or("virtual audio source contains no PCM")?;
-    let mut encoder = Fmp4Encoder::audio(path, OUTPUT_AUDIO_RATE, 96_000)
-        .map_err(|error| error.to_string())?;
+    let mut encoder =
+        Fmp4Encoder::audio(path, OUTPUT_AUDIO_RATE, 96_000).map_err(|error| error.to_string())?;
     for input in inputs {
         let Input::Audio {
             timestamp_ns,
@@ -528,8 +528,8 @@ fn resample_stereo_pcm(
     let mut output = Vec::with_capacity(output_bytes);
     for output_frame in 0..output_frames {
         // Deterministic nearest-neighbor conversion is sufficient for synthetic CI audio.
-        let source_frame = (output_frame as u128 * u128::from(input_rate)
-            / u128::from(output_rate)) as usize;
+        let source_frame =
+            (output_frame as u128 * u128::from(input_rate) / u128::from(output_rate)) as usize;
         let source_offset = source_frame.min(input_frames - 1) * 4;
         output.extend_from_slice(&stereo[source_offset..source_offset + 4]);
     }
@@ -592,7 +592,10 @@ mod tests {
             .chunks_exact(4)
             .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
             .collect::<Vec<_>>();
-        assert_eq!(samples, vec![100, 100, 100, -200, -200, -200, 300, 300, 300]);
+        assert_eq!(
+            samples,
+            vec![100, 100, 100, -200, -200, -200, 300, 300, 300]
+        );
     }
 
     #[test]
