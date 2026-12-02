@@ -131,7 +131,7 @@ fn source_kind_name(kind: SourceKind) -> &'static str {
         SourceKind::Camera => "camera",
         SourceKind::Display => "display",
         SourceKind::Microphone => "microphone",
-        SourceKind::SystemAudio => "systemAudio",
+        SourceKind::SystemAudio => "system_audio",
     }
 }
 
@@ -441,5 +441,10 @@ mod tests {
     fn rejects_interval_over_fmp4_profile_bound() {
         assert!(validate_interval(Duration::from_secs(31)).is_err());
         assert!(validate_interval(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn reports_system_audio_kind_in_capture_contract_spelling() {
+        assert_eq!(source_kind_name(SourceKind::SystemAudio), "system_audio");
     }
 }
