@@ -7,8 +7,8 @@ use crate::capture::{
 };
 use md5::Md5;
 use proctoring_client_core::{
+    upload::{complete_session, upload_pending, UploadConfig},
     Journal,
-    upload::{UploadConfig, complete_session, upload_pending},
 };
 use proctoring_contracts::{
     CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest,
@@ -24,9 +24,8 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -2281,15 +2280,13 @@ mod tests {
                 .count(),
             21
         );
-        assert!(
-            long_records
-                .iter()
-                .filter_map(|record| match record {
-                    VirtualRecord::SourceData { data } => Some(data.frame().timestamp_ns),
-                    _ => None,
-                })
-                .all(|at| at <= 65_000_000_000)
-        );
+        assert!(long_records
+            .iter()
+            .filter_map(|record| match record {
+                VirtualRecord::SourceData { data } => Some(data.frame().timestamp_ns),
+                _ => None,
+            })
+            .all(|at| at <= 65_000_000_000));
     }
 
     #[test]
@@ -2321,18 +2318,14 @@ mod tests {
                     .contains("deterministic virtual source disappearance")
         }));
         assert_eq!(report.first_storage_confirmation_seconds_by_source.len(), 7);
-        assert!(
-            report
-                .first_storage_confirmation_seconds_by_source
-                .values()
-                .all(|seconds| *seconds <= 60.0)
-        );
-        assert!(
-            report
-                .segments
-                .iter()
-                .all(|segment| segment.media_source == "virtual_source" && segment.decode_verified)
-        );
+        assert!(report
+            .first_storage_confirmation_seconds_by_source
+            .values()
+            .all(|seconds| *seconds <= 60.0));
+        assert!(report
+            .segments
+            .iter()
+            .all(|segment| segment.media_source == "virtual_source" && segment.decode_verified));
         assert_eq!(
             report.stage_status.get("media_decode").map(String::as_str),
             Some("complete")
@@ -2359,23 +2352,19 @@ mod tests {
             );
         }
         assert_eq!(scenarios.get("lost_server_response"), Some(&"executed"));
-        assert!(
-            report
-                .failure_scenarios
-                .iter()
-                .find(|scenario| scenario.scenario == "lost_server_response")
-                .is_some_and(|scenario| scenario.evidence.contains("dropped its response"))
-        );
-        assert!(
-            report
-                .failure_scenarios
-                .iter()
-                .find(|scenario| scenario.scenario == "interrupted_put_multipart")
-                .is_some_and(|scenario| {
-                    scenario.status == "executed"
-                        && scenario.evidence.contains("first part PUT")
-                        && scenario.evidence.contains("production queue retried")
-                })
-        );
+        assert!(report
+            .failure_scenarios
+            .iter()
+            .find(|scenario| scenario.scenario == "lost_server_response")
+            .is_some_and(|scenario| scenario.evidence.contains("dropped its response")));
+        assert!(report
+            .failure_scenarios
+            .iter()
+            .find(|scenario| scenario.scenario == "interrupted_put_multipart")
+            .is_some_and(|scenario| {
+                scenario.status == "executed"
+                    && scenario.evidence.contains("first part PUT")
+                    && scenario.evidence.contains("production queue retried")
+            }));
     }
 }
