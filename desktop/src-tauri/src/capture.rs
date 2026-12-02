@@ -68,7 +68,7 @@ pub enum SourceKind {
     SystemAudio,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CapturedFrame {
     /// Monotonic timestamp in nanoseconds from the session clock.
     pub timestamp_ns: u64,
@@ -76,7 +76,28 @@ pub struct CapturedFrame {
     pub payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+/// One bounded unit from a capture backend. `next_event` returns at most one
+/// event and must never wait for a device, worker thread, or queue slot.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "eventType", rename_all = "camelCase")]
+pub enum CaptureEvent {
+    VideoFrame {
+        frame: CapturedFrame,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    AudioSamples {
+        timestamp_ns: u64,
+        source_id: String,
+        sample_rate_hz: u32,
+        channels: u16,
+        pcm_i16: Vec<i16>,
+    },
+    Coverage(CoverageEvent),
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub enum CoverageEvent {
     SourceStarted {
         source_id: String,
@@ -113,8 +134,11 @@ pub enum CaptureError {
 /// Implemented by platform-specific ScreenCaptureKit/AVFoundation,
 /// Windows Graphics Capture/WASAPI, or PipeWire/X11 modules.
 ///
-/// Implementations should expose bounded frame delivery in production; this
-/// trait is the engine boundary, not a promise that every platform exists yet.
+/// `next_event` is a nonblocking poll that returns one event or `None` when no
+/// event is currently available. Implementations must bound queued event count
+/// and per-event payload size, report overflow as coverage gaps, and never
+/// silently discard source coverage. This is the engine boundary, not a
+/// promise that every platform exists yet.
 pub trait CaptureBackend: Send {
     fn enumerate_sources(&mut self) -> Result<Vec<SourceDescriptor>, CaptureError>;
     fn start(
@@ -122,5 +146,6 @@ pub trait CaptureBackend: Send {
         source_ids: &[String],
         common_clock_origin_ns: u64,
     ) -> Result<(), CaptureError>;
+    fn next_event(&mut self) -> Result<Option<CaptureEvent>, CaptureError>;
     fn stop(&mut self) -> Result<(), CaptureError>;
 }

@@ -1,5 +1,10 @@
 # Qualification matrix
 
+Release artifacts record `qualification_scope: virtualized-ci-only`. Hosted
+runner installer smoke starts and CI checks establish build and packaging
+evidence only. They do not qualify physical-device capture, signing,
+notarization, production parity, or operational readiness.
+
 The repository baseline is an implementation starting point, not evidence of
 production readiness. Mark a gate `qualified` only with a dated run, artifact
 version, environment and retained report. Never infer archive capacity from

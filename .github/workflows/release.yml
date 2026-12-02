@@ -60,6 +60,10 @@ jobs:
         with:
           version: v3.17.3
 
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
@@ -212,12 +216,11 @@ jobs:
               "desktop-release-windows-nsis-x64",
               "desktop-release-macos-dmg-arm64",
           }
-          optional = {"desktop-release-macos-dmg-x64"}
           found = {path.name for path in root.iterdir() if path.is_dir()}
-          if not expected <= found or found - (expected | optional):
+          if found != expected:
               raise SystemExit(
                   f"Missing required desktop installers {sorted(expected - found)}; "
-                  f"unexpected artifacts {sorted(found - (expected | optional))}"
+                  f"unexpected artifacts {sorted(found - expected)}"
               )
           for artifact in sorted(found):
               folder = root / artifact
@@ -228,23 +231,39 @@ jobs:
               metadata = json.loads(metadata_path.read_text())
               if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
                   raise SystemExit(f"{artifact} was built from a different source SHA")
+              if metadata.get("build_type") != "release":
+                  raise SystemExit(f"{artifact} is not a release installer")
               matches = []
-              for line in sums_path.read_text().splitlines():
+              checksum_lines = sums_path.read_text().splitlines()
+              if len(checksum_lines) != 1:
+                  raise SystemExit(f"{artifact} must contain exactly one installer")
+              for line in checksum_lines:
                   expected_hash, filename = line.split("  ", 1)
                   source = folder / filename
                   if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
                       raise SystemExit(f"Checksum mismatch for {artifact}/{filename}")
+                  if metadata.get("file") != filename or metadata.get("sha256") != expected_hash:
+                      raise SystemExit(f"{artifact} build metadata does not match its installer")
                   safe_artifact = re.sub(r"[^a-zA-Z0-9.-]+", "-", artifact)
                   target_name = f"{safe_artifact}-{source.name}"
                   target = dist / target_name
                   shutil.copy2(source, target)
                   actual = hashlib.sha256(target.read_bytes()).hexdigest()
-                  matches.append({"artifact": artifact, "file": target_name, "sha256": actual})
+                  matches.append({
+                      "artifact": artifact,
+                      "file": target_name,
+                      "sha256": actual,
+                      "source_sha": metadata["source_sha"],
+                      "runner": metadata["runner"],
+                      "format": metadata["format"],
+                  })
               (dist / f"build-{safe_artifact}.json").write_text(
                       json.dumps(metadata, indent=2) + "\n"
                   )
               packages.extend(matches)
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
+          if len(packages) != 6 or {item["source_sha"] for item in packages} != {os.environ["SOURCE_SHA"]}:
+              raise SystemExit("Release must contain exactly six installers from the tagged source SHA")
           PY
 
       - name: Log in to GHCR
@@ -376,6 +395,44 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Verify anonymous pulls by immutable digest
+        env:
+          OWNER: ${{ steps.version.outputs.owner }}
+          SERVER_DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM_DIGEST: ${{ steps.platform_image.outputs.digest }}
+          WORKER_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${OWNER,,}"
+          [[ "$SERVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$PLATFORM_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$WORKER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$CHART_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          anonymous_docker="$RUNNER_TEMP/anonymous-docker-config"
+          mkdir -p "$anonymous_docker"
+          printf '{}\n' > "$anonymous_docker/config.json"
+          for image in \
+            "proctoring-server@$SERVER_DIGEST" \
+            "proctoring-platform-entitlements@$PLATFORM_DIGEST" \
+            "proctoring-analysis-worker@$WORKER_DIGEST"; do
+            DOCKER_CONFIG="$anonymous_docker" docker pull "ghcr.io/$owner/$image"
+          done
+          anonymous_registry="$RUNNER_TEMP/anonymous-oras-config.json"
+          printf '{}\n' > "$anonymous_registry"
+          chart_dir="$RUNNER_TEMP/anonymous-chart-pull"
+          mkdir -p "$chart_dir"
+          oras --registry-config "$anonymous_registry" pull \
+            --output "$chart_dir" \
+            "ghcr.io/$owner/charts/proctoring@$CHART_DIGEST"
+          chart_archive=$(find "$chart_dir" -maxdepth 1 -type f -name 'proctoring-*.tgz' -print -quit)
+          test -n "$chart_archive" || {
+            echo "Anonymous OCI chart pull did not return a Helm chart archive" >&2
+            exit 1
+          }
+          helm show chart "$chart_archive" >/dev/null
+
       - name: Write compatibility and build manifests
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -402,6 +459,7 @@ jobs:
           image = f"ghcr.io/{owner}/proctoring-server"
           compatibility = {
               "version": version,
+              "qualification_scope": "virtualized-ci-only",
               "api": "/v1",
               "openapi": "openapi.yaml",
               "server": {"version": version, "image": image, "digest": digest},
@@ -443,6 +501,7 @@ jobs:
               },
               "desktop": {
                   "status": "unsigned-installers",
+                  "qualification_scope": "virtualized-ci-only",
                   "packaged_client": True,
                   "signed": False,
                   "updater_feed_published": False,
@@ -464,14 +523,19 @@ jobs:
           build = {
               "version": version,
               "source_commit": os.environ["GITHUB_SHA"],
+              "qualification_scope": "virtualized-ci-only",
               "container_image": image,
+              "container_source_commit": os.environ["GITHUB_SHA"],
               "container_digest": digest,
               "platform_entitlements_image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
+              "platform_entitlements_source_commit": os.environ["GITHUB_SHA"],
               "platform_entitlements_digest": platform_digest,
               "analysis_worker_image": f"ghcr.io/{owner}/proctoring-analysis-worker",
+              "analysis_worker_source_commit": os.environ["GITHUB_SHA"],
               "analysis_worker_digest": worker_digest,
               "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
               "chart_digest": chart_digest,
+              "chart_pull_by_digest": f"oci://ghcr.io/{owner}/charts/proctoring@{chart_digest}",
               "desktop_toolkit": {
                   "artifact": desktop_toolkit.name,
                   "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),

@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Run the desktop virtual-source CI command and validate its evidence report.
+
+The client command is intentionally supplied by CI. Until the desktop client
+provides the virtual-source qualification executable, this harness emits a
+machine-readable blocking report instead of substituting fixtures or mocks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def junit_report(path: Path, *, result: str, message: str, elapsed: float) -> None:
+    suite = ET.Element("testsuite", {
+        "name": "virtual-source-client-qualification",
+        "tests": "1",
+        "failures": "1" if result != "pass" else "0",
+        "errors": "0",
+        "time": f"{elapsed:.3f}",
+    })
+    case = ET.SubElement(suite, "testcase", {
+        "classname": "virtual_source_client",
+        "name": "virtual_source_capture_receipts_and_manifest",
+        "time": f"{elapsed:.3f}",
+    })
+    if result != "pass":
+        failure = ET.SubElement(case, "failure", {"message": message, "type": "QualificationBlocked"})
+        failure.text = message
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def write_report(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def validate_client_report(report: object, requested_duration: int, requested_interval: int, source_sha: str) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(report, dict):
+        return ["client report root must be a JSON object"]
+    if report.get("schema_version") != 1:
+        errors.append("client report schema_version must be 1")
+    if report.get("qualification_scope") != "virtualized-ci-only":
+        errors.append("qualification_scope must be virtualized-ci-only")
+    if report.get("status") != "passed":
+        errors.append("client run status is not passed")
+    if source_sha and report.get("source_sha") != source_sha:
+        errors.append("client report source_sha does not match this CI commit")
+    if type(report.get("duration_seconds")) is not int or report["duration_seconds"] < requested_duration:
+        errors.append(f"observed capture was shorter than {requested_duration} seconds")
+    interval = report.get("segment_interval_seconds")
+    if type(interval) is not int or interval <= 0 or interval > requested_interval:
+        errors.append("sampling_interval_seconds must be positive and meet the requested cadence")
+    sources = report.get("source_records")
+    if not isinstance(sources, list) or not sources:
+        errors.append("client report must include observed virtual source records")
+    elif any(not isinstance(source, dict) or source.get("kind") not in {"display", "camera", "microphone", "system_audio"} for source in sources):
+        errors.append("client report includes a missing or non-virtual source record")
+    elif any(source.get("status") != "sampled" for source in sources):
+        errors.append("one or more virtual sources were not sampled")
+    segments = report.get("segments")
+    if not isinstance(segments, list):
+        errors.append("segment list is missing")
+        segments = []
+    elif len(segments) < 2:
+        errors.append("at least two distinct segments are required before capture stop")
+    segment_ids: set[str] = set()
+    segment_by_id: dict[str, dict] = {}
+    for segment in segments:
+        if not isinstance(segment, dict):
+            errors.append("segments must be JSON objects")
+            continue
+        object_id = segment.get("object_id")
+        if not isinstance(object_id, str) or not object_id or object_id in segment_ids:
+            errors.append("segment object IDs must be non-empty and distinct")
+            continue
+        segment_ids.add(object_id)
+        segment_by_id[object_id] = segment
+        if segment.get("ftyp_moov_moof_mdat_verified") is not True:
+            errors.append(f"segment {object_id} did not pass fMP4 structure validation")
+        if segment.get("decode_verified") is not True:
+            errors.append(f"segment {object_id} did not pass media decode validation")
+        if segment.get("media_source") != "virtual_source":
+            errors.append(f"segment {object_id} was not generated from virtual source samples")
+    if len(segment_ids) < 2:
+        errors.append("at least two distinct segment object IDs are required")
+    receipts = report.get("receipts")
+    receipt_ids: set[str] = set()
+    if not isinstance(receipts, list):
+        errors.append("storage receipts are missing")
+    else:
+        for receipt in receipts:
+            if not isinstance(receipt, dict):
+                errors.append("receipts must be JSON objects")
+                continue
+            object_id = receipt.get("object_id")
+            segment = segment_by_id.get(object_id)
+            if not segment or receipt.get("status") not in {"verified", "confirmed"}:
+                errors.append("receipt is not confirmed for a reported segment")
+                continue
+            if receipt.get("sha256") != segment.get("sha256") or receipt.get("size_bytes") != segment.get("size_bytes"):
+                errors.append(f"receipt checksum/size does not match segment {object_id}")
+                continue
+            if type(receipt.get("confirmed_at")) is not int:
+                errors.append(f"receipt for segment {object_id} has no confirmation time")
+                continue
+            receipt_ids.add(object_id)
+    if len(receipt_ids) < 2:
+        errors.append("at least two distinct segment receipts must be confirmed before stop")
+    manifest = report.get("manifest")
+    if not isinstance(manifest, dict):
+        errors.append("manifest report is missing")
+    else:
+        object_ids = manifest.get("object_ids")
+        if not isinstance(object_ids, list) or set(object_ids) != segment_ids:
+            errors.append("manifest object set does not match reported segments")
+        if manifest.get("status") not in {"complete", "completed_by_local_api_fixture"} or not manifest.get("sha256"):
+            errors.append("manifest is not complete or has no SHA-256")
+    playback = report.get("playback")
+    if not isinstance(playback, dict) or playback.get("status") != "complete" or type(playback.get("seeks")) is not int or playback["seeks"] < 1:
+        errors.append("playback seek validation was not completed")
+    coverage = report.get("coverage_events")
+    if not isinstance(coverage, list) or not coverage:
+        errors.append("coverage events are missing")
+    injected = report.get("injected_failures")
+    if not isinstance(injected, list) or not injected:
+        errors.append("no injected source failure was exercised")
+    stages = report.get("stage_status")
+    required_stages = {"virtual_capture", "journal_sqlite", "source_derived_media", "fmp4_structural_validation_api_fixture", "media_decode", "evidence_upload_api_fixture", "manifest_api_fixture", "playback_seek", "failure_injection"}
+    if not isinstance(stages, dict):
+        errors.append("stage_status map is missing")
+    else:
+        missing = sorted(name for name in required_stages if stages.get(name) != "complete")
+        if missing:
+            errors.append("required stages not complete: " + ", ".join(missing))
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("pull-request", "nightly"), required=True)
+    parser.add_argument("--command", default=os.environ.get("PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND", ""))
+    parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--source-sha", default=os.environ.get("GITHUB_SHA", ""))
+    parser.add_argument("--source-scope", default="virtualized-ci-only")
+    args = parser.parse_args()
+
+    duration = 30 if args.profile == "pull-request" else 300
+    interval = 5 if args.profile == "pull-request" else 30
+    json_path = args.report_dir / "virtual-source-qualification.json"
+    junit_path = args.report_dir / "virtual-source-qualification.junit.xml"
+    command = shlex.split(args.command)
+    report = {
+        "schema_version": 1,
+        "profile": args.profile,
+        "qualification_scope": args.source_scope,
+        "requested_duration_seconds": duration,
+        "requested_sampling_interval_seconds": interval,
+        "source_sha": args.source_sha,
+        "duration_seconds": 0,
+        "segment_interval_seconds": interval,
+        "result": "fail",
+        "source_records": [],
+        "segments": [],
+        "receipts": [],
+        "manifest": {"status": "not_attempted", "object_ids": [], "sha256": ""},
+        "playback": {"status": "not_attempted", "seeks": 0, "gaps": 0},
+        "stage_status": {},
+        "failures": [],
+    }
+    reason = ""
+    elapsed = 0.0
+    if not command:
+        reason = "desktop virtual-source client command is not configured; no client API or harness is present"
+    else:
+        # The client owns the real capture and must return its observed report.
+        # Any nonzero exit is a hard qualification failure; stdout is never
+        # treated as a substitute for a report file.
+        try:
+            started = time.monotonic()
+            completed = subprocess.run(
+                command + [
+                    "--duration-seconds", str(duration),
+                    "--interval-seconds", str(interval),
+                    "--source-scope", args.source_scope,
+                    "--source-sha", args.source_sha,
+                    "--json-report", str(json_path),
+                    "--junit-report", str(junit_path),
+                ], check=False, text=True, capture_output=True,
+            )
+            elapsed = time.monotonic() - started
+            report["wall_clock_duration_seconds"] = round(elapsed, 3)
+            if not json_path.is_file():
+                reason = "desktop virtual-source client did not write the required JSON report"
+                if completed.returncode != 0:
+                    reason += f" (client exit status {completed.returncode})"
+            else:
+                try:
+                    client_report = json.loads(json_path.read_text(encoding="utf-8"))
+                    errors = validate_client_report(client_report, duration, interval, args.source_sha)
+                except (OSError, json.JSONDecodeError) as exc:
+                    errors = [f"cannot read client JSON report: {type(exc).__name__}"]
+                    client_report = None
+                if isinstance(client_report, dict):
+                    report = client_report
+                if completed.returncode != 0:
+                    errors.insert(0, f"desktop virtual-source client exited with status {completed.returncode}")
+                if elapsed < duration:
+                    errors.insert(0, f"client wall-clock runtime was shorter than {duration} seconds")
+                if errors:
+                    reason = "; ".join(errors)
+                else:
+                    report["profile"] = args.profile
+                    report["requested_duration_seconds"] = duration
+                    report["requested_sampling_interval_seconds"] = interval
+                    report["wall_clock_duration_seconds"] = round(elapsed, 3)
+                    report["result"] = "pass"
+        except OSError as exc:
+            reason = f"cannot start desktop virtual-source client: {exc}"
+
+    if reason:
+        report["result"] = "fail"
+        failures = report.setdefault("failures", [])
+        if reason not in failures:
+            failures.append(reason)
+        write_report(json_path, report)
+    junit_report(junit_path, result=report.get("result", "fail"), message=reason or "", elapsed=elapsed)
+    if reason:
+        print(f"virtual-source qualification blocked: {reason}", file=sys.stderr)
+        return 1
+    print(f"virtual-source qualification passed ({args.profile}, {duration}s, {interval}s cadence)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -177,13 +177,6 @@ jobs:
       runner: macos-15
     permissions:
       contents: read
-  desktop-macos-intel:
-    uses: ./.github/workflows/desktop-macos.yml
-    with:
-      runner: macos-15-intel
-      optional: true
-    permissions:
-      contents: read
   desktop-toolkit-bundle:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
@@ -354,6 +347,65 @@ jobs:
     uses: ./.github/workflows/fmp4-linux-e2e.yml
     permissions:
       contents: read
+  virtual-source-client:
+    name: Virtual-source client check (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Windows x64
+            runner: windows-latest
+          - target: macOS ARM
+            runner: macos-15
+          - target: Linux x64
+            runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux desktop and media dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          if [[ -d /usr/lib/llvm-18/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          elif [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
+      - name: Run short virtual-source client qualification
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml --features ci-virtual-capture --bin proctoring-virtual-capture --
+        run: >-
+          python3 scripts/tests/virtual_source_qualification.py
+          --profile pull-request
+          --source-sha "$GITHUB_SHA"
+          --report-dir "$RUNNER_TEMP/virtual-source-qualification"
+      - name: Retain virtual-source JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-pr-${{ matrix.runner }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/virtual-source-qualification/*
+          if-no-files-found: error
+          retention-days: 14
   proctoring-ci:
     name: proctoring-ci
     if: always()
@@ -369,6 +421,7 @@ jobs:
       - chart-k8s-smoke
       - desktop-installers
       - fmp4-linux-e2e
+      - virtual-source-client
     runs-on: ubuntu-latest
     steps:
       - name: Require every platform and integration job to pass
@@ -499,14 +552,11 @@ jobs:
               "desktop-test-windows-nsis-x64",
               "desktop-test-macos-dmg-arm64",
           }
-          optional_artifacts = {"desktop-test-macos-dmg-x64"}
           observed_artifacts = {item["artifact"] for item in installers}
-          if not expected_artifacts <= observed_artifacts or observed_artifacts - (expected_artifacts | optional_artifacts):
+          if expected_artifacts != observed_artifacts:
               missing = sorted(expected_artifacts - observed_artifacts)
-              unexpected = sorted(observed_artifacts - (expected_artifacts | optional_artifacts))
+              unexpected = sorted(observed_artifacts - expected_artifacts)
               raise SystemExit(f"Missing required package artifacts {missing}; unexpected artifacts {unexpected}")
-          if "desktop-test-macos-dmg-x64" not in observed_artifacts:
-              print("Warning: optional macOS Intel DMG was unavailable; continuing with Apple Silicon release package.")
 
           manifest = {
               "schema_version": 2,

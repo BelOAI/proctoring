@@ -65,8 +65,9 @@ missing inference as a gaze estimate.
 
 Enabling native inference requires all of these deliverables:
 
-1. Extend the pinned upstream build to Windows x64, macOS Intel, and Linux
-   x64/glibc 2.35+; qualify the existing Linux x86_64 and macOS arm64 recipe.
+1. Extend the pinned upstream build to Windows x64 and Linux x64/glibc 2.35+;
+   qualify the existing Linux x86_64 and Apple Silicon macOS recipe. Intel
+   macOS is outside the supported client matrix.
    Record toolchains, transitive libraries, licenses, runtime hashes, and ABI
    versions in the release manifest.
 2. Approve and package the exact Face Landmarker task artifact with verified

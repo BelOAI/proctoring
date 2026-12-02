@@ -22,6 +22,14 @@ swift-rs = { version = "1.0.9", features = ["build"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Explicit opt-in used only by CI unit tests. The backend module is additionally
+# cfg(test)-gated, so enabling this feature cannot put virtual capture in an app.
+ci-virtual-capture = []
+
+[[bin]]
+name = "proctoring-virtual-capture"
+path = "src/bin/proctoring-virtual-capture.rs"
+required-features = ["ci-virtual-capture"]
 
 [dependencies]
 proctoring-client-core = { path = "../../crates/client-core" }
