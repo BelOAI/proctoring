@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-import unittest
-from subprocess import CompletedProcess
-from unittest.mock import patch
 from io import StringIO
-from virtual_source_qualification import emit_child_diagnostics, sanitize_child_output, validate_client_report
+from subprocess import CompletedProcess
+import unittest
+from unittest.mock import patch
+from virtual_source_qualification import (
+    REQUIRED_FAILURE_SCENARIOS,
+    emit_child_diagnostics,
+    sanitize_child_output,
+    validate_client_report,
+)
 
 
 def valid_report() -> dict:
@@ -44,7 +49,10 @@ def valid_report() -> dict:
         "segments": [dict(item, media_source="virtual_source") for item in segments],
         "playback": {"status": "complete", "seeks": 2, "gaps": 1},
         "coverage_events": [{"type": "source_interrupted"}, {"type": "source_recovered"}],
-        "injected_failures": ["display interruption"],
+        "failure_scenarios": [
+            {"scenario": scenario, "status": "executed", "evidence": f"observed {scenario}"}
+            for scenario in REQUIRED_FAILURE_SCENARIOS
+        ],
         "stage_status": stages,
     }
 
@@ -80,6 +88,37 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         errors = validate_client_report(report, 300, 30, "a" * 40)
         self.assertTrue(any("non-virtual" in error for error in errors))
         self.assertTrue(any("decode validation" in error for error in errors))
+
+    def test_rejects_missing_duplicate_and_deferred_failure_scenarios(self):
+        for mutate in (
+            lambda scenarios: scenarios.pop(),
+            lambda scenarios: scenarios.append(dict(scenarios[0])),
+            lambda scenarios: scenarios[0].update(status="deferred"),
+        ):
+            report = valid_report()
+            mutate(report["failure_scenarios"])
+            errors = validate_client_report(report, 300, 30, "a" * 40)
+            self.assertTrue(any("failure scenario" in error or "failure_injection" in error for error in errors))
+
+    def test_requires_failure_scenario_evidence_and_exact_ids(self):
+        report = valid_report()
+        report["failure_scenarios"][0]["evidence"] = "  "
+        report["failure_scenarios"].append(
+            {"scenario": "unplanned", "status": "executed", "evidence": "extra"}
+        )
+        errors = validate_client_report(report, 300, 30, "a" * 40)
+        self.assertTrue(any("has no evidence" in error for error in errors))
+        self.assertTrue(any("unexpected failure scenarios" in error for error in errors))
+
+    def test_validates_per_source_confirmation_times_when_reported(self):
+        report = valid_report()
+        report["first_storage_confirmation_seconds_by_source"] = {"display:ci": 61}
+        errors = validate_client_report(report, 300, 30, "a" * 40)
+        self.assertTrue(any("display:ci" in error and "60 seconds" in error for error in errors))
+
+        report["first_storage_confirmation_seconds_by_source"] = {"other:source": 3.5}
+        errors = validate_client_report(report, 300, 30, "a" * 40)
+        self.assertTrue(any("do not match active sources" in error for error in errors))
 
     def test_sanitizes_and_bounds_child_diagnostics(self):
         with patch.dict("os.environ", {"CI_API_TOKEN": "ci-secret-value"}):

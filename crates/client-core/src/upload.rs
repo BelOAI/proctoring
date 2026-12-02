@@ -1791,6 +1791,191 @@ mod tests {
     }
 
     #[test]
+    fn multipart_uploader_resumes_interrupted_parts_and_lost_completion_without_duplicates() {
+        use std::collections::BTreeMap;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let media = vec![7_u8; PART_BYTES as usize + 1];
+        let sha256 = hex::encode(Sha256::digest(&media));
+        let media_size = media.len() as u64;
+        let receipt = EvidenceReceipt {
+            object_id: object,
+            state: EvidenceState::Verified,
+            size_bytes: media_size,
+            sha256: sha256.clone(),
+            integrity_verification:
+                proctoring_contracts::EvidenceIntegrityVerification::multipart_part_md5_etag(
+                    "part-md5-composite-2",
+                ),
+            verified_at: Some(1),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        };
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let server = thread::spawn(move || {
+            let mut stored_parts: BTreeMap<i32, (i64, String)> = BTreeMap::new();
+            let mut put_attempts = HashMap::<i32, usize>::new();
+            let mut multipart_starts = 0;
+            let mut completion_requests = 0;
+            let mut committed_objects = 0;
+            let mut partial_put_body_bytes = None;
+            let mut remote_completed = false;
+
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, mut body_bytes, content_length) =
+                    read_test_request_headers(&mut stream);
+                let first_line = headers.lines().next().unwrap_or_default().to_owned();
+
+                if first_line.starts_with("PUT /put/1 ")
+                    && put_attempts.get(&1).copied().unwrap_or_default() == 0
+                {
+                    put_attempts.insert(1, 1);
+                    body_bytes =
+                        read_test_body_until(&mut stream, body_bytes, content_length, 64 * 1024);
+                    assert!(body_bytes.len() > 0 && body_bytes.len() < content_length);
+                    partial_put_body_bytes = Some((body_bytes.len(), content_length));
+                    // Drop the connection before the complete first part arrives.
+                    continue;
+                }
+
+                body_bytes = read_test_body(&mut stream, body_bytes, content_length);
+                let body = String::from_utf8_lossy(&body_bytes);
+
+                if first_line.starts_with("POST ") && first_line.ends_with("/evidence HTTP/1.1") {
+                    let response = format!(
+                        "{{\"object_id\":\"{object}\",\"state\":\"uploading\",\"required_headers\":{{}}}}"
+                    );
+                    write_json_test_response(&mut stream, &response);
+                } else if first_line.starts_with("POST ")
+                    && first_line.ends_with("/multipart HTTP/1.1")
+                {
+                    multipart_starts += 1;
+                    let state = if remote_completed {
+                        "completed"
+                    } else {
+                        "active"
+                    };
+                    let response = multipart_test_status(object, state, &stored_parts);
+                    write_json_test_response(&mut stream, &response);
+                } else if first_line.starts_with("GET ")
+                    && first_line.ends_with("/multipart HTTP/1.1")
+                {
+                    let response = multipart_test_status(object, "active", &stored_parts);
+                    write_json_test_response(&mut stream, &response);
+                } else if first_line.ends_with("/multipart/parts HTTP/1.1") {
+                    let request_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let part_number = request_json["part_number"].as_i64().unwrap() as i32;
+                    let size_bytes = if part_number == 1 {
+                        PART_BYTES as i64
+                    } else {
+                        (media_size - PART_BYTES) as i64
+                    };
+                    let response = format!(
+                        "{{\"object_id\":\"{object}\",\"part_number\":{part_number},\"size_bytes\":{size_bytes},\"upload_url\":\"http://{address}/put/{part_number}\",\"expires_at\":9999999999,\"required_headers\":{{}}}}"
+                    );
+                    write_json_test_response(&mut stream, &response);
+                } else if first_line.starts_with("PUT /put/1 ") {
+                    let attempt = put_attempts.entry(1).or_default();
+                    *attempt += 1;
+                    assert_eq!(*attempt, 2);
+                    assert_eq!(body_bytes.len(), PART_BYTES as usize);
+                    let etag = hex::encode(Md5::digest(&body_bytes));
+                    stored_parts.insert(1, (body_bytes.len() as i64, etag));
+                    write_storage_test_response(&mut stream);
+                } else if first_line.starts_with("PUT /put/2 ") {
+                    let attempt = put_attempts.entry(2).or_default();
+                    *attempt += 1;
+                    assert_eq!(*attempt, 1);
+                    assert_eq!(body_bytes.len(), (media_size - PART_BYTES) as usize);
+                    let etag = hex::encode(Md5::digest(&body_bytes));
+                    stored_parts.insert(2, (body_bytes.len() as i64, etag));
+                    // Model storage persisting the full part while its success response is lost.
+                } else if first_line.ends_with("/multipart/complete HTTP/1.1") {
+                    completion_requests += 1;
+                    assert_eq!(stored_parts.len(), 2);
+                    if !remote_completed {
+                        remote_completed = true;
+                        committed_objects += 1;
+                        // The server has one durable object, but the response is interrupted.
+                    } else {
+                        write_json_test_response(&mut stream, &receipt_json);
+                        break;
+                    }
+                } else {
+                    panic!("unexpected multipart fixture request: {first_line}");
+                }
+                // Connections dropped without a response simulate lost/partial transfers.
+            }
+
+            assert_eq!(multipart_starts, 4);
+            assert_eq!(put_attempts.get(&1), Some(&2));
+            assert_eq!(put_attempts.get(&2), Some(&1));
+            assert_eq!(completion_requests, 2);
+            assert_eq!(committed_objects, 1);
+            assert!(stored_parts.contains_key(&1) && stored_parts.contains_key(&2));
+            partial_put_body_bytes.expect("the initial part PUT was interrupted");
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("proctoring-multipart-resume-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal =
+            Journal::open_with_media_root(dir.join("journal.sqlite"), dir.join("media")).unwrap();
+        journal
+            .admit(session, 2_000_000_000, 2_100_000_000)
+            .unwrap();
+        journal
+            .finalize_segment(
+                session,
+                object,
+                "display:1",
+                0,
+                1,
+                1001,
+                "application/octet-stream",
+                std::io::Cursor::new(media),
+            )
+            .unwrap();
+        let journal = Mutex::new(journal);
+        let mut config = UploadConfig::new(format!("http://{address}/v1"));
+        config.request_timeout = Duration::from_secs(5);
+        config.operation_timeout = Duration::from_secs(20);
+        config.max_attempts = 1;
+
+        let interrupted_put =
+            upload_pending_batch(&journal, session, "session-token", &config).unwrap();
+        assert!(interrupted_put.confirmed.is_empty());
+        assert_eq!(interrupted_put.failed.len(), 1);
+        retry_segment_now(&journal, object);
+
+        let lost_part_response =
+            upload_pending_batch(&journal, session, "session-token", &config).unwrap();
+        assert!(lost_part_response.confirmed.is_empty());
+        assert_eq!(lost_part_response.failed.len(), 1);
+        retry_segment_now(&journal, object);
+
+        let lost_completion_response =
+            upload_pending_batch(&journal, session, "session-token", &config).unwrap();
+        assert!(lost_completion_response.confirmed.is_empty());
+        assert_eq!(lost_completion_response.failed.len(), 1);
+        retry_segment_now(&journal, object);
+
+        let resumed = upload_pending_batch(&journal, session, "session-token", &config).unwrap();
+        assert_eq!(resumed.confirmed, vec![object]);
+        assert!(resumed.failed.is_empty());
+        let guard = journal.lock().unwrap();
+        assert_eq!(guard.segment_receipt(object).unwrap().state, "confirmed");
+        assert_eq!(guard.pending_uploads(session).unwrap().len(), 0);
+        drop(guard);
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn manifest_retry_recovers_a_lost_first_response_with_the_same_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1920,5 +2105,117 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn read_test_request_headers(stream: &mut TcpStream) -> (String, Vec<u8>, usize) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            assert_ne!(read, 0, "client closed before sending HTTP headers");
+            bytes.extend_from_slice(&chunk[..read]);
+            let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let body = bytes[header_end + 4..].to_vec();
+            return (headers, body, content_length);
+        }
+    }
+
+    fn read_test_body_until(
+        stream: &mut TcpStream,
+        mut body: Vec<u8>,
+        expected: usize,
+        minimum: usize,
+    ) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut chunk = [0_u8; 4096];
+        while body.len() < minimum && body.len() < expected {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        body
+    }
+
+    fn read_test_body(stream: &mut TcpStream, mut body: Vec<u8>, expected: usize) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut chunk = [0_u8; 64 * 1024];
+        while body.len() < expected {
+            let read = stream.read(&mut chunk).unwrap();
+            assert_ne!(
+                read, 0,
+                "client closed before the complete HTTP body arrived"
+            );
+            body.extend_from_slice(&chunk[..read]);
+        }
+        assert_eq!(body.len(), expected);
+        body
+    }
+
+    fn multipart_test_status(
+        object: Uuid,
+        state: &str,
+        parts: &std::collections::BTreeMap<i32, (i64, String)>,
+    ) -> String {
+        let parts = parts
+            .iter()
+            .map(|(number, (size, etag))| {
+                format!("{{\"part_number\":{number},\"size_bytes\":{size},\"etag\":\"{etag}\"}}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"object_id\":\"{object}\",\"state\":\"{state}\",\"part_size_bytes\":{PART_BYTES},\"expected_parts\":2,\"parts\":[{parts}]}}"
+        )
+    }
+
+    fn write_json_test_response(stream: &mut TcpStream, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    }
+
+    fn write_storage_test_response(stream: &mut TcpStream) {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    }
+
+    fn retry_segment_now(journal: &Mutex<Journal>, object: Uuid) {
+        journal
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE local_segments SET upload_retry_at=unixepoch()-1 WHERE object_id=?1",
+                [object.to_string()],
+            )
+            .unwrap();
     }
 }

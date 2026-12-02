@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -33,6 +34,17 @@ KNOWN_TOKEN = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})\b"
 )
 JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+REQUIRED_FAILURE_SCENARIOS = (
+    "permission_denial",
+    "source_disappearing",
+    "sleep_resume",
+    "disk_pressure",
+    "crash_before_finalize",
+    "crash_after_finalize",
+    "interrupted_put_multipart",
+    "lost_server_response",
+    "corrupt_segment",
+)
 
 
 def sanitize_child_output(output: str) -> str:
@@ -59,6 +71,46 @@ def emit_child_diagnostics(completed: subprocess.CompletedProcess[str]) -> None:
                 file=sys.stderr,
             )
             print(excerpt, file=sys.stderr)
+
+
+def validate_failure_scenarios(value: object) -> tuple[list[str], bool]:
+    if not isinstance(value, list):
+        return ["failure_scenarios must be a list of scenario evidence objects"], False
+
+    errors: list[str] = []
+    seen: set[str] = set()
+    by_id: dict[str, dict] = {}
+    for scenario in value:
+        if not isinstance(scenario, dict):
+            errors.append("failure_scenarios entries must be JSON objects")
+            continue
+        scenario_id = scenario.get("scenario")
+        if not isinstance(scenario_id, str) or not scenario_id:
+            errors.append("failure scenario IDs must be non-empty strings")
+            continue
+        if scenario_id in seen:
+            errors.append(f"duplicate failure scenario ID: {scenario_id}")
+            continue
+        seen.add(scenario_id)
+        by_id[scenario_id] = scenario
+
+    required = set(REQUIRED_FAILURE_SCENARIOS)
+    missing = sorted(required - seen)
+    unexpected = sorted(seen - required)
+    if missing:
+        errors.append("missing required failure scenarios: " + ", ".join(missing))
+    if unexpected:
+        errors.append("unexpected failure scenarios: " + ", ".join(unexpected))
+    for scenario_id in REQUIRED_FAILURE_SCENARIOS:
+        scenario = by_id.get(scenario_id)
+        if scenario is None:
+            continue
+        if scenario.get("status") != "executed":
+            errors.append(f"failure scenario {scenario_id} was not executed")
+        evidence = scenario.get("evidence")
+        if not isinstance(evidence, str) or not evidence.strip():
+            errors.append(f"failure scenario {scenario_id} has no evidence")
+    return errors, not errors
 
 
 def junit_report(path: Path, *, result: str, message: str, elapsed: float) -> None:
@@ -113,6 +165,27 @@ def validate_client_report(report: object, requested_duration: int, requested_in
         errors.append("client report includes a missing or non-virtual source record")
     elif any(source.get("status") != "sampled" for source in sources):
         errors.append("one or more virtual sources were not sampled")
+    # Current Rust reports expose only the run-wide earliest confirmation.
+    # Per-source timing becomes enforceable when they add
+    # `first_storage_confirmation_seconds_by_source: {source_id: seconds}`.
+    source_confirmation_times = report.get("first_storage_confirmation_seconds_by_source")
+    if source_confirmation_times is not None:
+        active_source_ids = {
+            source.get("source_id")
+            for source in sources
+            if isinstance(source, dict) and isinstance(source.get("source_id"), str)
+        } if isinstance(sources, list) else set()
+        if not isinstance(source_confirmation_times, dict):
+            errors.append("first_storage_confirmation_seconds_by_source must be an object")
+        else:
+            timed_source_ids = set(source_confirmation_times)
+            if timed_source_ids != active_source_ids:
+                errors.append("per-source storage confirmation IDs do not match active sources")
+            for source_id in sorted(active_source_ids & timed_source_ids):
+                seconds = source_confirmation_times[source_id]
+                if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                        or not math.isfinite(seconds) or seconds < 0 or seconds > 60):
+                    errors.append(f"source {source_id} was not storage-confirmed within 60 seconds")
     segments = report.get("segments")
     if not isinstance(segments, list):
         errors.append("segment list is missing")
@@ -166,7 +239,8 @@ def validate_client_report(report: object, requested_duration: int, requested_in
     if type(confirmed_before_stop) is not int or confirmed_before_stop < 2:
         errors.append("client did not report two storage-confirmed objects before capture stop")
     first_confirmation = report.get("first_storage_confirmation_seconds")
-    if not isinstance(first_confirmation, (int, float)) or first_confirmation < 0 or first_confirmation > 60:
+    if (not isinstance(first_confirmation, (int, float)) or isinstance(first_confirmation, bool)
+            or not math.isfinite(first_confirmation) or first_confirmation < 0 or first_confirmation > 60):
         errors.append("first storage confirmation was not reported within 60 seconds")
     manifest = report.get("manifest")
     if not isinstance(manifest, dict):
@@ -183,14 +257,17 @@ def validate_client_report(report: object, requested_duration: int, requested_in
     coverage = report.get("coverage_events")
     if not isinstance(coverage, list) or not coverage:
         errors.append("coverage events are missing")
-    injected = report.get("injected_failures")
-    if not isinstance(injected, list) or not injected:
-        errors.append("no injected source failure was exercised")
+    scenario_errors, failure_scenarios_complete = validate_failure_scenarios(
+        report.get("failure_scenarios")
+    )
+    errors.extend(scenario_errors)
     stages = report.get("stage_status")
     required_stages = {"virtual_capture", "journal_sqlite", "source_derived_media", "fmp4_structural_validation_api_fixture", "media_decode", "evidence_upload_api_fixture", "manifest_api_fixture", "playback_seek", "failure_injection"}
     if not isinstance(stages, dict):
         errors.append("stage_status map is missing")
     else:
+        if stages.get("failure_injection") == "complete" and not failure_scenarios_complete:
+            errors.append("failure_injection cannot be complete without all required executed scenarios and evidence")
         missing = sorted(name for name in required_stages if stages.get(name) != "complete")
         if missing:
             errors.append("required stages not complete: " + ", ".join(missing))
