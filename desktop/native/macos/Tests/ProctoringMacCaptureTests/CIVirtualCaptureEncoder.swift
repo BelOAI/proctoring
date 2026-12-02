@@ -149,7 +149,25 @@ public enum CIVirtualCaptureEncoder {
         recorder.stop()
         guard !lastTimestampBySource.isEmpty else { throw FixtureError.noSamples }
 
-        let finalized = events.snapshot().compactMap { event -> FinalizedCaptureSegment? in
+        let eventSnapshot = events.snapshot()
+        let coverageGaps = eventSnapshot.compactMap { event -> String? in
+            if case .coverageGap(let gap) = event {
+                return "\(gap.sourceID) [\(gap.startedAtMs), \(gap.endedAtMs)]: \(gap.reason)"
+            }
+            return nil
+        }
+        guard coverageGaps.isEmpty else {
+            throw FixtureError.unexpectedCoverageGaps(coverageGaps.joined(separator: "; "))
+        }
+        let sourceFailures = eventSnapshot.compactMap { event -> String? in
+            if case .sourceFailure(let sourceID, let reason, _) = event { return "\(sourceID): \(reason)" }
+            return nil
+        }
+        guard sourceFailures.isEmpty else {
+            throw FixtureError.encodingFailed(sourceFailures.joined(separator: "; "))
+        }
+
+        let finalized = eventSnapshot.compactMap { event -> FinalizedCaptureSegment? in
             if case .finalized(let segment) = event { return segment }
             return nil
         }.sorted {
@@ -195,6 +213,7 @@ public enum CIVirtualCaptureEncoder {
     private enum FixtureError: Error, LocalizedError {
         case noSamples
         case nonMonotonicSource(sourceID: String, previousNanoseconds: UInt64, currentNanoseconds: UInt64)
+        case unexpectedCoverageGaps(String)
         case encodingFailed(String)
 
         var errorDescription: String? {
@@ -202,6 +221,7 @@ public enum CIVirtualCaptureEncoder {
             case .noSamples: return "virtual capture fixture has no input samples"
             case .nonMonotonicSource(let sourceID, let previous, let current):
                 return "virtual capture fixture timestamps are out of order for \(sourceID): \(current) follows \(previous)"
+            case .unexpectedCoverageGaps(let gaps): return "virtual capture fixture contains unexpected coverage gaps: \(gaps)"
             case .encodingFailed(let reason): return "virtual capture fixture encoding failed: \(reason)"
             }
         }

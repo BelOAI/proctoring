@@ -383,7 +383,7 @@ final class SegmentRecorderTests: XCTestCase {
                         }
                         // Feed all video sources at the same 30fps ticks, then
                         // wait once so AVAssetWriter can drain its inputs.
-                        Thread.sleep(forTimeInterval: 1.0 / 30.0)
+                        Thread.sleep(forTimeInterval: 1.0 / 30.0 + 0.005)
                     }
                 }
                 for sourceID in ["microphone:synthetic", "systemAudio:synthetic"] {
@@ -625,11 +625,16 @@ final class SegmentRecorderTests: XCTestCase {
         var firstPresentation: CMTime?
         var decodedEnd = CMTime.invalid
         var previousPresentation: CMTime?
+        var maximumPresentationGap = CMTime.zero
         while let sample = output.copyNextSampleBuffer() {
             decodedCount += 1
             let presentation = CMSampleBufferGetPresentationTimeStamp(sample)
             if firstPresentation == nil { firstPresentation = presentation }
-            if previousPresentation != nil { decodedEnd = presentation }
+            if let previousPresentation {
+                let gap = CMTimeSubtract(presentation, previousPresentation)
+                maximumPresentationGap = CMTimeMaximum(maximumPresentationGap, gap)
+                decodedEnd = presentation
+            }
             let duration = CMSampleBufferGetDuration(sample)
             if duration.isNumeric && duration.seconds > 0 {
                 decodedEnd = CMTimeAdd(presentation, duration)
@@ -640,6 +645,11 @@ final class SegmentRecorderTests: XCTestCase {
         XCTAssertGreaterThan(decodedCount, 0)
         if let expectedVideoFrames {
             XCTAssertEqual(decodedCount, expectedVideoFrames, "\(url.lastPathComponent) should retain the 30fps frame cadence")
+            XCTAssertLessThanOrEqual(
+                maximumPresentationGap.seconds,
+                1.5 / 30.0,
+                "\(url.lastPathComponent) must not contain a multi-frame video gap"
+            )
             if let previousPresentation {
                 decodedEnd = CMTimeAdd(previousPresentation, CMTime(value: 1, timescale: 30))
             }

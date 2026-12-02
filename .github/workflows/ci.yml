@@ -391,12 +391,53 @@ jobs:
           fi
       - name: Run Swift virtual-capture fixture
         if: matrix.target == 'macOS ARM'
+        shell: bash
         env:
           PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
           PROCTORING_VIRTUAL_DURATION_SECONDS: "30"
           PROCTORING_VIRTUAL_SEGMENT_SECONDS: "5"
           PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
-        run: swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest
+        run: |
+          set -euo pipefail
+          report_dir="$RUNNER_TEMP/virtual-source-swift-report"
+          mkdir -p "$report_dir"
+          log_path="$report_dir/xctest.log"
+          set +e
+          swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest >"$log_path" 2>&1
+          test_status=$?
+          set -e
+          python3 - "$report_dir" "$test_status" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+
+          report_dir = pathlib.Path(sys.argv[1])
+          status = int(sys.argv[2])
+          log_text = (report_dir / "xctest.log").read_text(errors="replace")
+          result = {
+              "schemaVersion": 1,
+              "name": "macOS virtual capture Swift fixture",
+              "status": "passed" if status == 0 else "failed",
+              "exitCode": status,
+              "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
+              "logFile": "xctest.log",
+              "failureSummary": "\n".join(log_text.splitlines()[-80:]) if status else None,
+          }
+          (report_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+
+          failures = 0 if status == 0 else 1
+          suite = ET.Element("testsuite", name="macOS virtual capture Swift fixture", tests="1", failures=str(failures), errors="0")
+          case = ET.SubElement(suite, "testcase", classname="ProctoringMacCaptureTests.SegmentRecorderTests", name="testCIVirtualCaptureFixtureWritesStableFMP4Manifest")
+          if status:
+              failure = ET.SubElement(case, "failure", message=f"swift test exited with status {status}", type="XCTestFailure")
+              failure.text = "\n".join(log_text.splitlines()[-80:])
+          ET.indent(suite)
+          ET.ElementTree(suite).write(report_dir / "junit.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          cat "$log_path"
+          exit "$test_status"
       - name: Run short virtual-source client qualification
         shell: bash
         env:
@@ -414,7 +455,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: virtual-source-swift-pr-${{ github.run_id }}
-          path: ${{ runner.temp }}/proctoring-virtual-media/**
+          path: |
+            ${{ runner.temp }}/proctoring-virtual-media/**
+            ${{ runner.temp }}/virtual-source-swift-report/**
           if-no-files-found: warn
           retention-days: 14
       - name: Retain virtual-source JSON and JUnit reports
@@ -422,8 +465,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: virtual-source-pr-${{ matrix.runner }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/virtual-source-qualification/*
-          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/virtual-source-swift-report/*
+            ${{ runner.temp }}/virtual-source-qualification/*
+          if-no-files-found: warn
           retention-days: 14
   proctoring-ci:
     name: proctoring-ci
