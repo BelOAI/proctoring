@@ -18,8 +18,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import livekit.rtc as rtc
-
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -65,6 +63,9 @@ async def exercise_livekit(api: str, session_id: str, credential: str,
         await asyncio.sleep(0.25)
     else:
         raise RuntimeError("virtual capture did not activate the session before the live-view lease")
+    # The desktop runner orchestrates Compose; its test container owns the SDK.
+    import livekit.rtc as rtc
+
     base = f"{api}/v1/sessions/{session_id}/live-view"
     viewer_id, publisher_id = str(uuid.uuid4()), str(uuid.uuid4())
     viewer = checked(f"{base}/leases", "POST", reviewer_token,
