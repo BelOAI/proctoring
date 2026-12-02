@@ -199,7 +199,7 @@ fn input_timestamp(input: &Input<'_>) -> u64 {
 }
 
 fn decode_track(path: &Path, kind: TrackKind) -> Result<u64, String> {
-    let mut input = ffmpeg::format::input(path)
+    let mut input = ffmpeg::format::input(&path)
         .map_err(|error| format!("could not open encoded fMP4 for decode validation: {error}"))?;
     let media_type = match kind {
         TrackKind::Video => ffmpeg::media::Type::Video,

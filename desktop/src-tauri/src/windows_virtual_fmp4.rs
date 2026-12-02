@@ -264,7 +264,8 @@ impl SourceReader {
         };
         if status < 0 {
             if !sample.is_null() {
-                release_unknown(sample);
+                // SAFETY: ReadSample returned an owned COM sample pointer.
+                unsafe { release_unknown(sample) };
             }
             return Err(format!(
                 "Media Foundation SourceReader failed while decoding: 0x{:08x}",
@@ -273,7 +274,8 @@ impl SourceReader {
         }
         if flags & MF_SOURCE_READERF_ERROR != 0 {
             if !sample.is_null() {
-                release_unknown(sample);
+                // SAFETY: ReadSample returned an owned COM sample pointer.
+                unsafe { release_unknown(sample) };
             }
             return Err("Media Foundation SourceReader reported a decode error flag".into());
         }
@@ -284,16 +286,22 @@ impl SourceReader {
 impl Drop for SourceReader {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            release_unknown(self.0);
+            // SAFETY: this object owns the valid source-reader interface until drop.
+            unsafe { release_unknown(self.0) };
         }
     }
 }
 
+/// # Safety
+/// `interface` must be a live COM interface pointer with a standard IUnknown vtable.
 unsafe fn release_unknown(interface: *mut c_void) {
     type Release = unsafe extern "system" fn(*mut c_void) -> u32;
-    let vtable = *(interface as *mut *mut *mut c_void);
-    let release: Release = std::mem::transmute(*vtable.add(2));
-    release(interface);
+    // SAFETY: the caller guarantees a live COM interface; IUnknown::Release is slot 2.
+    unsafe {
+        let vtable = *(interface as *mut *mut *mut c_void);
+        let release: Release = std::mem::transmute(*vtable.add(2));
+        release(interface);
+    }
 }
 
 fn decode_with_media_foundation(path: &Path) -> Result<u64, String> {
@@ -306,6 +314,7 @@ fn decode_with_media_foundation(path: &Path) -> Result<u64, String> {
         let (flags, sample) = reader.read_sample()?;
         if !sample.is_null() {
             decoded = decoded.saturating_add(1);
+            // SAFETY: ReadSample returned an owned COM sample pointer.
             unsafe { release_unknown(sample) };
         }
         reached_end = flags & MF_SOURCE_READERF_ENDOFSTREAM != 0;
