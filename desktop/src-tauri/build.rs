@@ -30,5 +30,15 @@ fn main() {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = target_os;
-    tauri_build::build()
+    let capabilities_pattern =
+        if std::env::var_os("CARGO_FEATURE_CI_INSTALLED_QUALIFICATION").is_some() {
+            "./capabilities/{default,ci-wdio}.json"
+        } else {
+            "./capabilities/default.json"
+        };
+    println!("cargo:rerun-if-changed=capabilities");
+    tauri_build::try_build(
+        tauri_build::Attributes::new().capabilities_path_pattern(capabilities_pattern),
+    )
+    .expect("failed to build Tauri application metadata");
 }

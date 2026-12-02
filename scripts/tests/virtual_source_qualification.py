@@ -316,13 +316,32 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("pull-request", "nightly"), required=True)
     parser.add_argument("--command", default=os.environ.get("PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND", ""))
-    parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--report-dir", type=Path)
+    parser.add_argument(
+        "--validate-report",
+        type=Path,
+        help="validate an already-produced client report instead of launching a client command",
+    )
     parser.add_argument("--source-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--source-scope", default="virtualized-ci-only")
     args = parser.parse_args()
 
     duration = 30 if args.profile == "pull-request" else 300
     interval = 5 if args.profile == "pull-request" else 30
+    if args.validate_report:
+        try:
+            client_report = json.loads(args.validate_report.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"virtual-source report validation failed: cannot read client JSON report ({type(exc).__name__})", file=sys.stderr)
+            return 1
+        errors = validate_client_report(client_report, duration, interval, args.source_sha)
+        if errors:
+            print("virtual-source report validation failed: " + "; ".join(errors), file=sys.stderr)
+            return 1
+        print(f"virtual-source client report passed ({args.profile}, {duration}s, {interval}s cadence)")
+        return 0
+    if args.report_dir is None:
+        parser.error("--report-dir is required unless --validate-report is provided")
     json_path = args.report_dir / "virtual-source-qualification.json"
     junit_path = args.report_dir / "virtual-source-qualification.junit.xml"
     command = shlex.split(args.command)

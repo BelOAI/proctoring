@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -549,6 +550,11 @@ jobs:
             ${{ runner.temp }}/virtual-source-qualification/*
           if-no-files-found: warn
           retention-days: 14
+  installed-tauri-e2e:
+    uses: ./.github/workflows/installed-tauri-e2e.yml
+    with:
+      profile: short
+
   extended-qualification:
     if: github.event_name == 'workflow_dispatch' && inputs.extended
     uses: ./.github/workflows/virtual-source-nightly.yml
@@ -592,6 +598,7 @@ jobs:
       - chart-k8s-smoke
       - desktop-installers
       - installer-artifact-check
+      - installed-tauri-e2e
       - fmp4-linux-e2e
       - virtual-source-client
       - virtual-source-client-macos

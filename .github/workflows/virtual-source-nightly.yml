@@ -10,6 +10,14 @@ permissions:
   contents: read
 
 jobs:
+  installed-tauri-e2e:
+    uses: ./.github/workflows/installed-tauri-e2e.yml
+    with:
+      profile: extended
+
+  live-view-e2e:
+    uses: ./.github/workflows/live-view-linux-e2e.yml
+
   virtual-source-nightly:
     name: Virtual-source 5-minute run (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
@@ -30,6 +38,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build the desktop frontend before compiling the Tauri crate
+        working-directory: desktop
+        run: npm ci && npm run build
       - name: Install Linux desktop and media dependencies
         if: matrix.runner == 'ubuntu-22.04'
         shell: bash

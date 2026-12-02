@@ -6,7 +6,12 @@ mod linux_virtual_fmp4;
 pub mod virtual_capture;
 #[cfg(all(feature = "ci-virtual-capture", target_os = "windows"))]
 mod windows_virtual_fmp4;
-#[cfg(all(feature = "ci-virtual-capture", not(debug_assertions), not(test)))]
+#[cfg(all(
+    feature = "ci-virtual-capture",
+    not(feature = "ci-installed-qualification"),
+    not(debug_assertions),
+    not(test)
+))]
 compile_error!("ci-virtual-capture is disabled in optimized app builds");
 #[cfg(target_os = "linux")]
 mod linux_capture;
@@ -48,6 +53,25 @@ use std::{
 use tauri::{Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
 use uuid::Uuid;
+
+#[cfg(feature = "ci-installed-qualification")]
+#[tauri::command]
+async fn ci_run_virtual_qualification(
+    duration_seconds: u64,
+    interval_seconds: u64,
+    source_sha: String,
+) -> Result<virtual_capture::CiReport, String> {
+    tokio::task::spawn_blocking(move || {
+        virtual_capture::run_ci(
+            duration_seconds,
+            interval_seconds,
+            "virtualized-ci-only",
+            &source_sha,
+        )
+    })
+    .await
+    .map_err(|error| format!("virtual qualification task failed: {error}"))?
+}
 
 pub(crate) struct DesktopState {
     pub(crate) journal: Arc<Mutex<Journal>>,
@@ -256,60 +280,64 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
-            let mut db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
-                .map_err(std::io::Error::other)?;
-            let upload_wakeup = Arc::new(tokio::sync::Notify::new());
-            let notifier = Arc::clone(&upload_wakeup);
-            db.set_segment_ready_callback(move || {
-                notifier.notify_waiters();
-                notifier.notify_one();
-            });
-            app.manage(DesktopState {
-                journal: Arc::new(Mutex::new(db)),
-                upload_wakeup,
-                upload_gate: Arc::new(tokio::sync::Semaphore::new(2)),
-            });
-            app.manage(auth::AuthorizationState::default());
-            app.manage(live_publisher::LivePublisherState::default());
-            auth::start_background_sync(app.handle().clone());
-            #[cfg(target_os = "macos")]
-            {
-                let evidence_root = app
-                    .path()
-                    .app_data_dir()
-                    .map_err(std::io::Error::other)?
-                    .join("evidence");
-                let journal = Arc::clone(&app.state::<DesktopState>().journal);
-                let capture = macos_capture_runtime::MacCaptureState::new(journal, evidence_root)
-                    .map_err(std::io::Error::other)?;
-                app.manage(capture);
-                app.manage(macos_live_publisher::MacLivePublisherState::default());
-            }
-            #[cfg(target_os = "windows")]
-            app.manage(windows_capture::WindowsCaptureState::default());
-            #[cfg(target_os = "windows")]
-            app.manage(windows_live_publisher::WindowsLivePublisherState::default());
-            #[cfg(target_os = "linux")]
-            app.manage(linux_capture::LinuxCaptureState::default());
-            #[cfg(target_os = "linux")]
-            app.manage(linux_live_publisher::LinuxLivePublisherState::default());
-            #[cfg(any(target_os = "linux", all(debug_assertions, target_os = "windows")))]
-            app.deep_link().register_all()?;
-            if let Some(urls) = app.deep_link().get_current()? {
-                for value in &urls {
-                    process_deep_link(app.handle(), value);
-                }
-            }
-            let handle = app.handle().clone();
-            app.deep_link().on_open_url(move |event| {
-                for value in event.urls() {
-                    process_deep_link(&handle, &value);
-                }
-            });
-            Ok(())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(feature = "ci-installed-qualification")]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
+    let builder = builder.setup(|app| {
+        let mut db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
+            .map_err(std::io::Error::other)?;
+        let upload_wakeup = Arc::new(tokio::sync::Notify::new());
+        let notifier = Arc::clone(&upload_wakeup);
+        db.set_segment_ready_callback(move || {
+            notifier.notify_waiters();
+            notifier.notify_one();
         });
+        app.manage(DesktopState {
+            journal: Arc::new(Mutex::new(db)),
+            upload_wakeup,
+            upload_gate: Arc::new(tokio::sync::Semaphore::new(2)),
+        });
+        app.manage(auth::AuthorizationState::default());
+        app.manage(live_publisher::LivePublisherState::default());
+        auth::start_background_sync(app.handle().clone());
+        #[cfg(target_os = "macos")]
+        {
+            let evidence_root = app
+                .path()
+                .app_data_dir()
+                .map_err(std::io::Error::other)?
+                .join("evidence");
+            let journal = Arc::clone(&app.state::<DesktopState>().journal);
+            let capture = macos_capture_runtime::MacCaptureState::new(journal, evidence_root)
+                .map_err(std::io::Error::other)?;
+            app.manage(capture);
+            app.manage(macos_live_publisher::MacLivePublisherState::default());
+        }
+        #[cfg(target_os = "windows")]
+        app.manage(windows_capture::WindowsCaptureState::default());
+        #[cfg(target_os = "windows")]
+        app.manage(windows_live_publisher::WindowsLivePublisherState::default());
+        #[cfg(target_os = "linux")]
+        app.manage(linux_capture::LinuxCaptureState::default());
+        #[cfg(target_os = "linux")]
+        app.manage(linux_live_publisher::LinuxLivePublisherState::default());
+        #[cfg(any(target_os = "linux", all(debug_assertions, target_os = "windows")))]
+        app.deep_link().register_all()?;
+        if let Some(urls) = app.deep_link().get_current()? {
+            for value in &urls {
+                process_deep_link(app.handle(), value);
+            }
+        }
+        let handle = app.handle().clone();
+        app.deep_link().on_open_url(move |event| {
+            for value in event.urls() {
+                process_deep_link(&handle, &value);
+            }
+        });
+        Ok(())
+    });
     #[cfg(target_os = "windows")]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
@@ -338,7 +366,9 @@ pub fn run() {
         windows_capture::windows_gaze_calibration_close,
         windows_live_publisher::windows_live_publisher_status,
         windows_live_publisher::windows_live_publisher_start,
-        windows_live_publisher::windows_live_publisher_stop
+        windows_live_publisher::windows_live_publisher_stop,
+        #[cfg(feature = "ci-installed-qualification")]
+        ci_run_virtual_qualification
     ]);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let app = builder.invoke_handler(tauri::generate_handler![
@@ -387,7 +417,9 @@ pub fn run() {
         linux_capture::linux_end_raw_capture,
         linux_live_publisher::linux_live_publisher_status,
         linux_live_publisher::linux_live_publisher_start,
-        linux_live_publisher::linux_live_publisher_stop
+        linux_live_publisher::linux_live_publisher_stop,
+        #[cfg(feature = "ci-installed-qualification")]
+        ci_run_virtual_qualification
     ]);
     #[cfg(target_os = "macos")]
     let app = builder.invoke_handler(tauri::generate_handler![
@@ -414,7 +446,9 @@ pub fn run() {
         macos_capture_runtime::mac_gaze_calibration_close,
         macos_live_publisher::mac_live_publisher_status,
         macos_live_publisher::mac_live_publisher_start,
-        macos_live_publisher::mac_live_publisher_stop
+        macos_live_publisher::mac_live_publisher_stop,
+        #[cfg(feature = "ci-installed-qualification")]
+        ci_run_virtual_qualification
     ]);
     app.run(tauri::generate_context!())
         .expect("run proctoring desktop");
