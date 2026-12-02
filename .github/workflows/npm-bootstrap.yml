@@ -1,0 +1,147 @@
+name: Bootstrap first public npm SDKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: First SDK version to publish before its Git tag
+        required: true
+        type: string
+        default: 0.1.0
+
+permissions:
+  contents: read
+  checks: read
+  packages: write
+
+concurrency:
+  group: npm-bootstrap-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@beloai'
+
+      - name: Require the same SHA to pass proctoring-ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
+            --jq '[.check_runs[] | select(.name == "proctoring-ci" and .status == "completed")][-1].conclusion // empty')"
+          [[ "$conclusion" == success ]] || {
+            echo "proctoring-ci has not passed for ${GITHUB_SHA}" >&2
+            exit 1
+          }
+
+      - name: Require the first immutable version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" == 0.1.0 ]] || {
+            echo "This bootstrap is only for the first v0.1.0 packages" >&2
+            exit 1
+          }
+
+      - name: Build and publish exact SDK tarballs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for directory in sdks/typescript sdks/react-review; do
+            npm version "$VERSION" --no-git-tag-version --allow-same-version --prefix "$directory"
+            npm ci --prefix "$directory"
+          done
+          npm test --prefix sdks/typescript
+          npm test --prefix sdks/react-review
+          mkdir -p "$RUNNER_TEMP/proctoring-npm-bootstrap"
+          npm pack ./sdks/typescript --pack-destination "$RUNNER_TEMP/proctoring-npm-bootstrap"
+          npm pack ./sdks/react-review --pack-destination "$RUNNER_TEMP/proctoring-npm-bootstrap"
+          for package in proctoring-sdk proctoring-review; do
+            archive="$RUNNER_TEMP/proctoring-npm-bootstrap/beloai-${package}-${VERSION}.tgz"
+            name="@beloai/${package}"
+            if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+              npm publish "$archive" --registry=https://npm.pkg.github.com
+            fi
+            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
+            [[ "$actual" == "$expected" ]] || {
+              echo "${name}@${VERSION} does not match the tested source tarball" >&2
+              exit 1
+            }
+          done
+
+      - name: Retain package checksums and source SHA
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proctoring-npm-bootstrap-report"
+          (cd "$RUNNER_TEMP/proctoring-npm-bootstrap" && sha256sum *.tgz > SHA256SUMS)
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap"
+          packages = []
+          for path in sorted(root.glob("*.tgz")):
+              packages.append({
+                  "file": path.name,
+                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              })
+          report = {
+              "source_sha": os.environ["GITHUB_SHA"],
+              "version": os.environ["VERSION"],
+              "qualification_scope": "virtualized-ci-only",
+              "packages": packages,
+              "visibility": "pending organization administrator action",
+          }
+          out = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report"
+          (out / "bootstrap.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+          cp "$RUNNER_TEMP/proctoring-npm-bootstrap/SHA256SUMS" "$RUNNER_TEMP/proctoring-npm-bootstrap-report/"
+      - name: Verify anonymous npm reads before tagging
+        env:
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/anonymous-npmrc
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          : > "$NPM_CONFIG_USERCONFIG"
+          for package in proctoring-sdk proctoring-review; do
+            npm view "@beloai/${package}@${VERSION}" version \
+              --registry=https://npm.pkg.github.com
+          done
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report" / "bootstrap.json"
+          data = json.loads(report.read_text())
+          data["anonymous_reads_verified"] = True
+          data["visibility"] = "public"
+          report.write_text(json.dumps(data, indent=2) + "\n")
+          packages = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap"
+          (Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report" / "SHA256SUMS").write_text(
+              "\n".join(f"{__import__('hashlib').sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in sorted(packages.glob("*.tgz"))) + "\n"
+          )
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proctoring-npm-bootstrap-${{ github.sha }}
+          path: ${{ runner.temp }}/proctoring-npm-bootstrap-report/*
+          if-no-files-found: error
+          retention-days: 90

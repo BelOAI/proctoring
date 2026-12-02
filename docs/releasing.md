@@ -4,6 +4,14 @@ Create an immutable `vX.Y.Z` tag on a commit that has passed the required
 `proctoring-ci` check. The release workflow refuses to replace an existing
 GitHub Release and publishes only from that tagged source commit.
 
+Before the first `v0.1.0` tag, run the `Bootstrap first public npm SDKs` and
+`Bootstrap public OCI packages` workflows from the same checked `main` SHA.
+Make the resulting GHCR image packages and `charts/proctoring` chart package
+Public in organization package settings. Make both npm SDK packages Public as
+well. Verify the anonymous digest-pull workflow succeeds before tagging. The
+release workflow then reuses the immutable `0.1.0` npm tarballs and verifies
+anonymous image/chart pulls for its exact release digests.
+
 ## Release contents
 
 - Six unsigned desktop installers: Linux `.deb` for Ubuntu 22.04 and 24.04,
@@ -41,13 +49,13 @@ devices, signing or notarization, production parity, or operational readiness.
 ## First npm package publication
 
 GitHub Packages creates npm packages as private by default, even when the
-source repository is public. On the first tagged release, the workflow
-publishes both exact npm tarballs, then stops before publishing the GitHub
-Release unless both packages are Public. An organization package administrator
-must set both packages to Public in package settings and rerun the same tag;
-the workflow verifies and reuses the already-published tarballs. GitHub
-documents this as a one-way change: a public package cannot later be made
-private. Later versions publish through `GITHUB_TOKEN` with `packages: write`.
+source repository is public. The bootstrap workflow publishes version `0.1.0`
+from a commit that already passed `proctoring-ci` and retains its SHA-256
+report. An organization package administrator must set both packages to Public
+before creating the tag; anonymous registry reads are checked by the workflow.
+GitHub documents this as a one-way change: a public package cannot later be
+made private. Later versions publish through `GITHUB_TOKEN` with
+`packages: write`.
 
 ## Rollback boundary
 

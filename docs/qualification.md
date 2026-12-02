@@ -5,6 +5,20 @@ runner installer smoke starts and CI checks establish build and packaging
 evidence only. They do not qualify physical-device capture, signing,
 notarization, production parity, or operational readiness.
 
+The required virtual-source client job exercises a deterministic four-display,
+camera, microphone, and system-audio fixture on Windows x64, Apple Silicon
+macOS, and Linux x64. It encodes and decodes each fMP4 window, reopens the same
+SQLite profile for recovery, uploads through the bounded client queue to a
+strict local HTTP/object-store fixture, and reconciles every object receipt and
+the final manifest. The client report and JUnit output are retained with the
+Actions run. The nightly workflow repeats five minutes at 30-second windows and
+keeps API-load and no-model-worker reports separate.
+
+A passing `proctoring-ci` therefore means **CI-qualified for virtualized
+sources** only. It does not assert camera/microphone permissions, driver or
+hardware behavior, capture from physical displays, R2 or LiveKit performance,
+or production-session readiness. Those remain separate qualification gates.
+
 The repository baseline is an implementation starting point, not evidence of
 production readiness. Mark a gate `qualified` only with a dated run, artifact
 version, environment and retained report. Never infer archive capacity from
@@ -13,6 +27,7 @@ bounded media samples.
 | Gate | Required evidence | Current state |
 | --- | --- | --- |
 | Native feasibility | Packaged minimum-OS builds: multisource capture, system audio, gaze, on-demand live publishing, restart recovery | Not qualified |
+| Virtual-source CI | Required Actions matrix completes source-derived fMP4, decode, SQLite recovery, confirmed upload, gaps, playback mapping and manifest reconciliation on all three runner OS families | In progress; local PR-profile run passed, Actions matrix pending |
 | Client parity | OS matrix including four displays, permission denial, device changes, sleep/resume, disk pressure, crashes, corrupt media, expired URLs and interrupted transfers | Not qualified |
 | Authorization | Wrong issuer/audience, disallowed algorithm, expired token, forged claim, scope escalation, unauthorized reference and revocation are rejected | Not qualified |
 | Outage tolerance | Admitted recording completes and uploads through OIDC and BeloAI outage until its entitlement deadline | Not qualified |

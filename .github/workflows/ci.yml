@@ -389,15 +389,34 @@ jobs:
             echo "No supported distro libclang installation found" >&2
             exit 1
           fi
+      - name: Run Swift virtual-capture fixture
+        if: matrix.target == 'macOS ARM'
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_DURATION_SECONDS: "30"
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "5"
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+        run: swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest
       - name: Run short virtual-source client qualification
         shell: bash
         env:
-          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml --features ci-virtual-capture --bin proctoring-virtual-capture --
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: >-
+            cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml
+            --features ci-virtual-capture --bin proctoring-virtual-capture --
         run: >-
           python3 scripts/tests/virtual_source_qualification.py
           --profile pull-request
           --source-sha "$GITHUB_SHA"
           --report-dir "$RUNNER_TEMP/virtual-source-qualification"
+      - name: Upload failed Swift virtual-capture fixture outputs
+        if: failure() && matrix.target == 'macOS ARM'
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-swift-pr-${{ github.run_id }}
+          path: ${{ runner.temp }}/proctoring-virtual-media/**
+          if-no-files-found: warn
+          retention-days: 14
       - name: Retain virtual-source JSON and JUnit reports
         if: always()
         uses: actions/upload-artifact@v4

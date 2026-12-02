@@ -2,6 +2,10 @@ mod auth;
 mod capture;
 #[cfg(feature = "ci-virtual-capture")]
 pub mod virtual_capture;
+#[cfg(all(feature = "ci-virtual-capture", target_os = "linux"))]
+mod linux_virtual_fmp4;
+#[cfg(all(feature = "ci-virtual-capture", target_os = "windows"))]
+mod windows_virtual_fmp4;
 #[cfg(all(feature = "ci-virtual-capture", not(debug_assertions), not(test)))]
 compile_error!("ci-virtual-capture is disabled in optimized app builds");
 #[cfg(target_os = "linux")]

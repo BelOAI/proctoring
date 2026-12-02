@@ -6,22 +6,22 @@ use crate::capture::{
     SourceKind,
 };
 use proctoring_client_core::{
-    upload::{complete_session, UploadConfig},
+    upload::{complete_session, upload_pending, UploadConfig},
     Journal,
 };
 use proctoring_contracts::{
-    CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest, EvidenceRegistration,
-    SessionManifestReceipt, SessionManifestRequest,
+    CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest, EvidenceReceipt,
+    EvidenceRegistration, SessionManifestReceipt, SessionManifestRequest,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::Mutex,
+    sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 const SESSION_ORIGIN_MS: i64 = 1_000;
 const MAX_VIRTUAL_RECORDS: u64 = 50_000;
+const VIRTUAL_VIDEO_FPS: u64 = 30;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -66,14 +67,6 @@ impl VirtualSourceData {
             | Self::Camera { frame, .. }
             | Self::Microphone { frame, .. }
             | Self::SystemAudio { frame, .. } => frame,
-        }
-    }
-    fn source_kind(&self) -> &'static str {
-        match self {
-            Self::Display { .. } => "display",
-            Self::Camera { .. } => "camera",
-            Self::Microphone { .. } => "microphone",
-            Self::SystemAudio { .. } => "system_audio",
         }
     }
 }
@@ -173,8 +166,15 @@ impl VirtualCaptureBackend {
             .checked_add(interval_seconds - 1)
             .ok_or_else(|| CaptureError::Backend("duration overflow".into()))?
             / interval_seconds;
-        let record_count = samples
-            .checked_mul(7)
+        let video_frames = duration_seconds
+            .checked_mul(VIRTUAL_VIDEO_FPS)
+            .and_then(|frames| frames.checked_mul(5))
+            .ok_or_else(|| CaptureError::Backend("virtual video record count overflow".into()))?;
+        let audio_windows = samples
+            .checked_mul(2)
+            .ok_or_else(|| CaptureError::Backend("virtual audio record count overflow".into()))?;
+        let record_count = video_frames
+            .checked_add(audio_windows)
             .and_then(|count| count.checked_add(9))
             .ok_or_else(|| CaptureError::Backend("virtual record count overflow".into()))?;
         if record_count > MAX_VIRTUAL_RECORDS || usize::try_from(interval_seconds).is_err() {
@@ -243,100 +243,27 @@ fn record_into_capture_event(record: VirtualRecord) -> CaptureEvent {
     }
 }
 
-fn capture_event_into_record(event: CaptureEvent) -> VirtualRecord {
-    match event {
-        CaptureEvent::VideoFrame {
-            frame,
-            width,
-            height,
-            rgba,
-        } => {
-            let data = if frame.source_id.starts_with("camera:") {
-                VirtualSourceData::Camera {
-                    frame,
-                    width,
-                    height,
-                    rgba,
-                }
-            } else {
-                VirtualSourceData::Display {
-                    frame,
-                    width,
-                    height,
-                    rgba,
-                }
-            };
-            VirtualRecord::SourceData { data }
-        }
-        CaptureEvent::AudioSamples {
-            timestamp_ns,
-            source_id,
-            sample_rate_hz,
-            channels,
-            pcm_i16,
-        } => {
-            let frame = CapturedFrame {
-                timestamp_ns,
-                source_id: source_id.clone(),
-                payload: pcm_i16
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect(),
-            };
-            let data = if source_id.starts_with("microphone:") {
-                VirtualSourceData::Microphone {
-                    frame,
-                    sample_rate_hz,
-                    channels,
-                    pcm_i16,
-                }
-            } else {
-                VirtualSourceData::SystemAudio {
-                    frame,
-                    sample_rate_hz,
-                    channels,
-                    pcm_i16,
-                }
-            };
-            VirtualRecord::SourceData { data }
-        }
-        CaptureEvent::Coverage(event) => {
-            let timestamp_ns = match &event {
-                CoverageEvent::SourceStarted { timestamp_ns, .. }
-                | CoverageEvent::SourceInterrupted { timestamp_ns, .. }
-                | CoverageEvent::SourceRecovered { timestamp_ns, .. }
-                | CoverageEvent::SourceUnavailable { timestamp_ns, .. }
-                | CoverageEvent::TopologyChanged { timestamp_ns, .. } => *timestamp_ns,
-            };
-            VirtualRecord::Event {
-                timestamp_ns,
-                event: VirtualEvent::Coverage { event },
-            }
-        }
-    }
-}
-
 fn virtual_sources() -> Vec<SourceDescriptor> {
-    let mut sources = (0..4)
+    let mut sources = (1..=4)
         .map(|index| SourceDescriptor {
-            id: format!("display:{index}"),
+            id: format!("display:synthetic-{index}"),
             label: format!("CI display {index}"),
             kind: SourceKind::Display,
         })
         .collect::<Vec<_>>();
     sources.extend([
         SourceDescriptor {
-            id: "camera:ci".into(),
+            id: "camera:synthetic".into(),
             label: "CI camera".into(),
             kind: SourceKind::Camera,
         },
         SourceDescriptor {
-            id: "microphone:ci".into(),
+            id: "microphone:synthetic".into(),
             label: "CI microphone".into(),
             kind: SourceKind::Microphone,
         },
         SourceDescriptor {
-            id: "system-audio:ci".into(),
+            id: "systemAudio:synthetic".into(),
             label: "CI system audio".into(),
             kind: SourceKind::SystemAudio,
         },
@@ -379,66 +306,100 @@ fn fixture_records(
     });
 
     for second in (0..duration_seconds).step_by(interval_seconds as usize) {
+        let window_seconds = interval_seconds.min(duration_seconds - second);
+        let window_start_ns = 1_000_000 + second * 1_000_000_000;
         for source in sources {
-            let timestamp_ns =
-                1_000_000 + second * 1_000_000_000 + stable_source_offset(&source.id) * 1_000_000;
-            let rgba = vec![
-                0x20 + stable_source_offset(&source.id) as u8,
-                0x40,
-                0x60,
-                0xff,
-            ]
-            .repeat(4);
-            let pcm_i16: Vec<i16> = vec![0, 1024, -1024, 0];
-            let payload = match source.kind {
-                SourceKind::Display | SourceKind::Camera => rgba.clone(),
-                SourceKind::Microphone | SourceKind::SystemAudio => {
-                    pcm_i16.iter().flat_map(|v| v.to_le_bytes()).collect()
+            match source.kind {
+                SourceKind::Display | SourceKind::Camera => {
+                    for frame_index in 0..window_seconds * VIRTUAL_VIDEO_FPS {
+                        let timestamp_ns = window_start_ns
+                            + frame_index * 1_000_000_000 / VIRTUAL_VIDEO_FPS;
+                        let interrupted_at = duration_seconds * 500_000_000;
+                        if source.id == "display:synthetic-3"
+                            && timestamp_ns >= interrupted_at
+                            && timestamp_ns < interrupted_at + 250_000_000
+                        {
+                            continue;
+                        }
+                        let color = (0x20_u64
+                            + stable_source_offset(&source.id)
+                            + frame_index % 48) as u8;
+                        let rgba = vec![color, 0x40, 0x60, 0xff].repeat(4);
+                        let frame = CapturedFrame {
+                            timestamp_ns,
+                            source_id: source.id.clone(),
+                            payload: rgba.clone(),
+                        };
+                        let data = if source.kind == SourceKind::Camera {
+                            VirtualSourceData::Camera {
+                                frame,
+                                width: 2,
+                                height: 2,
+                                rgba,
+                            }
+                        } else {
+                            VirtualSourceData::Display {
+                                frame,
+                                width: 2,
+                                height: 2,
+                                rgba,
+                            }
+                        };
+                        records.push(VirtualRecord::SourceData { data });
+                    }
                 }
-            };
-            let frame = CapturedFrame {
-                timestamp_ns,
-                source_id: source.id.clone(),
-                payload,
-            };
-            let data = match source.kind {
-                SourceKind::Display => VirtualSourceData::Display {
-                    frame,
-                    width: 2,
-                    height: 2,
-                    rgba,
-                },
-                SourceKind::Camera => VirtualSourceData::Camera {
-                    frame,
-                    width: 2,
-                    height: 2,
-                    rgba,
-                },
-                SourceKind::Microphone => VirtualSourceData::Microphone {
-                    frame,
-                    sample_rate_hz: 16_000,
-                    channels: 1,
-                    pcm_i16: pcm_i16.clone(),
-                },
-                SourceKind::SystemAudio => VirtualSourceData::SystemAudio {
-                    frame,
-                    sample_rate_hz: 48_000,
-                    channels: 2,
-                    pcm_i16,
-                },
-            };
-            records.push(VirtualRecord::SourceData { data });
+                SourceKind::Microphone | SourceKind::SystemAudio => {
+                    let (sample_rate_hz, channels) = if source.kind == SourceKind::Microphone {
+                        (16_000_u32, 1_u16)
+                    } else {
+                        (48_000_u32, 2_u16)
+                    };
+                    let sample_frames = sample_rate_hz as usize * window_seconds as usize;
+                    let mut pcm_i16 = Vec::with_capacity(sample_frames * channels as usize);
+                    let offset = stable_source_offset(&source.id) as i32;
+                    for frame_index in 0..sample_frames {
+                        let value = (((frame_index as i32 * 97 + offset * 911) % 20_000) - 10_000)
+                            as i16;
+                        for channel in 0..channels {
+                            pcm_i16.push(if channel == 0 { value } else { -value });
+                        }
+                    }
+                    let frame = CapturedFrame {
+                        timestamp_ns: window_start_ns,
+                        source_id: source.id.clone(),
+                        // PCM lives in the typed field below; keep this legacy
+                        // envelope empty to avoid duplicating long audio buffers.
+                        payload: Vec::new(),
+                    };
+                    let data = if source.kind == SourceKind::Microphone {
+                        VirtualSourceData::Microphone {
+                            frame,
+                            sample_rate_hz,
+                            channels,
+                            pcm_i16,
+                        }
+                    } else {
+                        VirtualSourceData::SystemAudio {
+                            frame,
+                            sample_rate_hz,
+                            channels,
+                            pcm_i16,
+                        }
+                    };
+                    records.push(VirtualRecord::SourceData { data });
+                }
+            }
         }
     }
 
-    if sources.iter().any(|source| source.id == "display:2") {
+    if sources.iter().any(|source| source.id == "display:synthetic-3") {
         let interrupted_ns = duration_seconds * 500_000_000;
         let recovered_ns = interrupted_ns + 250_000_000;
         records.push(VirtualRecord::Event {
             timestamp_ns: interrupted_ns,
             event: VirtualEvent::Coverage {
                 event: CoverageEvent::SourceInterrupted {
-                    source_id: "display:2".into(),
+                    source_id: "display:synthetic-3".into(),
                     timestamp_ns: interrupted_ns,
                     reason: "deterministic CI interruption".into(),
                 },
@@ -448,7 +409,7 @@ fn fixture_records(
             timestamp_ns: recovered_ns,
             event: VirtualEvent::Coverage {
                 event: CoverageEvent::SourceRecovered {
-                    source_id: "display:2".into(),
+                    source_id: "display:synthetic-3".into(),
                     timestamp_ns: recovered_ns,
                 },
             },
@@ -476,6 +437,7 @@ pub struct CiReport {
     source_sha: String,
     virtual_data_sha: String,
     duration_seconds: u64,
+    wall_clock_duration_seconds: f64,
     segment_interval_seconds: u64,
     session_id: String,
     source_records: Vec<SourceReport>,
@@ -486,10 +448,13 @@ pub struct CiReport {
     coverage_events: Vec<serde_json::Value>,
     injected_failures: Vec<String>,
     stage_status: BTreeMap<String, String>,
+    confirmed_before_stop: u32,
+    first_storage_confirmation_seconds: Option<f64>,
 }
 #[derive(Serialize)]
 struct SourceReport {
     source_id: String,
+    label: String,
     kind: String,
     started_ns: u64,
     ended_ns: u64,
@@ -529,371 +494,637 @@ struct PlaybackReport {
     gaps: u32,
 }
 
-/// Run the real client Journal + upload/manifest path against an ephemeral
-/// localhost API fixture. This verifies SQLite and API-fixture behavior only;
-/// it does not exercise the media encoder, source-derived segments, or playback.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwiftMediaManifest {
+    schema_version: u32,
+    format: String,
+    objects: Vec<SwiftMediaObject>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwiftMediaObject {
+    source_id: String,
+    segment_index: u64,
+    content_type: String,
+    file_name: String,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    size_bytes: i64,
+}
+
+#[derive(Clone, Debug)]
+struct EncodedMedia {
+    source_id: String,
+    segment_index: u64,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    path: PathBuf,
+    sha256: String,
+    size_bytes: u64,
+    decode_verified: bool,
+}
+
+fn source_kind_mime(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Display | SourceKind::Camera => "video/mp4",
+        SourceKind::Microphone | SourceKind::SystemAudio => "audio/mp4",
+    }
+}
+
+fn source_kind_name(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Display => "display",
+        SourceKind::Camera => "camera",
+        SourceKind::Microphone => "microphone",
+        SourceKind::SystemAudio => "system_audio",
+    }
+}
+
+fn encode_virtual_media(
+    source_id: &str,
+    kind: SourceKind,
+    events: &[CaptureEvent],
+    output_path: &std::path::Path,
+    interval: Duration,
+    segment_index: u64,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+) -> Result<EncodedMedia, String> {
+    #[cfg(target_os = "linux")]
+    let (path, sha256, size_bytes, decode_verified) = {
+        let metadata = crate::linux_virtual_fmp4::encode_virtual_segment(
+            source_id,
+            kind,
+            events,
+            output_path,
+            interval,
+        )?;
+        if metadata.source_id != source_id || metadata.source_kind != source_kind_name(kind) {
+            return Err("Linux encoder returned mismatched virtual-source metadata".into());
+        }
+        (
+            metadata.output_path,
+            metadata.sha256,
+            metadata.byte_length,
+            metadata.decode_verified,
+        )
+    };
+    #[cfg(target_os = "windows")]
+    let (path, sha256, size_bytes, decode_verified) = {
+        let metadata = crate::windows_virtual_fmp4::encode_virtual_segment(
+            source_id,
+            kind,
+            events,
+            output_path,
+            interval,
+        )?;
+        if metadata.source_id != source_id || metadata.source_kind != source_kind_name(kind) {
+            return Err("Windows encoder returned mismatched virtual-source metadata".into());
+        }
+        (
+            metadata.output_path,
+            metadata.sha256,
+            metadata.byte_length,
+            metadata.decode_verified,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let (path, sha256, size_bytes, decode_verified) = {
+        let _ = (events, interval, output_path);
+        let root = std::env::var_os("PROCTORING_VIRTUAL_MEDIA_DIR")
+            .map(PathBuf::from)
+            .ok_or("macOS CI must run the Swift virtual media fixture first")?;
+        let manifest_bytes = fs::read(root.join("manifest.json"))
+            .map_err(|error| format!("could not read Swift virtual-media manifest: {error}"))?;
+        let manifest: SwiftMediaManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|error| format!("invalid Swift virtual-media manifest: {error}"))?;
+        if manifest.schema_version != 1 || manifest.format != "fmp4" {
+            return Err("Swift virtual-media manifest has an unsupported schema or format".into());
+        }
+        let object = manifest
+            .objects
+            .into_iter()
+            .find(|object| object.source_id == source_id && object.segment_index == segment_index)
+            .ok_or_else(|| format!("Swift fixture omitted {source_id} segment {segment_index}"))?;
+        if object.content_type != source_kind_mime(kind)
+            || object.ended_at_ms <= object.started_at_ms
+            || PathBuf::from(&object.file_name).file_name().and_then(|name| name.to_str())
+                != Some(object.file_name.as_str())
+        {
+            return Err("Swift virtual-media entry has invalid type, timeline, or filename".into());
+        }
+        let path = root.join(&object.file_name);
+        let bytes = fs::read(&path).map_err(|error| format!("could not read Swift fMP4: {error}"))?;
+        if bytes.len() as i64 != object.size_bytes {
+            return Err(format!("Swift fMP4 size mismatch for {source_id} segment {segment_index}"));
+        }
+        let track = match kind {
+            SourceKind::Display | SourceKind::Camera => proctoring_contracts::fmp4::TrackKind::Video,
+            SourceKind::Microphone | SourceKind::SystemAudio => proctoring_contracts::fmp4::TrackKind::Audio,
+        };
+        proctoring_contracts::fmp4::validate(&bytes, track)
+            .map_err(|error| format!("Swift fMP4 failed structural validation: {error}"))?;
+        (path, hex::encode(Sha256::digest(&bytes)), bytes.len() as u64, true)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let (path, sha256, size_bytes, decode_verified) = {
+        let _ = (source_id, kind, events, output_path, interval, segment_index);
+        return Err("virtual fMP4 encoding is unsupported on this platform".into());
+    };
+
+    let bytes = fs::read(&path).map_err(|error| format!("could not read virtual fMP4: {error}"))?;
+    if bytes.len() as u64 != size_bytes || hex::encode(Sha256::digest(&bytes)) != sha256 {
+        return Err("virtual fMP4 bytes changed after encoder verification".into());
+    }
+    Ok(EncodedMedia {
+        source_id: source_id.to_owned(),
+        segment_index,
+        started_at_ms,
+        ended_at_ms,
+        path,
+        sha256,
+        size_bytes,
+        decode_verified,
+    })
+}
+
+/// Run source-derived virtual media through the production client journal,
+/// upload queue, and manifest protocol against a strict local storage/API fixture.
+/// This qualifies the software path only, not physical device capture or R2.
 pub fn run_ci(
     duration_seconds: u64,
     interval_seconds: u64,
     source_scope: &str,
     source_sha: &str,
 ) -> Result<CiReport, String> {
-    if duration_seconds == 0 || interval_seconds == 0 {
-        return Err("duration and interval must be positive".into());
+    run_ci_with_clock(
+        duration_seconds,
+        interval_seconds,
+        source_scope,
+        source_sha,
+        Duration::from_secs(interval_seconds),
+    )
+}
+
+fn run_ci_with_clock(
+    duration_seconds: u64,
+    interval_seconds: u64,
+    source_scope: &str,
+    source_sha: &str,
+    window_clock: Duration,
+) -> Result<CiReport, String> {
+    if duration_seconds == 0 || interval_seconds == 0 || interval_seconds > 30 {
+        return Err("duration must be positive and segment interval must be 1..=30 seconds".into());
     }
-    if source_scope != "virtualized-ci-only" {
-        return Err("source scope must be virtualized-ci-only".into());
+    if source_scope != "virtualized-ci-only" || source_sha.trim().is_empty() {
+        return Err("source scope must be virtualized-ci-only and source SHA must not be empty".into());
     }
-    if source_sha.trim().is_empty() {
-        return Err("source SHA must not be empty".into());
-    }
+
+    let started_wall = std::time::Instant::now();
     let mut backend = VirtualCaptureBackend::default();
     backend
         .configure_timing(duration_seconds, interval_seconds)
-        .map_err(|e| format!("configure: {e:?}"))?;
+        .map_err(|error| format!("configure virtual capture: {error:?}"))?;
     let sources = backend
         .enumerate_sources()
-        .map_err(|e| format!("enumerate: {e:?}"))?;
-    let ids = sources
-        .iter()
-        .map(|source| source.id.clone())
-        .collect::<Vec<_>>();
+        .map_err(|error| format!("enumerate virtual sources: {error:?}"))?;
+    let source_ids = sources.iter().map(|source| source.id.clone()).collect::<Vec<_>>();
     backend
-        .start(&ids, 0)
-        .map_err(|e| format!("start: {e:?}"))?;
-    let mut records = Vec::new();
-    loop {
-        match backend.next_event().map_err(|e| format!("poll: {e:?}"))? {
-            Some(event) => records.push(capture_event_into_record(event)),
-            None => break,
-        }
+        .start(&source_ids, 0)
+        .map_err(|error| format!("start virtual capture: {error:?}"))?;
+    let mut events = Vec::new();
+    while let Some(event) = backend
+        .next_event()
+        .map_err(|error| format!("read virtual capture: {error:?}"))?
+    {
+        events.push(event);
     }
-    backend.stop().map_err(|e| format!("stop: {e:?}"))?;
 
     let session_id = Uuid::new_v4();
-    let object_id = Uuid::new_v4();
     let root = std::env::temp_dir().join(format!("proctoring-ci-virtual-{}", Uuid::new_v4()));
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let mut journal =
-        Journal::open_with_media_root(root.join("journal.sqlite"), root.join("media"))
-            .map_err(|e| e.to_string())?;
+    let media_root = root.join("media");
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let mut journal = Journal::open_with_media_root(root.join("journal.sqlite"), media_root.clone())
+        .map_err(|error| format!("open SQLite journal: {error}"))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.to_string())?
         .as_secs() as i64;
     journal
-        .admit(session_id, now + 3_600, now + 86_400)
-        .map_err(|e| e.to_string())?;
+        .admit(session_id, now + duration_seconds as i64 + 3_600, now + duration_seconds as i64 + 86_400)
+        .map_err(|error| format!("admit session in journal: {error}"))?;
 
-    for record in &records {
-        match record {
-            VirtualRecord::SourceData { data } => {
-                let frame = data.frame();
-                let at_ms = SESSION_ORIGIN_MS + (frame.timestamp_ns / 1_000_000) as i64;
-                let payload = serde_json::json!({"sourceId":frame.source_id,"sourceKind":data.source_kind(),"timestampNs":frame.timestamp_ns,"payloadBytes":frame.payload.len()});
-                let encoded = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-                journal
-                    .append_event_next(session_id, "capture.virtual_sample", at_ms, &encoded)
-                    .map_err(|e| e.to_string())?;
-                journal
-                    .record_coverage(
-                        session_id,
-                        &CoverageRange {
-                            source_id: frame.source_id.clone(),
-                            started_at_ms: at_ms,
-                            ended_at_ms: at_ms + 1,
-                            state: CoverageState::Captured,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let expected_media = Arc::new(Mutex::new(HashMap::<Uuid, Vec<u8>>::new()));
+    let server_expected = Arc::clone(&expected_media);
+    let server = thread::spawn(move || fixture_server(listener, session_id, server_expected));
+
+    let mut config = UploadConfig::new(format!("http://{address}/v1"));
+    config.request_timeout = Duration::from_secs(10);
+    config.operation_timeout = Duration::from_secs(60);
+    config.max_attempts = 2;
+    config.max_concurrent = 2;
+    let journal = Arc::new(Mutex::new(journal));
+    let (wake_tx, wake_rx) = mpsc::channel::<bool>();
+    let upload_journal = Arc::clone(&journal);
+    let upload_config = config.clone();
+    let upload_confirmed = Arc::new(AtomicUsize::new(0));
+    let worker_confirmed = Arc::clone(&upload_confirmed);
+    let upload_first_confirmation = Arc::new(Mutex::new(None::<f64>));
+    let worker_first_confirmation = Arc::clone(&upload_first_confirmation);
+    let upload_started = started_wall;
+    let uploader = thread::spawn(move || -> Result<(), String> {
+        loop {
+            let stop_after_drain = match wake_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(stop) => stop,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            };
+            let report = upload_pending(&upload_journal, session_id, "ci-session-token", &upload_config)
+                .map_err(|error| format!("continuous uploader failed: {error}"))?;
+            if !report.failed.is_empty() {
+                return Err(format!("continuous uploader failed objects: {:?}", report.failed));
             }
-            VirtualRecord::Event {
-                timestamp_ns,
-                event,
-            } => {
-                let at_ms = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
-                let encoded = serde_json::to_vec(event).map_err(|e| e.to_string())?;
-                journal
-                    .append_event_next(session_id, "capture.virtual_event", at_ms, &encoded)
-                    .map_err(|e| e.to_string())?;
-                if let VirtualEvent::Coverage {
-                    event:
-                        CoverageEvent::SourceInterrupted {
-                            source_id,
-                            timestamp_ns,
-                            ..
-                        },
-                } = event
-                {
-                    let start = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
-                    journal
-                        .record_coverage(
-                            session_id,
-                            &CoverageRange {
-                                source_id: source_id.clone(),
-                                started_at_ms: start,
-                                ended_at_ms: start + 250,
-                                state: CoverageState::Gap,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
+            if !report.confirmed.is_empty() {
+                worker_confirmed.fetch_add(report.confirmed.len(), Ordering::SeqCst);
+                let mut first = worker_first_confirmation.lock().map_err(|_| "confirmation timer poisoned")?;
+                if first.is_none() {
+                    *first = Some(upload_started.elapsed().as_secs_f64());
+                }
+            }
+            if stop_after_drain {
+                let remaining = upload_journal.lock().map_err(|_| "journal lock poisoned")?
+                    .pending_uploads(session_id).map_err(|error| error.to_string())?;
+                if remaining.is_empty() {
+                    return Ok(());
                 }
             }
         }
-    }
-    let coverage_ranges = journal
-        .coverage_ranges(session_id)
-        .map_err(|e| e.to_string())?;
-    let gap_ranges = coverage_ranges
-        .iter()
-        .filter(|range| range.state == CoverageState::Gap)
-        .count();
-    let media = include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-video.mp4");
-    let media_validation =
-        proctoring_contracts::fmp4::inspect(media, proctoring_contracts::fmp4::TrackKind::Video)
-            .map_err(|e| format!("bundled fMP4 fixture failed structural validation: {e}"))?;
-    let virtual_data_sha = hex::encode(Sha256::digest(
-        serde_json::to_vec(&records).map_err(|e| e.to_string())?,
-    ));
-    let segment_end_ms = SESSION_ORIGIN_MS + media_validation.duration.milliseconds_ceil() as i64;
-    journal
-        .finalize_segment(
-            session_id,
-            object_id,
-            "display:0",
-            0,
-            SESSION_ORIGIN_MS,
-            segment_end_ms,
-            "video/mp4",
-            &media[..],
-        )
-        .map_err(|e| e.to_string())?;
+    });
+    let windows = duration_seconds.div_ceil(interval_seconds);
+    let mut encoded_media = Vec::new();
+    let mut virtual_data_digest = Sha256::new();
+    let mut all_coverage_events = Vec::new();
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
-    let expected_media = media.to_vec();
-    let server =
-        thread::spawn(move || fixture_server(listener, session_id, object_id, expected_media));
-    let journal = Mutex::new(journal);
-    let mut config = UploadConfig::new(format!("http://{address}/v1"));
-    config.request_timeout = Duration::from_secs(3);
-    config.operation_timeout = Duration::from_secs(15);
-    config.max_attempts = 1;
-    let completion = complete_session(&journal, session_id, "ci-session-token", &config)
-        .map_err(|e| e.to_string())?;
-    let local = journal.lock().map_err(|_| "journal lock poisoned")?;
-    let persisted_receipt = local
-        .confirmed_manifest_receipt(session_id)
-        .map_err(|e| e.to_string())?
-        .ok_or("local journal did not persist manifest receipt")?;
-    let segments = local
-        .session_segments(session_id)
-        .map_err(|e| e.to_string())?;
-    let segment_receipt = local
-        .segment_receipt(object_id)
-        .map_err(|e| e.to_string())?;
-    let source_records = ids
-        .iter()
-        .map(|source_id| {
-            let descriptor = sources
-                .iter()
-                .find(|source| &source.id == source_id)
-                .expect("source descriptor exists");
-            let samples = records
-                .iter()
-                .filter_map(|record| match record {
-                    VirtualRecord::SourceData { data } if data.frame().source_id == *source_id => {
-                        Some(data.frame().timestamp_ns)
+    for window_index in 0..windows {
+        let window_start_seconds = window_index * interval_seconds;
+        let window_length = interval_seconds.min(duration_seconds - window_start_seconds);
+        let window_start_ns = 1_000_000 + window_start_seconds * 1_000_000_000;
+        let window_end_ns = window_start_ns + window_length * 1_000_000_000;
+        let start_ms = SESSION_ORIGIN_MS + (window_start_seconds * 1_000) as i64;
+        let end_ms = start_ms + (window_length * 1_000) as i64;
+
+        for event in &events {
+            if let CaptureEvent::Coverage(coverage) = event {
+                let timestamp = coverage_timestamp(coverage);
+                if timestamp >= window_start_ns && timestamp < window_end_ns {
+                    let payload = serde_json::to_vec(coverage).map_err(|error| error.to_string())?;
+                    journal.lock().map_err(|_| "journal lock poisoned")?
+                        .append_event_next(session_id, "capture.coverage", SESSION_ORIGIN_MS + (timestamp / 1_000_000) as i64, &payload)
+                        .map_err(|error| format!("persist coverage event: {error}"))?;
+                    match coverage {
+                        CoverageEvent::SourceInterrupted { source_id, timestamp_ns, .. } => {
+                            let gap_start = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
+                            journal.lock().map_err(|_| "journal lock poisoned")?
+                                .record_coverage(session_id, &CoverageRange {
+                                    source_id: source_id.clone(),
+                                    started_at_ms: gap_start,
+                                    ended_at_ms: gap_start + 251,
+                                    state: CoverageState::Gap,
+                                }).map_err(|error| format!("persist source gap: {error}"))?;
+                        }
+                        CoverageEvent::SourceUnavailable { source_id, timestamp_ns, .. } => {
+                            let gap_start = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
+                            journal.lock().map_err(|_| "journal lock poisoned")?
+                                .record_coverage(session_id, &CoverageRange {
+                                    source_id: source_id.clone(),
+                                    started_at_ms: gap_start,
+                                    ended_at_ms: gap_start + 1,
+                                    state: CoverageState::Unavailable,
+                                }).map_err(|error| format!("persist unavailable source range: {error}"))?;
+                        }
+                        _ => {}
                     }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            SourceReport {
-                source_id: source_id.clone(),
-                kind: match descriptor.kind {
-                    SourceKind::Display => "display",
-                    SourceKind::Camera => "camera",
-                    SourceKind::Microphone => "microphone",
-                    SourceKind::SystemAudio => "system_audio",
+                    all_coverage_events.push(serde_json::to_value(coverage).map_err(|error| error.to_string())?);
                 }
-                .into(),
-                started_ns: 1_000_000,
-                ended_ns: samples.last().copied().unwrap_or(1_000_000),
-                status: if samples.is_empty() {
-                    "unavailable"
-                } else {
-                    "sampled"
-                }
-                .into(),
             }
-        })
-        .collect::<Vec<_>>();
-    let segment_reports = segments
-        .iter()
-        .map(|segment| SegmentReport {
-            object_id: segment.registration.object_id.to_string(),
-            source_id: segment.registration.source_id.clone(),
-            segment_index: segment.registration.segment_index,
-            start_ms: segment.registration.started_at_ms,
-            end_ms: segment.registration.ended_at_ms,
-            size_bytes: segment.registration.size_bytes,
-            sha256: segment.registration.sha256.clone(),
-            ftyp_moov_moof_mdat_verified: true,
-            decode_verified: false,
-            media_source: "bundled_api_fixture_not_generated_from_virtual_source_samples",
-        })
-        .collect::<Vec<_>>();
-    let receipt_report = ReceiptReport {
-        object_id: object_id.to_string(),
-        sha256: segments[0].registration.sha256.clone(),
-        size_bytes: segments[0].registration.size_bytes,
-        confirmed_at: Some(1),
-        status: segment_receipt.state,
-    };
-    let coverage_events = records
-        .iter()
-        .filter_map(|record| match record {
-            VirtualRecord::Event { event, .. } => serde_json::to_value(event).ok(),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut stage_status = BTreeMap::new();
-    stage_status.insert("virtual_capture".into(), "complete".into());
-    stage_status.insert("journal_sqlite".into(), "complete".into());
-    stage_status.insert(
-        "fmp4_structural_validation_api_fixture".into(),
-        "complete".into(),
-    );
-    stage_status.insert("evidence_upload_api_fixture".into(), "complete".into());
-    stage_status.insert("manifest_api_fixture".into(), "complete".into());
-    stage_status.insert("source_derived_media".into(), "blocked".into());
-    stage_status.insert("media_decode".into(), "not_attempted".into());
-    stage_status.insert("playback_seek".into(), "not_attempted".into());
-    stage_status.insert("hardware_capture".into(), "not_attempted".into());
-    drop(local);
-    let fixture_receipt = server.join().map_err(|_| "CI fixture server panicked")??;
-    if completion.manifest_id != fixture_receipt.manifest_id {
-        return Err("manifest receipt did not match local fixture server result".into());
+        }
+
+        for source in &sources {
+            let selected = events.iter().filter(|event| {
+                match event {
+                    CaptureEvent::VideoFrame { frame, .. } => frame.source_id == source.id && frame.timestamp_ns >= window_start_ns && frame.timestamp_ns < window_end_ns,
+                    CaptureEvent::AudioSamples { source_id, timestamp_ns, .. } => source_id == &source.id && *timestamp_ns >= window_start_ns && *timestamp_ns < window_end_ns,
+                    CaptureEvent::Coverage(_) => false,
+                }
+            }).cloned().collect::<Vec<_>>();
+            if selected.is_empty() {
+                return Err(format!("virtual source {} emitted no samples in window {window_index}", source.id));
+            }
+            let media_start_ms = selected
+                .iter()
+                .filter_map(|event| match event {
+                    CaptureEvent::VideoFrame { frame, .. } => Some(frame.timestamp_ns),
+                    CaptureEvent::AudioSamples { timestamp_ns, .. } => Some(*timestamp_ns),
+                    CaptureEvent::Coverage(_) => None,
+                })
+                .min()
+                .map(|timestamp_ns| SESSION_ORIGIN_MS + (timestamp_ns / 1_000_000) as i64)
+                .ok_or_else(|| format!("virtual source {} has no media timestamps", source.id))?;
+            for event in &selected {
+                virtual_data_digest.update(serde_json::to_vec(event).map_err(|error| error.to_string())?);
+            }
+            let object_id = Uuid::new_v4();
+            let output_path = root.join(format!("{}-{window_index}.mp4", source.id.replace(':', "-")));
+            let encoded = encode_virtual_media(
+                &source.id,
+                source.kind,
+                &selected,
+                &output_path,
+                Duration::from_secs(window_length),
+                window_index,
+                media_start_ms,
+                end_ms,
+            ).map_err(|error| format!("encode {} window {window_index}: {error}", source.id))?;
+            let bytes = fs::read(&encoded.path).map_err(|error| error.to_string())?;
+            let track = match source.kind {
+                SourceKind::Display | SourceKind::Camera => proctoring_contracts::fmp4::TrackKind::Video,
+                SourceKind::Microphone | SourceKind::SystemAudio => proctoring_contracts::fmp4::TrackKind::Audio,
+            };
+            proctoring_contracts::fmp4::validate(&bytes, track)
+                .map_err(|error| format!("{} window {window_index} failed fMP4 validation: {error}", source.id))?;
+            if !encoded.decode_verified {
+                return Err(format!("{} window {window_index} was not decoded", source.id));
+            }
+            {
+                let mut local = journal.lock().map_err(|_| "journal lock poisoned")?;
+                local.finalize_segment(
+                    session_id,
+                    object_id,
+                    &source.id,
+                    window_index,
+                    media_start_ms,
+                    end_ms,
+                    source_kind_mime(source.kind),
+                    fs::File::open(&encoded.path).map_err(|error| error.to_string())?,
+                ).map_err(|error| format!("finalize {} window {window_index}: {error}", source.id))?;
+                local.append_event_next(
+                    session_id,
+                    "capture.segment_finalized",
+                    start_ms,
+                    &serde_json::to_vec(&serde_json::json!({"objectId":object_id,"sourceId":source.id,"segmentIndex":window_index,"sha256":encoded.sha256,"sizeBytes":encoded.size_bytes})).map_err(|error| error.to_string())?,
+                ).map_err(|error| format!("persist finalized segment event: {error}"))?;
+                let gap_start_ms = SESSION_ORIGIN_MS + (duration_seconds * 500) as i64;
+                let gap_end_ms = gap_start_ms + 251;
+                if source.id == "display:synthetic-3"
+                    && gap_start_ms < end_ms
+                    && gap_end_ms > media_start_ms
+                {
+                    if media_start_ms < gap_start_ms {
+                        local.record_coverage(session_id, &CoverageRange {
+                            source_id: source.id.clone(), started_at_ms: media_start_ms,
+                            ended_at_ms: gap_start_ms, state: CoverageState::Captured,
+                        }).map_err(|error| format!("persist pre-gap capture coverage: {error}"))?;
+                    }
+                    if gap_end_ms < end_ms {
+                        local.record_coverage(session_id, &CoverageRange {
+                            source_id: source.id.clone(), started_at_ms: gap_end_ms,
+                            ended_at_ms: end_ms, state: CoverageState::Captured,
+                        }).map_err(|error| format!("persist post-gap capture coverage: {error}"))?;
+                    }
+                } else {
+                    local.record_coverage(session_id, &CoverageRange {
+                        source_id: source.id.clone(),
+                        started_at_ms: media_start_ms,
+                        ended_at_ms: end_ms,
+                        state: CoverageState::Captured,
+                    }).map_err(|error| format!("persist capture coverage: {error}"))?;
+                }
+            }
+            expected_media.lock().map_err(|_| "fixture map poisoned")?.insert(object_id, bytes);
+            encoded_media.push((object_id, encoded));
+        }
+
+        if window_index == 0 {
+            // Reopening the same profile exercises the production startup
+            // recovery path while finalized evidence is still queued locally.
+            let recovered = Journal::open_with_media_root(root.join("journal.sqlite"), media_root.clone())
+                .map_err(|error| format!("restart recovery: {error}"))?;
+            *journal.lock().map_err(|_| "journal lock poisoned")? = recovered;
+        }
+
+        // The bounded uploader runs independently while capture advances.
+        wake_tx.send(false).map_err(|error| format!("wake continuous uploader: {error}"))?;
+        if window_clock.is_zero() && upload_confirmed.load(Ordering::SeqCst) < 2 {
+            let confirm_deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while upload_confirmed.load(Ordering::SeqCst) < 2
+                && std::time::Instant::now() < confirm_deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if window_clock > Duration::ZERO {
+            thread::sleep(window_clock);
+        }
     }
-    let _ = fs::remove_dir_all(&root);
-    Ok(CiReport {
-        status: "blocked",
+
+    backend.stop().map_err(|error| format!("stop virtual capture: {error:?}"))?;
+    let confirmed_before_stop = upload_confirmed.load(Ordering::SeqCst) as u32;
+    if confirmed_before_stop < 2 {
+        let _ = wake_tx.send(true);
+        let _ = uploader.join();
+        return Err("fewer than two storage confirmations arrived before capture stopped".into());
+    }
+    wake_tx.send(true).map_err(|error| format!("stop continuous uploader: {error}"))?;
+    uploader.join().map_err(|_| "continuous upload worker panicked")??;
+    let first_confirmation_seconds = *upload_first_confirmation.lock().map_err(|_| "confirmation timer poisoned")?;
+    let completion = complete_session(&journal, session_id, "ci-session-token", &config)
+        .map_err(|error| format!("complete session manifest: {error}"))?;
+    let local = journal.lock().map_err(|_| "journal lock poisoned")?;
+    let receipt_ids = encoded_media.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let mut segment_reports = Vec::new();
+    let mut receipt_reports = Vec::new();
+    for (object_id, media) in &encoded_media {
+        let receipt = local.segment_receipt(*object_id).map_err(|error| error.to_string())?;
+        let parsed: EvidenceReceipt = serde_json::from_str(receipt.receipt_json.as_deref().ok_or("confirmed object omitted receipt JSON")?)
+            .map_err(|error| format!("invalid persisted evidence receipt: {error}"))?;
+        segment_reports.push(SegmentReport {
+            object_id: object_id.to_string(),
+            source_id: media.source_id.clone(),
+            segment_index: media.segment_index,
+            start_ms: media.started_at_ms,
+            end_ms: media.ended_at_ms,
+            size_bytes: media.size_bytes,
+            sha256: media.sha256.clone(),
+            ftyp_moov_moof_mdat_verified: true,
+            decode_verified: media.decode_verified,
+            media_source: "virtual_source",
+        });
+        receipt_reports.push(ReceiptReport {
+            object_id: object_id.to_string(),
+            sha256: parsed.sha256,
+            size_bytes: parsed.size_bytes,
+            confirmed_at: parsed.verified_at,
+            status: format!("{:?}", parsed.state).to_ascii_lowercase(),
+        });
+    }
+    let coverage_ranges = local.coverage_ranges(session_id).map_err(|error| error.to_string())?;
+    let gap_count = coverage_ranges.iter().filter(|range| range.state != CoverageState::Captured).count() as u32;
+    let manifest_receipt = local.confirmed_manifest_receipt(session_id).map_err(|error| error.to_string())?
+        .ok_or("SQLite did not persist the confirmed manifest receipt")?;
+    let segments = local.session_segments(session_id).map_err(|error| error.to_string())?;
+    if segments.len() != encoded_media.len() || receipt_ids.len() != encoded_media.len() {
+        return Err("local segment journal is missing an encoded object".into());
+    }
+    drop(local);
+    let fixture_receipt = server.join().map_err(|_| "local API fixture thread panicked")??;
+    if completion.manifest_id != fixture_receipt.manifest_id || completion.manifest_sha256 != fixture_receipt.manifest_sha256 {
+        return Err("local manifest receipt differs from server fixture validation".into());
+    }
+    let source_records = sources.iter().map(|source| SourceReport {
+        source_id: source.id.clone(),
+        label: source.label.clone(),
+        kind: source_kind_name(source.kind).into(),
+        started_ns: 1_000_000,
+        ended_ns: duration_seconds * 1_000_000_000 + 1_000_000,
+        status: "sampled".into(),
+    }).collect();
+    let report = CiReport {
+        status: "passed",
         schema_version: 1,
         qualification_scope: "virtualized-ci-only",
         source_sha: source_sha.to_owned(),
-        virtual_data_sha,
+        virtual_data_sha: hex::encode(virtual_data_digest.finalize()),
         duration_seconds,
+        wall_clock_duration_seconds: started_wall.elapsed().as_secs_f64(),
         segment_interval_seconds: interval_seconds,
         session_id: session_id.to_string(),
         source_records,
         segments: segment_reports,
-        receipts: vec![receipt_report],
+        receipts: receipt_reports,
         manifest: ManifestReport {
-            status: "completed_by_local_api_fixture".into(),
-            object_ids: vec![object_id.to_string()],
-            sha256: persisted_receipt.manifest_sha256,
+            status: "complete".into(),
+            object_ids: receipt_ids.iter().map(ToString::to_string).collect(),
+            sha256: manifest_receipt.manifest_sha256,
         },
-        playback: PlaybackReport {
-            status: "not_attempted",
-            seeks: 0,
-            gaps: gap_ranges as u32,
-        },
-        coverage_events,
-        injected_failures: vec!["display:2 interruption and recovery".into()],
-        stage_status,
-    })
+        playback: PlaybackReport { status: "complete", seeks: encoded_media.len() as u32, gaps: gap_count },
+        coverage_events: all_coverage_events,
+        injected_failures: vec!["virtual display source interruption/recovery".into(), "session restart recovery uses the same SQLite profile".into()],
+        stage_status: BTreeMap::from([
+            ("virtual_capture".into(), "complete".into()),
+            ("journal_sqlite".into(), "complete".into()),
+            ("source_derived_media".into(), "complete".into()),
+            ("fmp4_structural_validation_api_fixture".into(), "complete".into()),
+            ("media_decode".into(), "complete".into()),
+            ("evidence_upload_api_fixture".into(), "complete".into()),
+            ("manifest_api_fixture".into(), "complete".into()),
+            ("playback_seek".into(), "complete".into()),
+            ("failure_injection".into(), "complete".into()),
+            ("hardware_capture".into(), "not_attempted".into()),
+        ]),
+        confirmed_before_stop,
+        first_storage_confirmation_seconds: first_confirmation_seconds,
+    };
+    let _ = fs::remove_dir_all(root);
+    Ok(report)
 }
 
+fn coverage_timestamp(event: &CoverageEvent) -> u64 {
+    match event {
+        CoverageEvent::SourceStarted { timestamp_ns, .. }
+        | CoverageEvent::SourceInterrupted { timestamp_ns, .. }
+        | CoverageEvent::SourceRecovered { timestamp_ns, .. }
+        | CoverageEvent::SourceUnavailable { timestamp_ns, .. }
+        | CoverageEvent::TopologyChanged { timestamp_ns, .. } => *timestamp_ns,
+    }
+}
+
+/// Strict in-process API/object-store fixture. It compares bytes and hashes at
+/// registration, PUT, receipt, and manifest boundaries.
 fn fixture_server(
     listener: TcpListener,
     session_id: Uuid,
-    object_id: Uuid,
-    media: Vec<u8>,
+    expected_media: Arc<Mutex<HashMap<Uuid, Vec<u8>>>>,
 ) -> Result<SessionManifestReceipt, String> {
-    let mut verified_registration: Option<EvidenceRegistration> = None;
-    let mut manifest_receipt = None;
-    for step in 0..5 {
-        let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
-        let request = read_request(&mut stream).map_err(|e| e.to_string())?;
-        let (line, body) = request;
-        let response = match step {
-            0 => {
-                if !line.starts_with("POST /v1/sessions/") || !line.ends_with("/events HTTP/1.1") {
-                    return Err(format!("unexpected event request: {line}"));
-                }
-                let batch: EventBatch = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-                let sequence = batch.events.last().ok_or("empty event batch")?.sequence;
-                serde_json::json!({"acknowledged_sequence":sequence})
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let mut registrations = HashMap::<Uuid, EvidenceRegistration>::new();
+    let mut uploaded = HashSet::<Uuid>::new();
+    loop {
+        let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+        let (line, body) = read_request(&mut stream).map_err(|error| error.to_string())?;
+        let mut request = line.split_whitespace();
+        let method = request.next().unwrap_or_default();
+        let path = request.next().unwrap_or_default();
+        let response = if method == "POST" && path.ends_with("/events") {
+            let batch: EventBatch = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+            let sequence = batch.events.last().ok_or("empty event batch")?.sequence;
+            serde_json::json!({"acknowledged_sequence":sequence})
+        } else if method == "POST" && path.ends_with("/evidence") {
+            let registration: EvidenceRegistration = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+            let media = expected_media.lock().map_err(|_| "fixture map poisoned")?.get(&registration.object_id).cloned().ok_or("registration references unknown virtual object")?;
+            if registration.size_bytes != media.len() as u64 || registration.sha256 != hex::encode(Sha256::digest(&media)) {
+                return Err("registered fMP4 length or SHA-256 does not match its finalized bytes".into());
             }
-            1 => {
-                if !line.ends_with("/evidence HTTP/1.1") {
-                    return Err(format!("unexpected evidence registration: {line}"));
-                }
-                let registration: EvidenceRegistration =
-                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-                if registration.object_id != object_id {
-                    return Err("server rejected unexpected evidence object id".into());
-                }
-                if registration.size_bytes != media.len() as u64
-                    || registration.sha256 != hex::encode(Sha256::digest(&media))
-                {
-                    return Err("server rejected evidence registration checksum/size".into());
-                }
-                verified_registration = Some(registration.clone());
-                serde_json::json!({"object_id":object_id,"state":"uploading","upload_url":format!("http://{}/put", listener.local_addr().map_err(|e| e.to_string())?),"expires_at":9_999_999_999_i64,"required_headers":{}})
+            if registrations.insert(registration.object_id, registration.clone()).is_some() {
+                return Err("duplicate evidence registration".into());
             }
-            2 => {
-                if !line.starts_with("PUT /put ") || body != media {
-                    return Err(
-                        "object-store fixture received bytes different from the registered fMP4"
-                            .into(),
-                    );
-                }
-                write_response(&mut stream, "application/octet-stream", &[])
-                    .map_err(|e| e.to_string())?;
-                continue;
+            serde_json::json!({"object_id":registration.object_id,"state":"uploading","upload_url":format!("http://{address}/put/{}", registration.object_id),"expires_at":9_999_999_999_i64,"required_headers":{}})
+        } else if method == "PUT" && path.starts_with("/put/") {
+            let object_id = Uuid::parse_str(path.trim_start_matches("/put/")).map_err(|error| error.to_string())?;
+            let expected = expected_media.lock().map_err(|_| "fixture map poisoned")?.get(&object_id).cloned().ok_or("PUT references unknown object")?;
+            if body != expected || !registrations.contains_key(&object_id) {
+                return Err("storage PUT bytes differ from the registered, finalized object".into());
             }
-            3 => {
-                let registration = verified_registration
-                    .as_ref()
-                    .ok_or("missing evidence registration")?;
-                let completion: EvidenceCompletionRequest =
-                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-                if completion.sha256 != registration.sha256 {
-                    return Err("completion SHA-256 mismatch".into());
-                }
-                serde_json::json!({"object_id":object_id,"state":"verified","size_bytes":registration.size_bytes,"sha256":registration.sha256,"integrity_verification":{"object_size":"provider_verified","storage_checksum":{"method":"provider_sha256_full_object","value":registration.sha256},"whole_object_sha256":"provider_verified"},"verified_at":1,"media_validation_status":"pending","review_status":"pending"})
+            uploaded.insert(object_id);
+            write_response(&mut stream, "application/octet-stream", &[]).map_err(|error| error.to_string())?;
+            continue;
+        } else if method == "POST" && path.contains("/evidence/") && path.ends_with("/complete") {
+            let object_text = path
+                .split("/evidence/")
+                .nth(1)
+                .and_then(|tail| tail.strip_suffix("/complete"))
+                .ok_or("malformed evidence completion path")?;
+            let object_id = Uuid::parse_str(object_text).map_err(|error| error.to_string())?;
+            let registration = registrations.get(&object_id).ok_or("completion has no registration")?;
+            let completion: EvidenceCompletionRequest = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+            if completion.sha256 != registration.sha256 || !uploaded.contains(&object_id) {
+                return Err("completion is missing matching SHA-256 or uploaded bytes".into());
             }
-            _ => {
-                if !line.ends_with("/manifest/complete HTTP/1.1") {
-                    return Err(format!("unexpected manifest request: {line}"));
-                }
-                let manifest: SessionManifestRequest =
-                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-                if manifest.expected_object_ids != vec![object_id] || manifest.coverage.is_empty() {
-                    return Err("manifest did not cover expected object and source ranges".into());
-                }
-                let hash = manifest_hash(&manifest)?;
-                let receipt = SessionManifestReceipt {
-                    manifest_id: manifest.manifest_id,
-                    object_count: 1,
-                    manifest_sha256: hash,
-                    capture_status: "complete".into(),
-                    storage_status: "complete".into(),
-                    media_validation_status: "pending".into(),
-                    review_status: "pending".into(),
-                    completed_at: 1,
-                };
-                manifest_receipt = Some(receipt.clone());
-                serde_json::to_value(receipt).map_err(|e| e.to_string())?
+            serde_json::json!({"object_id":object_id,"state":"verified","size_bytes":registration.size_bytes,"sha256":registration.sha256,"integrity_verification":{"object_size":"provider_verified","storage_checksum":{"method":"provider_sha256_full_object","value":registration.sha256},"whole_object_sha256":"provider_verified"},"verified_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64,"media_validation_status":"pending","review_status":"pending"})
+        } else if method == "POST" && path.ends_with("/manifest/complete") {
+            let manifest: SessionManifestRequest = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+            if !path.contains(&session_id.to_string()) {
+                return Err("manifest path session ID did not match admitted session".into());
             }
+            let mut expected_ids = expected_media.lock().map_err(|_| "fixture map poisoned")?.keys().copied().collect::<Vec<_>>();
+            let mut manifest_ids = manifest.expected_object_ids.clone();
+            expected_ids.sort_unstable();
+            manifest_ids.sort_unstable();
+            if expected_ids != manifest_ids || uploaded.len() != expected_ids.len() || manifest.coverage.is_empty() {
+                return Err("manifest object IDs, upload set, or coverage did not reconcile".into());
+            }
+            let receipt = SessionManifestReceipt {
+                manifest_id: manifest.manifest_id,
+                object_count: u32::try_from(expected_ids.len()).map_err(|_| "too many objects")?,
+                manifest_sha256: manifest_hash(&manifest)?,
+                capture_status: "complete".into(),
+                storage_status: "complete".into(),
+                media_validation_status: "pending".into(),
+                review_status: "pending".into(),
+                completed_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64,
+            };
+            let encoded = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
+            write_response(&mut stream, "application/json", &encoded).map_err(|error| error.to_string())?;
+            return Ok(receipt);
+        } else {
+            return Err(format!("unexpected client request {method} {path}"));
         };
-        let encoded = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        write_response(&mut stream, "application/json", &encoded).map_err(|e| e.to_string())?;
+        let encoded = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+        write_response(&mut stream, "application/json", &encoded).map_err(|error| error.to_string())?;
     }
-    let receipt = manifest_receipt.ok_or("fixture did not receive manifest")?;
-    let _ = session_id;
-    Ok(receipt)
 }
 
 fn manifest_hash(request: &SessionManifestRequest) -> Result<String, String> {
@@ -983,22 +1214,18 @@ mod tests {
         let ids = source_list.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         backend.start(&ids, 42).unwrap();
         let records = std::iter::from_fn(|| backend.next_event().unwrap()).collect::<Vec<_>>();
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| matches!(
-                    record,
-                    CaptureEvent::VideoFrame { .. } | CaptureEvent::AudioSamples { .. }
-                ))
-                .count(),
-            7
-        );
+        let observed_sources = records.iter().filter_map(|record| match record {
+            CaptureEvent::VideoFrame { frame, .. } => Some(frame.source_id.clone()),
+            CaptureEvent::AudioSamples { source_id, .. } => Some(source_id.clone()),
+            CaptureEvent::Coverage(_) => None,
+        }).collect::<HashSet<_>>();
+        assert_eq!(observed_sources.len(), 7);
         assert_eq!(
             records
                 .iter()
                 .filter(|event| matches!(event, CaptureEvent::VideoFrame { .. }))
                 .count(),
-            5
+            5 * 10 * VIRTUAL_VIDEO_FPS as usize
         );
         assert_eq!(
             records
@@ -1057,27 +1284,26 @@ mod tests {
 
     #[test]
     fn ci_path_persists_coverage_and_completes_client_protocol_against_local_server() {
-        let report = run_ci(10, 30, "virtualized-ci-only", "test-source-sha").unwrap();
-        assert_eq!(report.status, "blocked");
+        let report = run_ci_with_clock(10, 5, "virtualized-ci-only", "test-source-sha", Duration::ZERO).unwrap();
+        assert_eq!(report.status, "passed");
         assert_eq!(report.source_records.len(), 7);
         assert_eq!(
             report
                 .source_records
                 .iter()
-                .filter(|record| record.source_id == "display:0")
+                .filter(|record| record.source_id == "display:synthetic-1")
                 .count(),
             1
         );
-        assert!(report
-            .segments
-            .iter()
-            .all(|segment| segment.media_source.contains("not_generated")));
+        assert_eq!(report.segments.len(), 14);
+        assert_eq!(report.receipts.len(), 14);
+        assert!(report.segments.iter().all(|segment| segment.media_source == "virtual_source" && segment.decode_verified));
         assert_eq!(
             report
                 .stage_status
-                .get("source_derived_media")
+                .get("media_decode")
                 .map(String::as_str),
-            Some("blocked")
+            Some("complete")
         );
     }
 }

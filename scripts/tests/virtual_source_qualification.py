@@ -58,6 +58,9 @@ def validate_client_report(report: object, requested_duration: int, requested_in
         errors.append("client report source_sha does not match this CI commit")
     if type(report.get("duration_seconds")) is not int or report["duration_seconds"] < requested_duration:
         errors.append(f"observed capture was shorter than {requested_duration} seconds")
+    wall_duration = report.get("wall_clock_duration_seconds")
+    if not isinstance(wall_duration, (int, float)) or wall_duration < requested_duration:
+        errors.append(f"virtual-source run did not remain active for {requested_duration} wall-clock seconds")
     interval = report.get("segment_interval_seconds")
     if type(interval) is not int or interval <= 0 or interval > requested_interval:
         errors.append("sampling_interval_seconds must be positive and meet the requested cadence")
@@ -117,6 +120,12 @@ def validate_client_report(report: object, requested_duration: int, requested_in
             receipt_ids.add(object_id)
     if len(receipt_ids) < 2:
         errors.append("at least two distinct segment receipts must be confirmed before stop")
+    confirmed_before_stop = report.get("confirmed_before_stop")
+    if type(confirmed_before_stop) is not int or confirmed_before_stop < 2:
+        errors.append("client did not report two storage-confirmed objects before capture stop")
+    first_confirmation = report.get("first_storage_confirmation_seconds")
+    if not isinstance(first_confirmation, (int, float)) or first_confirmation < 0 or first_confirmation > 60:
+        errors.append("first storage confirmation was not reported within 60 seconds")
     manifest = report.get("manifest")
     if not isinstance(manifest, dict):
         errors.append("manifest report is missing")
