@@ -62,6 +62,24 @@ async fn ci_run_virtual_qualification(
     source_sha: String,
 ) -> Result<virtual_capture::CiReport, String> {
     tokio::task::spawn_blocking(move || {
+        match (
+            std::env::var("PROCTORING_VIRTUAL_SESSION_ID").ok(),
+            std::env::var("PROCTORING_VIRTUAL_SESSION_CREDENTIAL").ok(),
+        ) {
+            (Some(session_id), Some(credential)) => {
+                return virtual_capture::run_ci_against_server(
+                    duration_seconds,
+                    interval_seconds,
+                    "virtualized-ci-only",
+                    &source_sha,
+                    session_id.parse().map_err(|_| "invalid synthetic session ID")?,
+                    credential,
+                    "http://server:8080",
+                );
+            }
+            (None, None) => {}
+            _ => return Err("incomplete synthetic Compose admission".into()),
+        }
         virtual_capture::run_ci(
             duration_seconds,
             interval_seconds,

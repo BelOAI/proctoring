@@ -94,6 +94,32 @@ jobs:
           else
             npx tauri build --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
           fi
+      - name: Admit installed Linux client through the isolated API
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FMP4_E2E_REPO="$GITHUB_WORKSPACE"
+          export FMP4_E2E_KEY_DIR="$RUNNER_TEMP/installed-tauri-keys"
+          export FMP4_E2E_REPORT_DIR="$RUNNER_TEMP/installed-tauri-compose-reports"
+          export FMP4_E2E_API_PORT=8080
+          mkdir -p "$FMP4_E2E_REPORT_DIR"
+          for key in FMP4_E2E_REPO FMP4_E2E_KEY_DIR FMP4_E2E_REPORT_DIR FMP4_E2E_API_PORT; do
+            echo "$key=${!key}" >> "$GITHUB_ENV"
+          done
+          echo "127.0.0.1 server s3" | sudo tee -a /etc/hosts
+          python3 - <<'PYCODE'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from synthetic_control_load import create_keypair
+          create_keypair(Path(os.environ["FMP4_E2E_KEY_DIR"]), "installed-tauri-ci")
+          PYCODE
+          docker build --platform linux/amd64 -t proctoring-ci/server:candidate --file services/server/Dockerfile .
+          compose=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml)
+          "${compose[@]}" up -d server
+          python3 scripts/admit_installed_tauri_ci.py
+          "${compose[@]}" stop oidc
       - name: Install app and run embedded WebDriver on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -109,7 +135,9 @@ jobs:
           python3 ../scripts/tests/virtual_source_qualification.py \
             --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
             --source-sha "$GITHUB_SHA" \
-            --validate-report "$PROCTORING_E2E_REPORT"
+            --validate-report "$PROCTORING_E2E_REPORT" --expect-compose
+          cd ..
+          python3 scripts/reconcile_installed_tauri_ci.py "$RUNNER_TEMP/installed-tauri-reconciliation.json"
       - name: Install app and run embedded WebDriver on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -148,6 +176,9 @@ jobs:
             --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
             --source-sha "$GITHUB_SHA" \
             --validate-report "$PROCTORING_E2E_REPORT"
+      - name: Tear down installed Linux client services
+        if: always() && runner.os == 'Linux' && env.FMP4_E2E_REPO != ''
+        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml down --volumes --remove-orphans
       - name: Retain installed qualification report
         if: always()
         uses: actions/upload-artifact@v4

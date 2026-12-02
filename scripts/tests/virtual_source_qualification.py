@@ -141,7 +141,8 @@ def write_report(path: Path, report: dict) -> None:
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def validate_client_report(report: object, requested_duration: int, requested_interval: int, source_sha: str) -> list[str]:
+def validate_client_report(report: object, requested_duration: int, requested_interval: int,
+                           source_sha: str, expect_compose: bool = False) -> list[str]:
     errors: list[str] = []
     if not isinstance(report, dict):
         return ["client report root must be a JSON object"]
@@ -301,6 +302,13 @@ def validate_client_report(report: object, requested_duration: int, requested_in
     errors.extend(scenario_errors)
     stages = report.get("stage_status")
     required_stages = {"virtual_capture", "journal_sqlite", "source_derived_media", "fmp4_structural_validation_api_fixture", "media_decode", "evidence_upload_api_fixture", "manifest_api_fixture", "playback_seek", "failure_injection"}
+    if expect_compose:
+        required_stages -= {
+            "fmp4_structural_validation_api_fixture", "evidence_upload_api_fixture", "manifest_api_fixture",
+        }
+        required_stages.add("compose_api_postgres_s3mock")
+        if report.get("server_environment") != "compose_postgresql_s3mock":
+            errors.append("the installed Linux client did not use the Compose stack")
     if not isinstance(stages, dict):
         errors.append("stage_status map is missing")
     else:
@@ -322,6 +330,7 @@ def main() -> int:
         type=Path,
         help="validate an already-produced client report instead of launching a client command",
     )
+    parser.add_argument("--expect-compose", action="store_true")
     parser.add_argument("--source-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--source-scope", default="virtualized-ci-only")
     args = parser.parse_args()
@@ -334,7 +343,7 @@ def main() -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"virtual-source report validation failed: cannot read client JSON report ({type(exc).__name__})", file=sys.stderr)
             return 1
-        errors = validate_client_report(client_report, duration, interval, args.source_sha)
+        errors = validate_client_report(client_report, duration, interval, args.source_sha, args.expect_compose)
         if errors:
             print("virtual-source report validation failed: " + "; ".join(errors), file=sys.stderr)
             return 1
@@ -395,7 +404,7 @@ def main() -> int:
             else:
                 try:
                     client_report = json.loads(json_path.read_text(encoding="utf-8"))
-                    errors = validate_client_report(client_report, duration, interval, args.source_sha)
+                    errors = validate_client_report(client_report, duration, interval, args.source_sha, args.expect_compose)
                 except (OSError, json.JSONDecodeError) as exc:
                     errors = [f"cannot read client JSON report: {type(exc).__name__}"]
                     client_report = None
