@@ -381,9 +381,10 @@ final class SegmentRecorderTests: XCTestCase {
                                 ).nativeSampleBuffer
                             ))
                         }
-                        // Feed all video sources at the same 30fps ticks, then
-                        // wait once so AVAssetWriter can drain its inputs.
-                        Thread.sleep(forTimeInterval: 1.0 / 30.0 + 0.005)
+                        // Preserve 30fps media timestamps while giving the
+                        // five independent real-time writers extra wall-clock
+                        // drain time on loaded CI hosts.
+                        Thread.sleep(forTimeInterval: 1.0 / 30.0 + 0.012)
                     }
                 }
                 for sourceID in ["microphone:synthetic", "systemAudio:synthetic"] {
@@ -437,7 +438,7 @@ final class SegmentRecorderTests: XCTestCase {
                 )
                 let windowEndOffset = windowStartOffset + UInt64(windowDurationSeconds) * 1_000_000_000
                 var firstIncludedFrameOffset = windowStartOffset
-                if sourceID == "display:synthetic-3" {
+                if sourceID == "display:synthetic-3", windowStartOffset == interruptionStartNanoseconds {
                     let localFrameCount = windowDurationSeconds * 30
                     firstIncludedFrameOffset = (0..<localFrameCount).map { frameIndex in
                         windowStartOffset + UInt64(frameIndex) * 1_000_000_000 / 30
@@ -477,11 +478,16 @@ final class SegmentRecorderTests: XCTestCase {
                 expectedVideoFrames = includedFrames.count
             }
             let expectedDurationMs = object.endedAtMs - object.startedAtMs
+            let windowEndOffset = windowStartOffset + UInt64(windowDurationSeconds) * 1_000_000_000
+            let expectedInterruptionGap = object.sourceID == "display:synthetic-3"
+                && windowStartOffset < interruptionStartNanoseconds
+                && windowEndOffset >= recoveryNanoseconds
             try await assertReadableMedia(
                 at: url,
                 contentType: object.contentType,
                 expectedVideoFrames: expectedVideoFrames,
-                expectedDurationMs: expectedDurationMs
+                expectedDurationMs: expectedDurationMs,
+                expectedInterruptionGap: expectedInterruptionGap
             )
         }
         let manifestURL = outputDirectory.appendingPathComponent("manifest.json")
@@ -607,7 +613,8 @@ final class SegmentRecorderTests: XCTestCase {
         at url: URL,
         contentType: String,
         expectedVideoFrames: Int?,
-        expectedDurationMs: Int64
+        expectedDurationMs: Int64,
+        expectedInterruptionGap: Bool
     ) async throws {
         let asset = AVURLAsset(url: url)
         let type: AVMediaType = contentType == "video/mp4" ? .video : .audio
@@ -625,14 +632,14 @@ final class SegmentRecorderTests: XCTestCase {
         var firstPresentation: CMTime?
         var decodedEnd = CMTime.invalid
         var previousPresentation: CMTime?
-        var maximumPresentationGap = CMTime.zero
+        var presentationGaps: [Double] = []
         while let sample = output.copyNextSampleBuffer() {
             decodedCount += 1
             let presentation = CMSampleBufferGetPresentationTimeStamp(sample)
             if firstPresentation == nil { firstPresentation = presentation }
             if let previousPresentation {
                 let gap = CMTimeSubtract(presentation, previousPresentation)
-                maximumPresentationGap = CMTimeMaximum(maximumPresentationGap, gap)
+                presentationGaps.append(gap.seconds)
                 decodedEnd = presentation
             }
             let duration = CMSampleBufferGetDuration(sample)
@@ -645,11 +652,16 @@ final class SegmentRecorderTests: XCTestCase {
         XCTAssertGreaterThan(decodedCount, 0)
         if let expectedVideoFrames {
             XCTAssertEqual(decodedCount, expectedVideoFrames, "\(url.lastPathComponent) should retain the 30fps frame cadence")
-            XCTAssertLessThanOrEqual(
-                maximumPresentationGap.seconds,
-                1.5 / 30.0,
-                "\(url.lastPathComponent) must not contain a multi-frame video gap"
-            )
+            let largeGaps = presentationGaps.filter { $0 > 1.5 / 30.0 }
+            if expectedInterruptionGap {
+                XCTAssertEqual(largeGaps.count, 1, "only the injected interruption may create a multi-frame gap")
+                if let interruptionGap = largeGaps.first {
+                    XCTAssertLessThanOrEqual(abs(interruptionGap - 9.0 / 30.0), 0.002,
+                                             "the injected interruption should span exactly the omitted 8 frame ticks")
+                }
+            } else {
+                XCTAssertTrue(largeGaps.isEmpty, "\(url.lastPathComponent) must not contain a multi-frame video gap")
+            }
             if let previousPresentation {
                 decodedEnd = CMTimeAdd(previousPresentation, CMTime(value: 1, timescale: 30))
             }
