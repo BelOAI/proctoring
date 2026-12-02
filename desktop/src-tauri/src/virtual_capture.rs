@@ -1098,62 +1098,25 @@ fn run_ci_internal(
             if let CaptureEvent::Coverage(coverage) = event {
                 let timestamp = coverage_timestamp(coverage);
                 if timestamp >= window_start_ns && timestamp < window_end_ns {
-                    let payload =
-                        serde_json::to_vec(coverage).map_err(|error| error.to_string())?;
+                    let durable_event = durable_coverage_event(coverage);
+                    let payload = serde_json::to_vec(&durable_event.payload)
+                        .map_err(|error| error.to_string())?;
                     journal
                         .lock()
                         .map_err(|_| "journal lock poisoned")?
                         .append_event_next(
                             session_id,
-                            "capture.coverage",
-                            SESSION_ORIGIN_MS + (timestamp / 1_000_000) as i64,
+                            durable_event.event_type,
+                            durable_event.occurred_at_ms,
                             &payload,
                         )
                         .map_err(|error| format!("persist coverage event: {error}"))?;
-                    match coverage {
-                        CoverageEvent::SourceInterrupted {
-                            source_id,
-                            timestamp_ns,
-                            ..
-                        } => {
-                            let gap_start = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
-                            journal
-                                .lock()
-                                .map_err(|_| "journal lock poisoned")?
-                                .record_coverage(
-                                    session_id,
-                                    &CoverageRange {
-                                        source_id: source_id.clone(),
-                                        started_at_ms: gap_start,
-                                        ended_at_ms: gap_start + 251,
-                                        state: CoverageState::Gap,
-                                    },
-                                )
-                                .map_err(|error| format!("persist source gap: {error}"))?;
-                        }
-                        CoverageEvent::SourceUnavailable {
-                            source_id,
-                            timestamp_ns,
-                            ..
-                        } => {
-                            let gap_start = SESSION_ORIGIN_MS + (*timestamp_ns / 1_000_000) as i64;
-                            journal
-                                .lock()
-                                .map_err(|_| "journal lock poisoned")?
-                                .record_coverage(
-                                    session_id,
-                                    &CoverageRange {
-                                        source_id: source_id.clone(),
-                                        started_at_ms: gap_start,
-                                        ended_at_ms: gap_start + 1,
-                                        state: CoverageState::Unavailable,
-                                    },
-                                )
-                                .map_err(|error| {
-                                    format!("persist unavailable source range: {error}")
-                                })?;
-                        }
-                        _ => {}
+                    if let Some(range) = &durable_event.coverage_range {
+                        journal
+                            .lock()
+                            .map_err(|_| "journal lock poisoned")?
+                            .record_coverage(session_id, range)
+                            .map_err(|error| format!("persist source coverage range: {error}"))?;
                     }
                     all_coverage_events
                         .push(serde_json::to_value(coverage).map_err(|error| error.to_string())?);
@@ -2135,6 +2098,107 @@ fn coverage_timestamp(event: &CoverageEvent) -> u64 {
     }
 }
 
+struct DurableCoverageEvent {
+    event_type: &'static str,
+    occurred_at_ms: i64,
+    payload: serde_json::Value,
+    coverage_range: Option<CoverageRange>,
+}
+
+fn durable_coverage_event(event: &CoverageEvent) -> DurableCoverageEvent {
+    let event_time_ms = |timestamp_ns: u64| {
+        SESSION_ORIGIN_MS.saturating_add((timestamp_ns / 1_000_000).min(i64::MAX as u64) as i64)
+    };
+    match event {
+        CoverageEvent::SourceStarted {
+            source_id,
+            timestamp_ns,
+        } => DurableCoverageEvent {
+            event_type: "capture.source_started",
+            occurred_at_ms: event_time_ms(*timestamp_ns),
+            payload: serde_json::json!({
+                "sourceId": source_id,
+                "timestampNs": timestamp_ns,
+            }),
+            coverage_range: None,
+        },
+        CoverageEvent::SourceInterrupted {
+            source_id,
+            timestamp_ns,
+            reason,
+        } => {
+            let started_at_ms = event_time_ms(*timestamp_ns);
+            let range = CoverageRange {
+                source_id: source_id.clone(),
+                started_at_ms,
+                ended_at_ms: started_at_ms.saturating_add(251),
+                state: CoverageState::Gap,
+            };
+            DurableCoverageEvent {
+                event_type: "capture.coverage_gap",
+                occurred_at_ms: started_at_ms,
+                payload: serde_json::json!({
+                    "sourceId": range.source_id,
+                    "startedAtMs": range.started_at_ms,
+                    "endedAtMs": range.ended_at_ms,
+                    "state": "gap",
+                    "reason": reason,
+                }),
+                coverage_range: Some(range),
+            }
+        }
+        CoverageEvent::SourceRecovered {
+            source_id,
+            timestamp_ns,
+        } => DurableCoverageEvent {
+            event_type: "capture.source_recovered",
+            occurred_at_ms: event_time_ms(*timestamp_ns),
+            payload: serde_json::json!({
+                "sourceId": source_id,
+                "timestampNs": timestamp_ns,
+            }),
+            coverage_range: None,
+        },
+        CoverageEvent::SourceUnavailable {
+            source_id,
+            timestamp_ns,
+            reason,
+        } => {
+            let started_at_ms = event_time_ms(*timestamp_ns);
+            let range = CoverageRange {
+                source_id: source_id.clone(),
+                started_at_ms,
+                ended_at_ms: started_at_ms.saturating_add(1),
+                state: CoverageState::Unavailable,
+            };
+            DurableCoverageEvent {
+                event_type: "capture.source_unavailable",
+                occurred_at_ms: started_at_ms,
+                payload: serde_json::json!({
+                    "sourceId": range.source_id,
+                    "startedAtMs": range.started_at_ms,
+                    "endedAtMs": range.ended_at_ms,
+                    "state": "unavailable",
+                    "reason": reason,
+                }),
+                coverage_range: Some(range),
+            }
+        }
+        CoverageEvent::TopologyChanged {
+            timestamp_ns,
+            source_ids,
+        } => DurableCoverageEvent {
+            event_type: "capture.topology_changed",
+            occurred_at_ms: event_time_ms(*timestamp_ns),
+            payload: serde_json::json!({
+                "timestampNs": timestamp_ns,
+                "sourceIds": source_ids,
+            }),
+            coverage_range: None,
+        },
+    }
+}
+
 /// Strict in-process API/object-store fixture. It compares bytes and hashes at
 /// registration, PUT, receipt, and manifest boundaries.
 fn fixture_server(
@@ -2365,6 +2429,61 @@ pub fn write_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_disappearance_emits_manifest_reconcilable_coverage_events() {
+        let gap = durable_coverage_event(&CoverageEvent::SourceInterrupted {
+            source_id: "display:synthetic-3".into(),
+            timestamp_ns: 5_000_000_000,
+            reason: "deterministic virtual sleep interruption".into(),
+        });
+        let gap_range = gap.coverage_range.as_ref().unwrap();
+        assert_eq!(gap.event_type, "capture.coverage_gap");
+        assert_eq!(gap.occurred_at_ms, 6_000);
+        assert_eq!(gap_range.source_id, "display:synthetic-3");
+        assert_eq!(
+            (gap_range.started_at_ms, gap_range.ended_at_ms),
+            (6_000, 6_251)
+        );
+        assert_eq!(gap_range.state, CoverageState::Gap);
+        assert_eq!(
+            gap.payload,
+            serde_json::json!({
+                "sourceId": gap_range.source_id,
+                "startedAtMs": gap_range.started_at_ms,
+                "endedAtMs": gap_range.ended_at_ms,
+                "state": "gap",
+                "reason": "deterministic virtual sleep interruption",
+            })
+        );
+
+        let unavailable = durable_coverage_event(&CoverageEvent::SourceUnavailable {
+            source_id: "display:synthetic-3".into(),
+            timestamp_ns: 5_125_000_000,
+            reason: "deterministic virtual source disappearance".into(),
+        });
+        let unavailable_range = unavailable.coverage_range.as_ref().unwrap();
+        assert_eq!(unavailable.event_type, "capture.source_unavailable");
+        assert_eq!(unavailable.occurred_at_ms, 6_125);
+        assert_eq!(
+            (
+                unavailable_range.started_at_ms,
+                unavailable_range.ended_at_ms,
+            ),
+            (6_125, 6_126)
+        );
+        assert_eq!(unavailable_range.state, CoverageState::Unavailable);
+        assert_eq!(
+            unavailable.payload,
+            serde_json::json!({
+                "sourceId": unavailable_range.source_id,
+                "startedAtMs": unavailable_range.started_at_ms,
+                "endedAtMs": unavailable_range.ended_at_ms,
+                "state": "unavailable",
+                "reason": "deterministic virtual source disappearance",
+            })
+        );
+    }
 
     #[test]
     fn virtual_crash_child_entrypoint() {
