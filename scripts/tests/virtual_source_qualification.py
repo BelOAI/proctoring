@@ -11,6 +11,7 @@ qualification.
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 import json
 import math
 import os
@@ -167,9 +168,6 @@ def validate_client_report(report: object, requested_duration: int, requested_in
         errors.append("client report includes a missing or non-virtual source record")
     elif any(source.get("status") != "sampled" for source in sources):
         errors.append("one or more virtual sources were not sampled")
-    # Current Rust reports expose only the run-wide earliest confirmation.
-    # Per-source timing becomes enforceable when they add
-    # `first_storage_confirmation_seconds_by_source: {source_id: seconds}`.
     source_confirmation_times = report.get("first_storage_confirmation_seconds_by_source")
     if source_confirmation_times is not None:
         active_source_ids = {
@@ -234,12 +232,47 @@ def validate_client_report(report: object, requested_duration: int, requested_in
             if type(receipt.get("confirmed_at")) is not int:
                 errors.append(f"receipt for segment {object_id} has no confirmation time")
                 continue
+            if object_id in receipt_ids:
+                errors.append(f"duplicate receipt for segment {object_id}")
             receipt_ids.add(object_id)
     if len(receipt_ids) < 2:
         errors.append("at least two distinct segment receipts must be confirmed before stop")
     confirmed_before_stop = report.get("confirmed_before_stop")
     if type(confirmed_before_stop) is not int or confirmed_before_stop < 2:
         errors.append("client did not report two storage-confirmed objects before capture stop")
+    if receipt_ids != segment_ids:
+        errors.append("storage receipt set does not match finalized segments")
+    if requested_duration >= 300:
+        before_stop = report.get("confirmed_object_ids_before_stop")
+        if (not isinstance(before_stop, list)
+                or not all(isinstance(object_id, str) for object_id in before_stop)
+                or len(set(before_stop)) != confirmed_before_stop
+                or not set(before_stop) <= receipt_ids):
+            errors.append("nightly pre-stop confirmations must identify distinct verified receipts")
+        else:
+            sampled_sources = [source for source in sources if isinstance(source, dict)] if isinstance(sources, list) else []
+            counts = Counter(
+                source["kind"] for source in sampled_sources
+                if isinstance(source.get("kind"), str)
+            )
+            if counts != {"display": 4, "camera": 1, "microphone": 1, "system_audio": 1}:
+                errors.append("nightly requires four displays, camera, microphone and system audio")
+            if not isinstance(source_confirmation_times, dict):
+                errors.append("nightly requires first confirmation timing for every source")
+            windows_by_source = defaultdict(set)
+            for object_id in before_stop:
+                segment = segment_by_id[object_id]
+                source_id = segment.get("source_id")
+                index = segment.get("segment_index")
+                if isinstance(source_id, str) and type(index) is int:
+                    windows_by_source[source_id].add(index)
+            for source in sampled_sources:
+                if not isinstance(source.get("source_id"), str):
+                    continue
+                source_id = source["source_id"]
+                windows = windows_by_source[source_id]
+                if not any(window + 1 in windows for window in windows):
+                    errors.append(f"{source_id}: no two consecutive windows confirmed before stop")
     first_confirmation = report.get("first_storage_confirmation_seconds")
     if (not isinstance(first_confirmation, (int, float)) or isinstance(first_confirmation, bool)
             or not math.isfinite(first_confirmation) or first_confirmation < 0 or first_confirmation > 60):

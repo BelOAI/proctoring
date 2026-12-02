@@ -480,6 +480,7 @@ pub struct CiReport {
     failure_scenarios: Vec<FailureScenarioReport>,
     stage_status: BTreeMap<String, String>,
     confirmed_before_stop: u32,
+    confirmed_object_ids_before_stop: Vec<String>,
     first_storage_confirmation_seconds: Option<f64>,
     first_storage_confirmation_seconds_by_source: BTreeMap<String, f64>,
 }
@@ -1012,6 +1013,8 @@ fn run_ci_internal(
     let upload_credential = session_credential.clone();
     let upload_confirmed = Arc::new(AtomicUsize::new(0));
     let worker_confirmed = Arc::clone(&upload_confirmed);
+    let upload_confirmed_ids = Arc::new(Mutex::new(std::collections::BTreeSet::<Uuid>::new()));
+    let worker_confirmed_ids = Arc::clone(&upload_confirmed_ids);
     let upload_first_confirmation = Arc::new(Mutex::new(None::<f64>));
     let worker_first_confirmation = Arc::clone(&upload_first_confirmation);
     let upload_source_ids = Arc::new(Mutex::new(HashMap::<Uuid, String>::new()));
@@ -1047,7 +1050,12 @@ fn run_ci_internal(
                 ));
             }
             if !report.confirmed.is_empty() {
-                worker_confirmed.fetch_add(report.confirmed.len(), Ordering::SeqCst);
+                let mut confirmed_ids = worker_confirmed_ids
+                    .lock()
+                    .map_err(|_| "confirmed object IDs poisoned")?;
+                confirmed_ids.extend(report.confirmed.iter().copied());
+                worker_confirmed.store(confirmed_ids.len(), Ordering::SeqCst);
+                drop(confirmed_ids);
                 let confirmed_at = upload_started.elapsed().as_secs_f64();
                 let source_ids = worker_source_ids
                     .lock()
@@ -1319,10 +1327,16 @@ fn run_ci_internal(
         }
     }
 
+    let confirmed_object_ids_before_stop = upload_confirmed_ids
+        .lock()
+        .map_err(|_| "confirmed object IDs poisoned")?
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     backend
         .stop()
         .map_err(|error| format!("stop virtual capture: {error:?}"))?;
-    let confirmed_before_stop = upload_confirmed.load(Ordering::SeqCst) as u32;
+    let confirmed_before_stop = confirmed_object_ids_before_stop.len() as u32;
     if confirmed_before_stop < 2 {
         let _ = wake_tx.send(true);
         let _ = uploader.join();
@@ -1533,6 +1547,7 @@ fn run_ci_internal(
             ("hardware_capture".into(), "not_attempted".into()),
         ]),
         confirmed_before_stop,
+        confirmed_object_ids_before_stop,
         first_storage_confirmation_seconds: first_confirmation_seconds,
         first_storage_confirmation_seconds_by_source: first_confirmation_by_source_seconds,
     };

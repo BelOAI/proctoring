@@ -38,7 +38,7 @@ def valid_report() -> dict:
         "wall_clock_duration_seconds": 301.0,
         "confirmed_before_stop": 2,
         "first_storage_confirmation_seconds": 3.5,
-        "segment_interval_seconds": 30,
+        "segment_interval_seconds": 5,
         "source_records": [{"source_id": "display:ci", "kind": "display", "status": "sampled"}],
         "receipts": [
             {"object_id": item["object_id"], "sha256": item["sha256"],
@@ -59,14 +59,44 @@ def valid_report() -> dict:
 
 class VirtualSourceQualificationReportTests(unittest.TestCase):
     def test_accepts_complete_virtual_only_report(self):
-        self.assertEqual(validate_client_report(valid_report(), 300, 30, "a" * 40), [])
+        self.assertEqual(validate_client_report(valid_report(), 30, 5, "a" * 40), [])
+
+    def test_nightly_requires_two_verified_successive_windows_per_source(self):
+        report = valid_report()
+        report["segment_interval_seconds"] = 30
+        sources = [(f"display:{i}", "display") for i in range(4)]
+        sources += [(kind, kind) for kind in ("camera", "microphone", "system_audio")]
+        report["source_records"] = [
+            {"source_id": source_id, "kind": kind, "status": "sampled"}
+            for source_id, kind in sources
+        ]
+        report["first_storage_confirmation_seconds_by_source"] = dict.fromkeys(
+            (source_id for source_id, _ in sources), 31
+        )
+        segments = [
+            dict(report["segments"][0], object_id=f"{source_id}:{index}", source_id=source_id, segment_index=index)
+            for source_id, _ in sources for index in range(2)
+        ]
+        ids = [segment["object_id"] for segment in segments]
+        report["segments"] = segments
+        report["receipts"] = [
+            dict(report["receipts"][0], object_id=object_id) for object_id in ids
+        ]
+        report["manifest"]["object_ids"] = ids
+        report["confirmed_object_ids_before_stop"] = ids
+        report["confirmed_before_stop"] = len(ids)
+        self.assertEqual(validate_client_report(report, 300, 30, "a" * 40), [])
+        report["confirmed_object_ids_before_stop"] = ids[:-1]
+        report["confirmed_before_stop"] -= 1
+        self.assertIn("system_audio: no two consecutive windows confirmed before stop",
+                      validate_client_report(report, 300, 30, "a" * 40))
 
     def test_rejects_short_run_wrong_sha_and_missing_stage(self):
         report = valid_report()
-        report["duration_seconds"] = 299
+        report["duration_seconds"] = 29
         report["source_sha"] = "b" * 40
         report["stage_status"]["playback_seek"] = "not_attempted"
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("shorter" in error for error in errors))
         self.assertTrue(any("source_sha" in error for error in errors))
         self.assertTrue(any("playback_seek" in error for error in errors))
@@ -76,7 +106,7 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         report["segments"] = report["segments"][:1]
         report["receipts"][0]["sha256"] = "wrong"
         report["manifest"]["object_ids"] = ["foreign-object"]
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("two distinct" in error for error in errors))
         self.assertTrue(any("checksum/size" in error for error in errors))
         self.assertTrue(any("manifest object set" in error for error in errors))
@@ -85,7 +115,7 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         report = valid_report()
         report["source_records"][0]["kind"] = "physical"
         report["segments"][0]["decode_verified"] = False
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("non-virtual" in error for error in errors))
         self.assertTrue(any("decode validation" in error for error in errors))
 
@@ -97,7 +127,7 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         ):
             report = valid_report()
             mutate(report["failure_scenarios"])
-            errors = validate_client_report(report, 300, 30, "a" * 40)
+            errors = validate_client_report(report, 30, 5, "a" * 40)
             self.assertTrue(any("failure scenario" in error or "failure_injection" in error for error in errors))
 
     def test_requires_failure_scenario_evidence_and_exact_ids(self):
@@ -106,18 +136,18 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         report["failure_scenarios"].append(
             {"scenario": "unplanned", "status": "executed", "evidence": "extra"}
         )
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("has no evidence" in error for error in errors))
         self.assertTrue(any("unexpected failure scenarios" in error for error in errors))
 
     def test_validates_per_source_confirmation_times_when_reported(self):
         report = valid_report()
         report["first_storage_confirmation_seconds_by_source"] = {"display:ci": 61}
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("display:ci" in error and "60 seconds" in error for error in errors))
 
         report["first_storage_confirmation_seconds_by_source"] = {"other:source": 3.5}
-        errors = validate_client_report(report, 300, 30, "a" * 40)
+        errors = validate_client_report(report, 30, 5, "a" * 40)
         self.assertTrue(any("do not match active sources" in error for error in errors))
 
     def test_sanitizes_and_bounds_child_diagnostics(self):
