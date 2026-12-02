@@ -4,7 +4,6 @@ use proctoring_contracts::fmp4::{self, TrackKind};
 use proctoring_windows_capture::Fmp4Encoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::os::windows::ffi::OsStrExt;
 use std::{
     ffi::c_void,
     fs,
@@ -215,17 +214,17 @@ struct SourceReader(*mut c_void);
 
 impl SourceReader {
     fn open(path: &Path) -> Result<Self, String> {
-        let canonical = path.canonicalize().map_err(|error| {
+        let normalized_path = source_reader_path(path).map_err(|error| {
             format!("could not canonicalize fMP4 for decode validation: {error}")
         })?;
-        let mut url = canonical.as_os_str().encode_wide().collect::<Vec<_>>();
+        let mut url = normalized_path.encode_utf16().collect::<Vec<_>>();
         url.push(0);
         let mut reader = std::ptr::null_mut();
         let status =
             unsafe { MFCreateSourceReaderFromURL(url.as_ptr(), std::ptr::null_mut(), &mut reader) };
         if status < 0 {
             return Err(format!(
-                "Media Foundation could not open the encoded fMP4: 0x{:08x}",
+                "Media Foundation could not open the encoded fMP4 at {normalized_path}: 0x{:08x}",
                 status as u32
             ));
         }
@@ -280,6 +279,25 @@ impl SourceReader {
             return Err("Media Foundation SourceReader reported a decode error flag".into());
         }
         Ok((flags, sample))
+    }
+}
+
+fn source_reader_path(path: &Path) -> Result<String, std::io::Error> {
+    let canonical = path.canonicalize()?.to_string_lossy().into_owned();
+    Ok(strip_extended_path_prefix(&canonical))
+}
+
+fn strip_extended_path_prefix(canonical: &str) -> String {
+    if let Some(unc) = canonical.strip_prefix("//?/UNC/") {
+        format!(r"\\{unc}")
+    } else if let Some(unc) = canonical.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = canonical.strip_prefix("//?/") {
+        local.to_owned()
+    } else if let Some(local) = canonical.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        canonical.to_owned()
     }
 }
 
@@ -549,5 +567,21 @@ mod tests {
         assert!(matching_input("camera:one", SourceKind::Camera, &event).is_none());
         assert!(matching_input("camera:one", SourceKind::Camera, &coverage).is_none());
         assert!(validate_interval(Duration::from_secs(31)).is_err());
+    }
+
+    #[test]
+    fn removes_extended_windows_prefix_for_source_reader_paths() {
+        assert_eq!(
+            strip_extended_path_prefix(r"\\?\D:\runner\capture.mp4"),
+            r"D:\runner\capture.mp4"
+        );
+        assert_eq!(
+            strip_extended_path_prefix(r"\\?\UNC\server\share\capture.mp4"),
+            r"\\server\share\capture.mp4"
+        );
+        assert_eq!(
+            strip_extended_path_prefix(r"D:\runner\capture.mp4"),
+            r"D:\runner\capture.mp4"
+        );
     }
 }

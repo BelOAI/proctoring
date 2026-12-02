@@ -212,10 +212,18 @@ fn decode_track(path: &Path, kind: TrackKind) -> Result<u64, String> {
     let stream_index = stream.index();
     let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .map_err(|error| format!("could not create decoder context: {error}"))?;
-    let mut decoder = context
-        .decoder()
-        .open()
-        .map_err(|error| format!("could not open encoded media decoder: {error}"))?;
+    let mut decoder = match kind {
+        TrackKind::Video => context
+            .decoder()
+            .video()
+            .map(|decoder| decoder.0)
+            .map_err(|error| format!("could not open encoded video decoder: {error}"))?,
+        TrackKind::Audio => context
+            .decoder()
+            .audio()
+            .map(|decoder| decoder.0)
+            .map_err(|error| format!("could not open encoded audio decoder: {error}"))?,
+    };
     let mut decoded = 0_u64;
     for (stream, packet) in input.packets() {
         if stream.index() != stream_index {
