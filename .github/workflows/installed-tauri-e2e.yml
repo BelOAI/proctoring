@@ -176,9 +176,21 @@ jobs:
             --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
             --source-sha "$GITHUB_SHA" \
             --validate-report "$PROCTORING_E2E_REPORT"
+      - name: Complete the Linux recording analysis job without a model
+        if: runner.os == 'Linux' && inputs.profile == 'extended'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
+          compose=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis)
+          "${compose[@]}" up -d analysis-worker
+          if ! python3 scripts/verify_installed_tauri_worker.py "$RUNNER_TEMP/installed-tauri-analysis.json"; then
+            "${compose[@]}" logs --no-color analysis-worker
+            exit 1
+          fi
       - name: Tear down installed Linux client services
         if: always() && runner.os == 'Linux' && env.FMP4_E2E_REPO != ''
-        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml down --volumes --remove-orphans
+        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis down --volumes --remove-orphans
       - name: Retain installed qualification report
         if: always()
         uses: actions/upload-artifact@v4
