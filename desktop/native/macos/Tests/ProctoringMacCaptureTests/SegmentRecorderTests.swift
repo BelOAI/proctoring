@@ -381,10 +381,6 @@ final class SegmentRecorderTests: XCTestCase {
                                 ).nativeSampleBuffer
                             ))
                         }
-                        // Preserve 30fps media timestamps while giving the
-                        // five independent real-time writers extra wall-clock
-                        // drain time on loaded CI hosts.
-                        Thread.sleep(forTimeInterval: 1.0 / 30.0 + 0.012)
                     }
                 }
                 for sourceID in ["microphone:synthetic", "systemAudio:synthetic"] {
@@ -412,7 +408,6 @@ final class SegmentRecorderTests: XCTestCase {
                                         shiftingPresentationByNanoseconds: windowStart + clipOffset
                                     )
                                 ))
-                                Thread.sleep(forTimeInterval: 0.005)
                             }
                             clipOffset += audioClipDurationNanoseconds
                         }

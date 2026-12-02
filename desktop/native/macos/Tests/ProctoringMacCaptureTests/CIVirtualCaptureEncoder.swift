@@ -144,7 +144,7 @@ public enum CIVirtualCaptureEncoder {
                 nativeSampleBuffer: buffer,
                 payloadByteCount: isVideo ? bytesPerRow * height : CMSampleBufferGetTotalSampleSize(buffer)
             )
-            recorder.consume(.sample(captureSample))
+            recorder.consumeVirtualFixtureSample(captureSample)
         }
         recorder.stop()
         guard !lastTimestampBySource.isEmpty else { throw FixtureError.noSamples }
