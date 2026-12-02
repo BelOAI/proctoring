@@ -42,6 +42,7 @@ COPY --from=review-sdk /workspace/sdks/react-review/package.json /opt/proctoring
 COPY scripts/react-review-browser/package.json scripts/react-review-browser/package-lock.json /opt/review-browser/
 RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --prefix /opt/review-browser \
     && ln -s /opt/review-browser/node_modules /opt/proctoring-review/node_modules
+COPY scripts/react-review-browser/index.html scripts/react-review-browser/main.jsx /opt/review-browser/
 COPY --from=build /workspace/desktop/src-tauri/target/debug/proctoring-virtual-capture \
     /usr/local/bin/proctoring-virtual-capture
 WORKDIR /workspace

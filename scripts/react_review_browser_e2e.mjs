@@ -5,7 +5,7 @@ import { chromium } from "/opt/review-browser/node_modules/playwright/index.mjs"
 const [fixturePath, reportPath] = process.argv.slice(2);
 if (!fixturePath || !reportPath) throw new Error("usage: node react_review_browser_e2e.mjs FIXTURE REPORT");
 const fixture = JSON.parse(await fs.readFile(fixturePath, "utf8"));
-const appRoot = new URL("./react-review-browser/", import.meta.url).pathname;
+const appRoot = "/opt/review-browser";
 const server = await createServer({
   root: appRoot,
   configFile: false,
