@@ -1,5 +1,10 @@
 import hashlib
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,6 +59,42 @@ class Fmp4LinuxE2eTests(unittest.TestCase):
                 self.assertEqual(fixture["size"], len(fixture["bytes"]))
                 self.assertEqual(fixture["sha256"], hashlib.sha256(fixture["bytes"]).hexdigest())
                 self.assertEqual(fixture["content_type"], content_type)
+
+    @unittest.skipUnless(shutil.which("docker"), "Docker Compose is unavailable")
+    def test_compose_runner_receives_source_sha(self):
+        compose_file = SCRIPT.with_name("fmp4_linux_e2e_compose.yml")
+        with tempfile.TemporaryDirectory(prefix="fmp4-compose-config-") as temp_dir:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "FMP4_E2E_REPO": str(SCRIPT.parent.parent),
+                    "FMP4_E2E_KEY_DIR": temp_dir,
+                    "FMP4_E2E_REPORT_DIR": temp_dir,
+                    "GITHUB_SHA": "sha-config-test",
+                }
+            )
+            result = subprocess.run(
+                [
+                    "docker",
+                    "compose",
+                    "-f",
+                    str(compose_file),
+                    "--profile",
+                    "runner",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        config = json.loads(result.stdout)
+        self.assertEqual(
+            config["services"]["runner"]["environment"]["GITHUB_SHA"],
+            "sha-config-test",
+        )
 
 
 if __name__ == "__main__":
