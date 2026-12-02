@@ -274,7 +274,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         reviewer_entitlement = {
             "id": f"fmp4-review-{run_id}", "kind": "reviewer", "host_reference": None,
             "session_id": session_id, "collection_id": collection_id,
-            "scopes": ["review:read"], "capture_policy_version": 1,
+            "scopes": ["review:read", "review:annotate"], "capture_policy_version": 1,
             "recording_deadline": now_s + 3600, "upload_deadline": now_s + 3600 + 7 * 86400,
             "retention_deadline": now_s + 31 * 86400,
         }
@@ -282,6 +282,26 @@ def inside_compose(args: argparse.Namespace) -> int:
             key_path, kid, issuer, "proctoring-synthetic", f"synthetic:reviewer:{run_id}",
             reviewer_entitlement, now_s + 3600,
         )
+        expected_session_revision = 1
+        # Include an authoritative coverage gap so the browser review surface
+        # exercises a real non-playable interval from the Compose API.
+        gap_event = {
+            "sequence": 1,
+            "kind": "capture.coverage_gap",
+            "occurred_at_ms": int(time.time() * 1000),
+            "payload": {"sourceId": "camera:0", "startedAtMs": 2_000, "endedAtMs": 3_000},
+        }
+        status, body, _ = request(
+            f"{api}/v1/sessions/{session_id}/events", "POST", credential, {"events": [gap_event]}
+        )
+        gap_ack = expect(status, (200,), body, "coverage gap event submission")
+        if gap_ack.get("acknowledged_sequence") != 1:
+            raise RuntimeError("coverage gap event was not durably acknowledged")
+        expected_session_revision += 1
+        revision_checks.append({"stage": "coverage gap event", "revision": assert_session_revision(
+            get_session_snapshot(api, session_id, credential), expected_session_revision,
+            "coverage gap event",
+        )})
         started_wall_ms = int(time.time() * 1000)
 
         fixtures = [
@@ -290,7 +310,6 @@ def inside_compose(args: argparse.Namespace) -> int:
         ]
         sources: list[dict[str, Any]] = []
         e2e_objects: list[dict[str, Any]] = []
-        expected_session_revision = 1
         finalization_baseline = int(time.time() * 1000)
         for source_index, (source_id, fixture_path, content_type) in enumerate(fixtures):
             fixture = synthetic.read_media_fixture(fixture_path, content_type)
@@ -299,7 +318,7 @@ def inside_compose(args: argparse.Namespace) -> int:
                 object_id = str(uuid.uuid4())
                 # Session-relative intervals are the exact values sent to the
                 # server. They describe the fixture contract, not captured frames.
-                started_at_ms = 1_000 + segment_index * 1_000
+                started_at_ms = 1_000 + segment_index * (2_000 if source_id == "camera:0" else 1_000)
                 ended_at_ms = started_at_ms + 1_000
                 finalized_at_ms = int(time.time() * 1000)
                 transfer_started_at_ms = int(time.time() * 1000)
@@ -371,11 +390,13 @@ def inside_compose(args: argparse.Namespace) -> int:
              "ended_at_ms": window["ended_at_ms"], "state": "captured"}
             for source in sources for window in source["windows"]
         ]
+        coverage.append({"source_id": "camera:0", "started_at_ms": 2_000,
+                         "ended_at_ms": 3_000, "state": "gap"})
         manifest_id = str(uuid.uuid4())
         manifest_request = {
             "manifest_id": manifest_id,
             "expected_object_ids": [window["object_id"] for source in sources for window in source["windows"]],
-            "coverage": coverage, "final_event_sequence": 0,
+            "coverage": coverage, "final_event_sequence": 1,
         }
         status, body, _ = request(
             f"{api}/v1/sessions/{session_id}/manifest/complete", "POST", credential, manifest_request
@@ -430,6 +451,39 @@ def inside_compose(args: argparse.Namespace) -> int:
         for source in sources:
             for window in source["windows"]:
                 window["media_validation_status"] = validation_status_by_id.get(window["object_id"])
+
+        coverage_status, coverage_body, _ = request(
+            f"{api}/v1/sessions/{session_id}/coverage", "GET", reviewer_token,
+        )
+        coverage_page = expect(coverage_status, (200,), coverage_body, "review coverage read")
+        if not any(item.get("source_id") == "camera:0" and item.get("state") == "gap"
+                   and item.get("started_at_ms") == 2_000 and item.get("ended_at_ms") == 3_000
+                   for item in coverage_page.get("items", [])):
+            raise RuntimeError("review coverage API omitted the durable camera gap")
+        review_fixture = {
+            "api_url": api,
+            "session_id": session_id,
+            "reviewer_token": reviewer_token,
+            "duration_ms": 4_000,
+            "playback_items": items,
+            "coverage": coverage_page["items"],
+        }
+        review_fixture_path = report_dir / "react-review-browser-fixture.json"
+        review_fixture_path.write_text(json.dumps(review_fixture, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            browser_result = subprocess.run(
+                ["node", "/workspace/scripts/react_review_browser_e2e.mjs",
+                 str(review_fixture_path), str(report_dir / "react-review-browser-report.json")],
+                capture_output=True, text=True, timeout=180,
+                env={**os.environ, "PATH": os.environ.get("PATH", "")}, check=False,
+            )
+        finally:
+            review_fixture_path.unlink(missing_ok=True)
+        if browser_result.returncode:
+            raise RuntimeError("React review browser E2E failed: " + browser_result.stderr[-1200:].strip())
+        browser_report = json.loads((report_dir / "react-review-browser-report.json").read_text(encoding="utf-8"))
+        if browser_report.get("result") != "pass":
+            raise RuntimeError("React review browser E2E did not report success")
 
         worker_secret = os.environ.get("FMP4_E2E_WORKER_SECRET")
         if not worker_secret or len(worker_secret) < 32:
@@ -537,6 +591,9 @@ def inside_compose(args: argparse.Namespace) -> int:
             "environment": "Linux Compose PostgreSQL + S3Mock + OIDC + repository server, including Rust virtual client",
             "checks": {
                 "session_admitted": True, "registered_objects": 4,
+                "review_browser_playback_verified": True,
+                "review_browser_gap_visible": True,
+                "review_browser_interval_note_persisted": True,
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
                 "server_fmp4_validation_valid": 4, "session_media_validation_status": "complete",
                 "analysis_job_enqueued_once": True, "analysis_task_session_scope": True,
@@ -576,6 +633,7 @@ def inside_compose(args: argparse.Namespace) -> int:
                     "first_storage_confirmation_seconds_by_source"
                 ],
             },
+            "react_review_browser": browser_report,
             "qualification_report_result": qualification_report["result"],
             "qualification_report_failures": qualification_report["failures"],
             "duration_seconds": round(time.monotonic() - started_mono, 3),

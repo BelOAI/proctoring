@@ -135,6 +135,12 @@ repository's real video and audio fMP4 parser fixtures twice each through the
 server-issued S3 URLs, confirms provider checksums, completes the manifest,
 and waits for the server's media validator and reviewer playback API to report
 all four objects valid.
+It then launches Chromium inside the same Compose network, mounts the React
+review workspace with those authorized playback URLs and the server's durable
+coverage gap, plays the real video fixture, and saves and reads back an
+interval note through the reviewer API. The runner image builds the SDK and
+uses the system Chromium package; no host browser or remote test service is
+needed.
 
 Run on Linux with Docker Compose v2 and Python 3:
 
@@ -163,3 +169,22 @@ The narrow local harness tests are:
 ```sh
 python3 -m unittest scripts/test_fmp4_qualification_report.py scripts/test_fmp4_linux_e2e.py
 ```
+
+## Linux LiveKit lease and recording-continuity E2E
+
+Run the isolated LiveKit/Redis, PostgreSQL, S3Mock, and server stack with:
+
+```sh
+python3 scripts/live_view_linux_e2e.py --output-dir artifacts/live-view-linux-e2e
+```
+
+The harness starts the Rust virtual capture client against an admitted session,
+acquires server-issued viewer and publisher leases, publishes deterministic
+in-memory RGB frames, and requires the subscriber to decode a frame. It then
+revokes screen-share consent and requires LiveKit to evict the publisher within
+10 seconds while the virtual capture run is still active. The final report
+checks the recording's source-derived segment receipts and completed manifest.
+The run uses no physical camera, microphone, or display devices. It writes
+`live-view-linux-e2e.json` and the virtual capture JSON/XML reports to the
+output directory. The standalone reusable workflow is
+`.github/workflows/live-view-linux-e2e.yml`.
