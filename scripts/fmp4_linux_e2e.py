@@ -95,6 +95,15 @@ def get_session_snapshot(api: str, session_id: str, credential: str) -> dict[str
     return expect(status, (200,), body, "session status read")
 
 
+def participant_deadlines(now: int, recording_seconds: int = 3600) -> dict[str, int]:
+    recording_deadline = now + recording_seconds
+    return {
+        "recording_deadline": recording_deadline,
+        "upload_deadline": recording_deadline + 7 * 86400,
+        "retention_deadline": now + 31 * 86400,
+    }
+
+
 def run_virtual_client_against_compose(
     api: str,
     issuer: str,
@@ -115,9 +124,7 @@ def run_virtual_client_against_compose(
         "collection_id": collection_id,
         "scopes": ["session:create", "session:write", "evidence:write"],
         "capture_policy_version": 1,
-        "recording_deadline": now_s + 3600,
-        "upload_deadline": now_s + 3600 + 7 * 86400,
-        "retention_deadline": now_s + 31 * 86400,
+        **participant_deadlines(now_s),
     }
     host_token = synthetic.jwt_for_session(
         key_path,

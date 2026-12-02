@@ -3,12 +3,11 @@
 
 import os
 import time
-import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
-from fmp4_linux_e2e import expect, request, synthetic
+from fmp4_linux_e2e import expect, participant_deadlines, request, synthetic
 
 
 def main():
@@ -34,9 +33,7 @@ def main():
         "collection_id": str(uuid.uuid4()),
         "scopes": ["session:create", "session:write", "evidence:write"],
         "capture_policy_version": 1,
-        "recording_deadline": now + 900,
-        "upload_deadline": now + 1800,
-        "retention_deadline": now + 3600,
+        **participant_deadlines(now, recording_seconds=900),
     }
     token = synthetic.jwt_for_session(
         Path(os.environ["FMP4_E2E_KEY_DIR"]) / "synthetic-oidc-private.pem",
