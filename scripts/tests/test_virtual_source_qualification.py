@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import unittest
-from virtual_source_qualification import validate_client_report
+from subprocess import CompletedProcess
+from unittest.mock import patch
+from io import StringIO
+from virtual_source_qualification import emit_child_diagnostics, sanitize_child_output, validate_client_report
 
 
 def valid_report() -> dict:
@@ -77,6 +80,29 @@ class VirtualSourceQualificationReportTests(unittest.TestCase):
         errors = validate_client_report(report, 300, 30, "a" * 40)
         self.assertTrue(any("non-virtual" in error for error in errors))
         self.assertTrue(any("decode validation" in error for error in errors))
+
+    def test_sanitizes_and_bounds_child_diagnostics(self):
+        with patch.dict("os.environ", {"CI_API_TOKEN": "ci-secret-value"}):
+            sanitized = sanitize_child_output(
+                "Authorization: Bearer abc123 Bearer ci-secret-value"
+            )
+        self.assertNotIn("abc123", sanitized)
+        self.assertNotIn("ci-secret-value", sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+        bounded = sanitize_child_output("x" * 9_000)
+        self.assertIn("earlier output omitted", bounded)
+        self.assertLessEqual(len(bounded), 8_240)
+
+    def test_emits_sanitized_child_stdout_and_stderr(self):
+        captured = StringIO()
+        child = CompletedProcess(args=["client"], returncode=101, stdout="compile detail", stderr="Bearer hidden-value")
+        with patch("sys.stderr", captured):
+            emit_child_diagnostics(child)
+        output = captured.getvalue()
+        self.assertIn("client stdout", output)
+        self.assertIn("compile detail", output)
+        self.assertIn("client stderr", output)
+        self.assertNotIn("hidden-value", output)
 
 
 if __name__ == "__main__":

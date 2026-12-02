@@ -11,12 +11,54 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+DIAGNOSTIC_LIMIT = 8_192
+SECRET_ENV_NAME = re.compile(
+    r"(?:secret|token|password|credential|authorization|access[_-]?key|api[_-]?key)",
+    re.IGNORECASE,
+)
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:authorization|access[_ -]?token|refresh[_ -]?token|access[_ -]?key|api[_ -]?key|client[_ -]?secret|secret[_ -]?key|private[_ -]?key|secret|password)\b\s*[:=]\s*(?:bearer\s+)?)([^\s,;]+)"
+)
+BEARER_TOKEN = re.compile(r"(?i)(\bbearer\s+)([^\s,;]+)")
+KNOWN_TOKEN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})\b"
+)
+JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+
+
+def sanitize_child_output(output: str) -> str:
+    """Keep a bounded, redacted excerpt of synthetic CI child diagnostics."""
+    sanitized = output
+    for name, value in os.environ.items():
+        if SECRET_ENV_NAME.search(name) and len(value) >= 4:
+            sanitized = sanitized.replace(value, "[REDACTED]")
+    sanitized = SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", sanitized)
+    sanitized = BEARER_TOKEN.sub(r"\1[REDACTED]", sanitized)
+    sanitized = KNOWN_TOKEN.sub("[REDACTED]", sanitized)
+    sanitized = JWT.sub("[REDACTED]", sanitized)
+    if len(sanitized) > DIAGNOSTIC_LIMIT:
+        sanitized = "[earlier output omitted]\n" + sanitized[-DIAGNOSTIC_LIMIT:]
+    return sanitized.strip()
+
+
+def emit_child_diagnostics(completed: subprocess.CompletedProcess[str]) -> None:
+    for stream_name, output in (("stdout", completed.stdout), ("stderr", completed.stderr)):
+        excerpt = sanitize_child_output(output or "")
+        if excerpt:
+            print(
+                f"virtual-source client {stream_name} (sanitized synthetic CI excerpt):",
+                file=sys.stderr,
+            )
+            print(excerpt, file=sys.stderr)
 
 
 def junit_report(path: Path, *, result: str, message: str, elapsed: float) -> None:
@@ -209,6 +251,9 @@ def main() -> int:
             )
             elapsed = time.monotonic() - started
             report["wall_clock_duration_seconds"] = round(elapsed, 3)
+            diagnostics_emitted = completed.returncode != 0 or not json_path.is_file()
+            if diagnostics_emitted:
+                emit_child_diagnostics(completed)
             if not json_path.is_file():
                 reason = "desktop virtual-source client did not write the required JSON report"
                 if completed.returncode != 0:
@@ -228,6 +273,8 @@ def main() -> int:
                     errors.insert(0, f"client wall-clock runtime was shorter than {duration} seconds")
                 if errors:
                     reason = "; ".join(errors)
+                    if not diagnostics_emitted:
+                        emit_child_diagnostics(completed)
                 else:
                     report["profile"] = args.profile
                     report["requested_duration_seconds"] = duration
