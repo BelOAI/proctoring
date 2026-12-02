@@ -9,17 +9,13 @@ FROM rust:1.100-bookworm AS build
 ENV CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60 \
     CC=clang-22 CXX=clang++-22 LIBCLANG_PATH=/usr/lib/llvm-22/lib
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential curl wget ca-certificates lsb-release software-properties-common \
+    build-essential curl ca-certificates clang-22 clang++-22 libclang-22-dev \
     file libxdo-dev libssl-dev \
     libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
     libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev \
     libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
     libswresample-dev pkg-config \
-    && wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
-    && chmod +x /tmp/llvm.sh \
-    && /tmp/llvm.sh 22 \
-    && apt-get install -y --no-install-recommends clang-22 clang++-22 libclang-22-dev \
-    && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 COPY . .
 COPY --from=frontend /workspace/desktop/dist /workspace/desktop/dist
