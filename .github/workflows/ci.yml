@@ -115,6 +115,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Use the Ubuntu archive mirror
+        if: matrix.runner == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+            -exec sed -i 's/us-west-2\.ec2\.archive\.ubuntu\.com/archive.ubuntu.com/g' {} +
+          if sudo grep -R 'us-west-2\.ec2\.archive\.ubuntu\.com' /etc/apt; then
+            echo "Region-specific Ubuntu mirror is still configured" >&2
+            exit 1
+          fi
+          sudo tee /etc/apt/apt.conf.d/99-ci-network-timeouts >/dev/null <<'EOF'
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          Acquire::Retries "3";
+          EOF
       - name: Install Swift FFI symbol tool
         if: runner.os == 'macOS'
         run: rustup component add llvm-tools
