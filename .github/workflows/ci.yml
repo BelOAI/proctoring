@@ -367,6 +367,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install and build the packaged client frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
       - name: Install Linux desktop and media dependencies
         if: matrix.runner == 'ubuntu-22.04'
         shell: bash
