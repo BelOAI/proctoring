@@ -46,6 +46,10 @@ jobs:
       - name: Build the desktop frontend before compiling the Tauri crate
         working-directory: desktop
         run: npm ci && npm run build
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
       - name: Install Linux desktop and media dependencies
         if: matrix.runner == 'ubuntu-22.04'
         shell: bash

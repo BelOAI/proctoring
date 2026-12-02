@@ -47,6 +47,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
       - name: Install Linux desktop and display dependencies
         if: runner.os == 'Linux'
         run: |
