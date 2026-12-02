@@ -39,10 +39,16 @@ jobs:
       - name: Set qualification paths on the runner
         shell: bash
         run: |
+          echo "PROCTORING_E2E_PANIC_LOG=$RUNNER_TEMP/installed-tauri-panic.log" >> "$GITHUB_ENV"
           echo "PROCTORING_E2E_REPORT=$RUNNER_TEMP/installed-tauri-e2e.json" >> "$GITHUB_ENV"
           echo "PROCTORING_VIRTUAL_MEDIA_DIR=$RUNNER_TEMP/proctoring-virtual-media" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: installed-tauri-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -205,5 +211,6 @@ jobs:
           name: installed-tauri-e2e-${{ matrix.os }}-${{ inputs.profile || 'short' }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/installed-tauri-e2e.json
+            ${{ runner.temp }}/installed-tauri-panic.log
           if-no-files-found: warn
           retention-days: 30

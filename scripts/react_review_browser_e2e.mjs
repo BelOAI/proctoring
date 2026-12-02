@@ -75,8 +75,15 @@ try {
   }, before, { timeout: 8_000 });
   await page.getByRole("button", { name: "Pause playback" }).click();
 
+  const cameraClips = fixture.playback_items
+    .filter(clip => clip.source_id === "camera:0")
+    .sort((a, b) => a.started_at_ms - b.started_at_ms);
+  if (cameraClips.length !== 2) throw new Error("expected two camera playback objects");
+  await seekTo(3_200);
+  await video.and(page.locator(`[data-evidence-object="${cameraClips[1].object_id}"]`)).waitFor();
+
   await page.getByRole("button", { name: "Mark note interval" }).click();
-  await seekTo(1_000);
+  await seekTo(1_200);
   await slider.press("Enter");
   await seekTo(1_500);
   await slider.press("Enter");
@@ -84,7 +91,7 @@ try {
   await page.getByPlaceholder("Describe what you observed…").fill("Browser review note interval");
   await page.getByRole("button", { name: "Save note" }).click();
   await page.getByRole("status").filter({ hasText: "Note saved." }).waitFor();
-  if (!annotationPayload || Math.abs(annotationPayload.at_ms - 1_000) > 20
+  if (!annotationPayload || Math.abs(annotationPayload.at_ms - 1_200) > 20
     || Math.abs(annotationPayload.ended_at_ms - 1_500) > 20) {
     throw new Error(`browser submitted unexpected note interval: ${JSON.stringify(annotationPayload)}`);
   }
@@ -95,18 +102,19 @@ try {
   if (!listed.ok) throw new Error(`annotation read returned HTTP ${listed.status}`);
   const pageData = await listed.json();
   const persisted = pageData.items?.find(item => item.annotation_id === annotationPayload.annotation_id);
-  if (!persisted || persisted.text !== "Browser review note interval" || persisted.at_ms !== 1_000 || persisted.ended_at_ms !== 1_500) {
+  if (!persisted || persisted.text !== "Browser review note interval" || persisted.at_ms !== 1_200 || persisted.ended_at_ms !== 1_500) {
     throw new Error("saved browser note was not returned by the authorized annotations API");
   }
   await seekTo(2_500);
   const savedNote = page.getByRole("button", { name: /Browser review note interval/ });
   await savedNote.click();
   await page.getByText("Selected note at 00:01").waitFor();
-  await video.waitFor({ state: "visible" });
-  await page.waitForFunction(() => {
+  await page.waitForFunction(({ clipId, clipTime }) => {
     const element = document.querySelector("video[aria-label='camera:0']");
-    return element && Math.abs(element.currentTime - 1) < 0.15;
-  }, undefined, { timeout: 8_000 });
+    return element?.dataset.evidenceObject === clipId &&
+      Math.abs(element.currentTime - clipTime) < 0.12;
+  }, { clipId: cameraClips[0].object_id, clipTime: (persisted.at_ms - cameraClips[0].started_at_ms) / 1000 },
+  { timeout: 8_000 });
   await fs.writeFile(reportPath, JSON.stringify({
     schema_version: 1,
     result: "pass",

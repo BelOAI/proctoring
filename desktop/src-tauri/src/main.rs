@@ -1,7 +1,20 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), not(feature = "ci-installed-qualification")),
+    windows_subsystem = "windows"
+)]
 fn main() {
     #[cfg(feature = "ci-installed-qualification")]
     {
+        if let Some(path) = std::env::var_os("PROCTORING_E2E_PANIC_LOG") {
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = std::fs::write(
+                    &path,
+                    format!("{info}\n{}\n", std::backtrace::Backtrace::force_capture()),
+                );
+                hook(info);
+            }));
+        }
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         if args
             .first()
