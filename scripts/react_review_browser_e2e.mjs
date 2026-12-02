@@ -49,17 +49,18 @@ try {
   });
   await page.goto("http://127.0.0.1:4173", { waitUntil: "networkidle" });
   const video = page.locator("video[aria-label='camera:0']");
-  const track = page.locator(".proctor-review__trackwrap").first();
-  const trackBounds = await track.boundingBox();
-  if (!trackBounds) throw new Error("camera timeline is not visible");
-  const clickAt = async ms => page.mouse.click(trackBounds.x + trackBounds.width * ms / fixture.duration_ms, trackBounds.y + trackBounds.height / 2);
+  const slider = page.getByRole("slider", { name: "Seek camera:0 timeline", exact: true });
+  const seekTo = async ms => {
+    await slider.press("Home");
+    for (let offset = 0; offset < ms; offset += 100) await slider.press("ArrowRight");
+  };
 
   const gapMarker = page.locator(".proctor-review__coverage.is-gap[title='gap: 00:02–00:03']");
   await gapMarker.waitFor({ state: "attached" });
-  await clickAt(2_500);
+  await seekTo(2_500);
   await page.getByRole("status").filter({ hasText: "Evidence gap or unavailable source at this time." }).waitFor();
 
-  await clickAt(1_000);
+  await seekTo(1_000);
   await video.waitFor({ state: "visible" });
   await video.evaluate(element => new Promise((resolve, reject) => {
     if (element.readyState >= 2) return resolve();
@@ -75,8 +76,10 @@ try {
   await page.getByRole("button", { name: "Pause playback" }).click();
 
   await page.getByRole("button", { name: "Mark note interval" }).click();
-  await clickAt(1_000);
-  await clickAt(1_500);
+  await seekTo(1_000);
+  await slider.press("Enter");
+  await seekTo(1_500);
+  await slider.press("Enter");
   await page.getByText("Selected interval 00:01–00:01").waitFor();
   await page.getByPlaceholder("Describe what you observed…").fill("Browser review note interval");
   await page.getByRole("button", { name: "Save note" }).click();
@@ -95,6 +98,15 @@ try {
   if (!persisted || persisted.text !== "Browser review note interval" || persisted.at_ms !== 1_000 || persisted.ended_at_ms !== 1_500) {
     throw new Error("saved browser note was not returned by the authorized annotations API");
   }
+  await seekTo(2_500);
+  const savedNote = page.getByRole("button", { name: /Browser review note interval/ });
+  await savedNote.click();
+  await page.getByText("Selected note at 00:01").waitFor();
+  await video.waitFor({ state: "visible" });
+  await page.waitForFunction(() => {
+    const element = document.querySelector("video[aria-label='camera:0']");
+    return element && Math.abs(element.currentTime - 1) < 0.15;
+  }, undefined, { timeout: 8_000 });
   await fs.writeFile(reportPath, JSON.stringify({
     schema_version: 1,
     result: "pass",
