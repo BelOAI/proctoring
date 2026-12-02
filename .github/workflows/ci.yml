@@ -364,6 +364,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: virtual-client-${{ runner.os }}-${{ runner.arch }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
