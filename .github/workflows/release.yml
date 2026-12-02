@@ -221,69 +221,28 @@ jobs:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
           SOURCE_SHA: ${{ github.sha }}
         run: |
+          python3 scripts/verify_ci_installers.py "$INSTALLERS_DIR" \
+            --identity release --source-sha "$SOURCE_SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/release-installers.json"
           python3 - <<'PY'
-          import hashlib, json, os, re, shutil
+          import json, os, shutil
           from pathlib import Path
 
           root = Path(os.environ["INSTALLERS_DIR"])
           dist = Path("dist")
-          packages = []
-          expected = {
-              "desktop-release-linux-deb-ubuntu-22.04",
-              "desktop-release-linux-deb-ubuntu-24.04",
-              "desktop-release-linux-rpm",
-              "desktop-release-linux-appimage",
-              "desktop-release-windows-nsis-x64",
-              "desktop-release-macos-dmg-arm64",
-          }
-          found = {path.name for path in root.iterdir() if path.is_dir()}
-          if found != expected:
-              raise SystemExit(
-                  f"Missing required desktop installers {sorted(expected - found)}; "
-                  f"unexpected artifacts {sorted(found - expected)}"
-              )
-          for artifact in sorted(found):
+          inventory = Path(os.environ["RUNNER_TEMP"]) / "release-installers.json"
+          packages = json.loads(inventory.read_text())["installers"]
+          for package in packages:
+              artifact = package["artifact"]
               folder = root / artifact
               metadata_path = folder / "build.json"
-              sums_path = folder / "SHA256SUMS"
-              if not metadata_path.is_file() or not sums_path.is_file():
-                  raise SystemExit(f"{artifact} is missing build metadata or checksums")
               metadata = json.loads(metadata_path.read_text())
-              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
-                  raise SystemExit(f"{artifact} was built from a different source SHA")
-              if metadata.get("build_type") != "release":
-                  raise SystemExit(f"{artifact} is not a release installer")
-              matches = []
-              checksum_lines = sums_path.read_text().splitlines()
-              if len(checksum_lines) != 1:
-                  raise SystemExit(f"{artifact} must contain exactly one installer")
-              for line in checksum_lines:
-                  expected_hash, filename = line.split("  ", 1)
-                  source = folder / filename
-                  if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
-                      raise SystemExit(f"Checksum mismatch for {artifact}/{filename}")
-                  if metadata.get("file") != filename or metadata.get("sha256") != expected_hash:
-                      raise SystemExit(f"{artifact} build metadata does not match its installer")
-                  safe_artifact = re.sub(r"[^a-zA-Z0-9.-]+", "-", artifact)
-                  target_name = f"{safe_artifact}-{source.name}"
-                  target = dist / target_name
-                  shutil.copy2(source, target)
-                  actual = hashlib.sha256(target.read_bytes()).hexdigest()
-                  matches.append({
-                      "artifact": artifact,
-                      "file": target_name,
-                      "sha256": actual,
-                      "source_sha": metadata["source_sha"],
-                      "runner": metadata["runner"],
-                      "format": metadata["format"],
-                  })
-              (dist / f"build-{safe_artifact}.json").write_text(
-                      json.dumps(metadata, indent=2) + "\n"
-                  )
-              packages.extend(matches)
+              filename = f"{artifact}-{package['file']}"
+              shutil.copyfile(folder / package["file"], dist / filename)
+              shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
+              package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"])
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
-          if len(packages) != 6 or {item["source_sha"] for item in packages} != {os.environ["SOURCE_SHA"]}:
-              raise SystemExit("Release must contain exactly six installers from the tagged source SHA")
           PY
 
       - name: Log in to GHCR
