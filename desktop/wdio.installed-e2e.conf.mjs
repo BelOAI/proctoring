@@ -3,6 +3,8 @@ if (!application) {
   throw new Error("PROCTORING_WDIO_APPLICATION must point to the installed Tauri executable");
 }
 
+const qualificationTimeout = Number(process.env.PROCTORING_E2E_DURATION_SECONDS || 30) * 1000 + 180_000;
+
 export const config = {
   runner: "local",
   specs: ["./test/installed-e2e/**/*.spec.mjs"],
@@ -16,9 +18,9 @@ export const config = {
   reporters: ["spec"],
   mochaOpts: {
     ui: "bdd",
-    timeout: Number(process.env.PROCTORING_E2E_DURATION_SECONDS || 15) * 1000 + 120_000,
+    timeout: qualificationTimeout + 30_000,
   },
   logLevel: "info",
-  connectionRetryTimeout: 120_000,
+  connectionRetryTimeout: qualificationTimeout,
   connectionRetryCount: 1,
 };

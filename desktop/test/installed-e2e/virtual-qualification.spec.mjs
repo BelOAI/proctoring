@@ -10,6 +10,7 @@ describe("installed Tauri virtual qualification", function () {
     const durationSeconds = Number(process.env.PROCTORING_E2E_DURATION_SECONDS || 30);
     const intervalSeconds = Number(process.env.PROCTORING_E2E_INTERVAL_SECONDS || 5);
     const sourceSha = process.env.GITHUB_SHA || "installed-e2e-local";
+    await browser.setTimeout({ script: durationSeconds * 1000 + 150_000 });
     const report = await browser.tauri.execute(
       ({ core }, duration, interval, sha) => core.invoke(
         "ci_run_virtual_qualification",
