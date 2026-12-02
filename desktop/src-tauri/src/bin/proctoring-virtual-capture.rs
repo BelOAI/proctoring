@@ -37,6 +37,8 @@ fn run() -> Result<(), String> {
     let mut source_sha = None;
     let mut json_report = None;
     let mut junit_report = None;
+    let mut test_api_upstream = None;
+    let mut session_id = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args
@@ -61,19 +63,47 @@ fn run() -> Result<(), String> {
             "--source-sha" => source_sha = Some(value),
             "--json-report" => json_report = Some(value.into()),
             "--junit-report" => junit_report = Some(value.into()),
+            "--test-api-upstream" => test_api_upstream = Some(value),
+            "--session-id" => {
+                session_id = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "session ID must be a UUID".to_owned())?,
+                )
+            }
             "--help" | "-h" => {
-                println!("Usage: proctoring-virtual-capture --source-scope virtualized-ci-only --source-sha SHA --duration-seconds N --interval-seconds N --json-report PATH --junit-report PATH");
+                println!("Usage: proctoring-virtual-capture --source-scope virtualized-ci-only --source-sha SHA --duration-seconds N --interval-seconds N --json-report PATH --junit-report PATH [--test-api-upstream http://server:8080 --session-id UUID]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
-    let report = proctoring_desktop_lib::virtual_capture::run_ci(
-        duration.ok_or("--duration-seconds is required")?,
-        interval.ok_or("--interval-seconds is required")?,
-        &source_scope.ok_or("--source-scope is required")?,
-        &source_sha.ok_or("--source-sha is required")?,
-    )?;
+    let duration = duration.ok_or("--duration-seconds is required")?;
+    let interval = interval.ok_or("--interval-seconds is required")?;
+    let source_scope = source_scope.ok_or("--source-scope is required")?;
+    let source_sha = source_sha.ok_or("--source-sha is required")?;
+    let report = match (test_api_upstream, session_id) {
+        (Some(upstream), Some(session_id)) => {
+            let credential = std::env::var("PROCTORING_VIRTUAL_SESSION_CREDENTIAL")
+                .map_err(|_| "external mode requires PROCTORING_VIRTUAL_SESSION_CREDENTIAL")?;
+            proctoring_desktop_lib::virtual_capture::run_ci_against_server(
+                duration,
+                interval,
+                &source_scope,
+                &source_sha,
+                session_id,
+                credential,
+                &upstream,
+            )?
+        }
+        (None, None) => proctoring_desktop_lib::virtual_capture::run_ci(
+            duration,
+            interval,
+            &source_scope,
+            &source_sha,
+        )?,
+        _ => return Err("external mode requires both --test-api-upstream and --session-id".into()),
+    };
     proctoring_desktop_lib::virtual_capture::write_reports(
         &report,
         json_report.ok_or("--json-report is required")?,

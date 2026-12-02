@@ -464,6 +464,7 @@ pub struct CiReport {
     pub status: &'static str,
     schema_version: u32,
     qualification_scope: &'static str,
+    server_environment: &'static str,
     source_sha: String,
     virtual_data_sha: String,
     duration_seconds: u64,
@@ -777,12 +778,154 @@ pub fn run_ci(
     )
 }
 
+/// Run the same virtual capture/client journal path against the real API
+/// exposed by an isolated Compose stack. The admitted session credential is
+/// supplied by that stack's test harness and is never written to the report.
+pub fn run_ci_against_server(
+    duration_seconds: u64,
+    interval_seconds: u64,
+    source_scope: &str,
+    source_sha: &str,
+    session_id: Uuid,
+    credential: String,
+    api_upstream: &str,
+) -> Result<CiReport, String> {
+    if credential.trim().is_empty() {
+        return Err("external API mode requires an admitted session credential".into());
+    }
+    let external = ExternalServerConfig {
+        session_id,
+        credential,
+        api_upstream: api_upstream.to_owned(),
+    };
+    run_ci_internal(
+        duration_seconds,
+        interval_seconds,
+        source_scope,
+        source_sha,
+        Duration::from_secs(interval_seconds),
+        Some(external),
+    )
+}
+
 fn run_ci_with_clock(
     duration_seconds: u64,
     interval_seconds: u64,
     source_scope: &str,
     source_sha: &str,
     window_clock: Duration,
+) -> Result<CiReport, String> {
+    run_ci_internal(
+        duration_seconds,
+        interval_seconds,
+        source_scope,
+        source_sha,
+        window_clock,
+        None,
+    )
+}
+
+#[derive(Clone)]
+struct ExternalServerConfig {
+    session_id: Uuid,
+    credential: String,
+    api_upstream: String,
+}
+
+struct ApiForwarder {
+    api_base: String,
+    stopped: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl ApiForwarder {
+    fn start(upstream: &str) -> Result<Self, String> {
+        let parsed = reqwest::Url::parse(upstream)
+            .map_err(|_| "test API upstream URL is invalid".to_owned())?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("server")
+            || parsed.port_or_known_default() != Some(8080)
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(
+                "test API upstream must be the isolated Compose server at http://server:8080"
+                    .into(),
+            );
+        }
+        let upstream_address = format!(
+            "{}:{}",
+            parsed
+                .host_str()
+                .ok_or("test API upstream host is missing")?,
+            parsed
+                .port_or_known_default()
+                .ok_or("test API upstream port is missing")?
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = Arc::clone(&stopped);
+        let accept_thread = thread::spawn(move || {
+            while !thread_stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let upstream = upstream_address.clone();
+                        thread::spawn(move || {
+                            if let Ok(mut server) = TcpStream::connect(upstream) {
+                                let _ = client.set_nodelay(true);
+                                let _ = server.set_nodelay(true);
+                                if let (Ok(mut client_read), Ok(mut server_write)) =
+                                    (client.try_clone(), server.try_clone())
+                                {
+                                    let upstream_thread = thread::spawn(move || {
+                                        let _ = std::io::copy(&mut client_read, &mut server_write);
+                                    });
+                                    let _ = std::io::copy(&mut server, &mut client);
+                                    let _ = client.shutdown(std::net::Shutdown::Both);
+                                    let _ = server.shutdown(std::net::Shutdown::Both);
+                                    let _ = upstream_thread.join();
+                                }
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            api_base: format!("http://{address}/v1"),
+            stopped,
+            thread: Some(accept_thread),
+        })
+    }
+}
+
+impl Drop for ApiForwarder {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_ci_internal(
+    duration_seconds: u64,
+    interval_seconds: u64,
+    source_scope: &str,
+    source_sha: &str,
+    window_clock: Duration,
+    external: Option<ExternalServerConfig>,
 ) -> Result<CiReport, String> {
     if duration_seconds == 0 || interval_seconds == 0 || interval_seconds > 30 {
         return Err("duration must be positive and segment interval must be 1..=30 seconds".into());
@@ -816,7 +959,13 @@ fn run_ci_with_clock(
         events.push(event);
     }
 
-    let session_id = Uuid::new_v4();
+    let session_id = external
+        .as_ref()
+        .map_or_else(Uuid::new_v4, |config| config.session_id);
+    let session_credential = external.as_ref().map_or_else(
+        || "ci-session-token".to_owned(),
+        |config| config.credential.clone(),
+    );
     let root = std::env::temp_dir().join(format!("proctoring-ci-virtual-{}", Uuid::new_v4()));
     let media_root = root.join("media");
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
@@ -835,17 +984,23 @@ fn run_ci_with_clock(
         )
         .map_err(|error| format!("admit session in journal: {error}"))?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
     let expected_media = Arc::new(Mutex::new(HashMap::<Uuid, Vec<u8>>::new()));
-    let server_expected = Arc::clone(&expected_media);
-    let drop_first_put_response = Arc::new(AtomicBool::new(true));
-    let server_drop_response = Arc::clone(&drop_first_put_response);
-    let server = thread::spawn(move || {
-        fixture_server(listener, session_id, server_expected, server_drop_response)
-    });
+    let (api_base, server, api_forwarder) = if let Some(external) = &external {
+        let forwarder = ApiForwarder::start(&external.api_upstream)?;
+        (forwarder.api_base.clone(), None, Some(forwarder))
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let server_expected = Arc::clone(&expected_media);
+        let drop_first_put_response = Arc::new(AtomicBool::new(true));
+        let server_drop_response = Arc::clone(&drop_first_put_response);
+        let server = thread::spawn(move || {
+            fixture_server(listener, session_id, server_expected, server_drop_response)
+        });
+        (format!("http://{address}/v1"), Some(server), None)
+    };
 
-    let mut config = UploadConfig::new(format!("http://{address}/v1"));
+    let mut config = UploadConfig::new(api_base);
     config.request_timeout = Duration::from_secs(10);
     config.operation_timeout = Duration::from_secs(60);
     config.max_attempts = 2;
@@ -854,6 +1009,7 @@ fn run_ci_with_clock(
     let (wake_tx, wake_rx) = mpsc::channel::<bool>();
     let upload_journal = Arc::clone(&journal);
     let upload_config = config.clone();
+    let upload_credential = session_credential.clone();
     let upload_confirmed = Arc::new(AtomicUsize::new(0));
     let worker_confirmed = Arc::clone(&upload_confirmed);
     let upload_first_confirmation = Arc::new(Mutex::new(None::<f64>));
@@ -873,7 +1029,7 @@ fn run_ci_with_clock(
             let report = match upload_pending(
                 &upload_journal,
                 session_id,
-                "ci-session-token",
+                &upload_credential,
                 &upload_config,
             ) {
                 Ok(report) => report,
@@ -1222,7 +1378,7 @@ fn run_ci_with_clock(
         .lock()
         .map_err(|_| "source confirmation timer poisoned")?
         .clone();
-    let completion = complete_session(&journal, session_id, "ci-session-token", &config)
+    let completion = complete_session(&journal, session_id, &session_credential, &config)
         .map_err(|error| format!("complete session manifest: {error}"))?;
     let local = journal.lock().map_err(|_| "journal lock poisoned")?;
     let receipt_ids = encoded_media.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -1284,13 +1440,15 @@ fn run_ci_with_clock(
         return Err("local segment journal is missing an encoded object".into());
     }
     drop(local);
-    let fixture_receipt = server
-        .join()
-        .map_err(|_| "local API fixture thread panicked")??;
-    if completion.manifest_id != fixture_receipt.manifest_id
-        || completion.manifest_sha256 != fixture_receipt.manifest_sha256
-    {
-        return Err("local manifest receipt differs from server fixture validation".into());
+    if let Some(server) = server {
+        let fixture_receipt = server
+            .join()
+            .map_err(|_| "local API fixture thread panicked")??;
+        if completion.manifest_id != fixture_receipt.manifest_id
+            || completion.manifest_sha256 != fixture_receipt.manifest_sha256
+        {
+            return Err("local manifest receipt differs from server fixture validation".into());
+        }
     }
     let source_records = sources
         .iter()
@@ -1332,6 +1490,11 @@ fn run_ci_with_clock(
         },
         schema_version: 1,
         qualification_scope: "virtualized-ci-only",
+        server_environment: if external.is_some() {
+            "compose_postgresql_s3mock"
+        } else {
+            "in_process_api_fixture"
+        },
         source_sha: source_sha.to_owned(),
         virtual_data_sha: hex::encode(virtual_data_digest.finalize()),
         duration_seconds,
@@ -1359,11 +1522,41 @@ fn run_ci_with_clock(
             ("source_derived_media".into(), "complete".into()),
             (
                 "fmp4_structural_validation_api_fixture".into(),
-                "complete".into(),
+                if external.is_some() {
+                    "not_attempted"
+                } else {
+                    "complete"
+                }
+                .into(),
             ),
             ("media_decode".into(), "complete".into()),
-            ("evidence_upload_api_fixture".into(), "complete".into()),
-            ("manifest_api_fixture".into(), "complete".into()),
+            (
+                "evidence_upload_api_fixture".into(),
+                if external.is_some() {
+                    "not_attempted"
+                } else {
+                    "complete"
+                }
+                .into(),
+            ),
+            (
+                "manifest_api_fixture".into(),
+                if external.is_some() {
+                    "not_attempted"
+                } else {
+                    "complete"
+                }
+                .into(),
+            ),
+            (
+                "compose_api_postgres_s3mock".into(),
+                if external.is_some() {
+                    "complete"
+                } else {
+                    "not_attempted"
+                }
+                .into(),
+            ),
             ("playback_seek".into(), "complete".into()),
             (
                 "failure_injection".into(),
@@ -1380,6 +1573,7 @@ fn run_ci_with_clock(
         first_storage_confirmation_seconds: first_confirmation_seconds,
         first_storage_confirmation_seconds_by_source: first_confirmation_by_source_seconds,
     };
+    drop(api_forwarder);
     let _ = fs::remove_dir_all(root);
     Ok(report)
 }
@@ -2300,6 +2494,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.status, "passed");
+        assert_eq!(report.server_environment, "in_process_api_fixture");
         assert_eq!(report.source_records.len(), 7);
         assert_eq!(
             report
@@ -2366,5 +2561,14 @@ mod tests {
                     && scenario.evidence.contains("first part PUT")
                     && scenario.evidence.contains("production queue retried")
             }));
+    }
+
+    #[test]
+    fn external_api_forwarder_keeps_client_endpoint_on_loopback_and_rejects_other_targets() {
+        let forwarder = ApiForwarder::start("http://server:8080").unwrap();
+        assert!(forwarder.api_base.starts_with("http://127.0.0.1:"));
+        assert!(ApiForwarder::start("http://example.test:8080").is_err());
+        assert!(ApiForwarder::start("https://server:8080").is_err());
+        assert!(ApiForwarder::start("http://user:secret@server:8080").is_err());
     }
 }

@@ -2,8 +2,9 @@
 """Run a disposable Linux API/storage/media-validation fMP4 integration check.
 
 The Compose wrapper starts PostgreSQL, S3Mock, a synthetic OIDC JWKS endpoint,
-and the repository server. The runner submits actual repository fMP4 fixtures.
-It does not launch the desktop client or claim live capture qualification.
+and the repository server. The runner submits repository fMP4 fixtures and
+invokes the Rust virtual client against a separately admitted Compose session.
+It does not launch the desktop app or claim live capture qualification.
 """
 
 from __future__ import annotations
@@ -92,6 +93,122 @@ def assert_session_revision(snapshot: dict[str, Any], expected: int, phase: str)
 def get_session_snapshot(api: str, session_id: str, credential: str) -> dict[str, Any]:
     status, body, _ = request(f"{api}/v1/sessions/{session_id}", "GET", credential)
     return expect(status, (200,), body, "session status read")
+
+
+def run_virtual_client_against_compose(
+    api: str,
+    issuer: str,
+    key_path: Path,
+    kid: str,
+    run_id: str,
+    collection_id: str,
+    now_s: int,
+    report_dir: Path,
+) -> dict[str, Any]:
+    entitlement_id = f"fmp4-virtual-client-{run_id}"
+    host_reference = f"synthetic:virtual-client:{run_id}"
+    entitlement = {
+        "id": entitlement_id,
+        "kind": "participant",
+        "host_reference": host_reference,
+        "session_id": None,
+        "collection_id": collection_id,
+        "scopes": ["session:create", "session:write", "evidence:write"],
+        "capture_policy_version": 1,
+        "recording_deadline": now_s + 3600,
+        "upload_deadline": now_s + 3600 + 7 * 86400,
+        "retention_deadline": now_s + 31 * 86400,
+    }
+    host_token = synthetic.jwt_for_session(
+        key_path,
+        kid,
+        issuer,
+        "proctoring-synthetic",
+        host_reference,
+        entitlement,
+        now_s + 3600,
+    )
+    status, body, _ = request(
+        f"{api}/v1/sessions/admit",
+        "POST",
+        host_token,
+        {"entitlement_id": entitlement_id, "idempotency_key": str(uuid.uuid4())},
+    )
+    admitted = expect(status, (200, 201), body, "virtual-client session admission")
+    session_id = admitted.get("session_id")
+    credential = admitted.get("credential")
+    if not isinstance(session_id, str) or not isinstance(credential, str) or not credential:
+        raise RuntimeError("virtual-client admission omitted its session credential")
+
+    json_path = report_dir / "fmp4-virtual-client-report.json"
+    junit_path = report_dir / "fmp4-virtual-client-report.xml"
+    client_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PROCTORING_VIRTUAL_SESSION_CREDENTIAL": credential,
+    }
+    result = subprocess.run(
+        [
+            "/usr/local/bin/proctoring-virtual-capture",
+            "--source-scope",
+            "virtualized-ci-only",
+            "--source-sha",
+            os.environ.get("GITHUB_SHA", "local-compose-e2e"),
+            "--duration-seconds",
+            "10",
+            "--interval-seconds",
+            "5",
+            "--json-report",
+            str(json_path),
+            "--junit-report",
+            str(junit_path),
+            "--test-api-upstream",
+            api,
+            "--session-id",
+            session_id,
+        ],
+        env=client_env,
+        capture_output=True,
+        text=True,
+        timeout=10 * 60,
+        check=False,
+    )
+    if result.returncode:
+        diagnostic = result.stderr[-500:].strip()
+        raise RuntimeError(
+            f"Rust virtual client failed against Compose API (exit {result.returncode}): {diagnostic}"
+        )
+    if not json_path.is_file():
+        raise RuntimeError("Rust virtual client did not write its JSON report")
+    report = json.loads(json_path.read_text(encoding="utf-8"))
+    report_bytes = json_path.read_text(encoding="utf-8")
+    if credential in report_bytes:
+        raise RuntimeError("Rust virtual-client report leaked the admitted credential")
+    if report.get("status") != "passed" or report.get("server_environment") != "compose_postgresql_s3mock":
+        raise RuntimeError("Rust virtual client report did not confirm the Compose server path")
+    if report.get("session_id") != session_id or report.get("manifest", {}).get("status") != "complete":
+        raise RuntimeError("Rust virtual client did not complete its admitted server session")
+    if len(report.get("segments", [])) != 14 or len(report.get("receipts", [])) != 14:
+        raise RuntimeError("Rust virtual client report omitted source-derived segments or receipts")
+    confirmations = report.get("first_storage_confirmation_seconds_by_source", {})
+    if len(confirmations) != 7 or any(value > 60 for value in confirmations.values()):
+        raise RuntimeError("Rust virtual client did not confirm each source within 60 seconds")
+    scenarios = report.get("failure_scenarios", [])
+    required_scenarios = {
+        "permission_denial",
+        "source_disappearing",
+        "sleep_resume",
+        "disk_pressure",
+        "crash_before_finalize",
+        "crash_after_finalize",
+        "interrupted_put_multipart",
+        "lost_server_response",
+        "corrupt_segment",
+    }
+    observed_ids = [item.get("scenario") for item in scenarios]
+    if (set(observed_ids) != required_scenarios or len(observed_ids) != len(required_scenarios)
+            or any(item.get("status") != "executed" or not item.get("evidence") for item in scenarios)):
+        raise RuntimeError("Rust virtual client did not execute and evidence every required failure scenario")
+    return report
 
 
 def validate_compose_storage_url(url: str) -> urllib.parse.ParseResult:
@@ -375,6 +492,17 @@ def inside_compose(args: argparse.Namespace) -> int:
         if expect(status, (200,), body, "verify no duplicate analysis work").get("job") is not None:
             raise RuntimeError("completed analysis job was returned as duplicate work")
 
+        virtual_client_report = run_virtual_client_against_compose(
+            api,
+            issuer,
+            key_path,
+            kid,
+            run_id,
+            collection_id,
+            now_s,
+            report_dir,
+        )
+
         finished_wall_ms = int(time.time() * 1000)
         manifest = {
             "manifest_id": manifest_receipt["manifest_id"], "coverage": coverage,
@@ -386,7 +514,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         run = {
             "schema_version": 1, "run_id": run_id,
             "artifact_version": os.environ.get("GITHUB_SHA", "local-source-tree"),
-            "environment": "Linux Compose API/S3Mock integration using prebuilt repository fMP4 fixtures; no live capture",
+            "environment": "Linux Compose API/S3Mock integration using prebuilt fMP4 fixtures and the Rust virtual client; no live capture",
             "capture_started_at_ms": started_wall_ms,
             "capture_stopped_at_ms": finished_wall_ms,
             "queue_initially_empty": False,
@@ -406,7 +534,7 @@ def inside_compose(args: argparse.Namespace) -> int:
         )
         e2e = {
             "schema_version": 1, "result": "pass", "qualification_claimed": False,
-            "environment": "Linux Compose PostgreSQL + S3Mock + OIDC + repository server",
+            "environment": "Linux Compose PostgreSQL + S3Mock + OIDC + repository server, including Rust virtual client",
             "checks": {
                 "session_admitted": True, "registered_objects": 4,
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
@@ -419,15 +547,43 @@ def inside_compose(args: argparse.Namespace) -> int:
                 "session_revision_after_validation": snapshot["revision"],
                 "admission_and_event_outbox_revisions_contiguous": True,
                 "session_revision_checkpoints": revision_checks,
+                "rust_virtual_client_completed_compose_session": True,
+                "rust_virtual_client_server_environment": virtual_client_report["server_environment"],
+                "rust_virtual_client_registered_objects": len(virtual_client_report["segments"]),
+                "rust_virtual_client_manifest_status": virtual_client_report["manifest"]["status"],
+                "rust_virtual_client_source_confirmations": len(
+                    virtual_client_report["first_storage_confirmation_seconds_by_source"]
+                ),
             },
-            "objects": e2e_objects,
+            "objects": e2e_objects + [
+                {
+                    "object_id": segment["object_id"],
+                    "source_id": segment["source_id"],
+                    "fixture": "Rust virtual source",
+                    "sha256": segment["sha256"],
+                    "session_id": virtual_client_report["session_id"],
+                }
+                for segment in virtual_client_report["segments"]
+            ],
+            "virtual_client": {
+                "session_id": virtual_client_report["session_id"],
+                "server_environment": virtual_client_report["server_environment"],
+                "segments": len(virtual_client_report["segments"]),
+                "receipts": len(virtual_client_report["receipts"]),
+                "manifest": virtual_client_report["manifest"],
+                "failure_scenarios": virtual_client_report["failure_scenarios"],
+                "first_storage_confirmation_seconds_by_source": virtual_client_report[
+                    "first_storage_confirmation_seconds_by_source"
+                ],
+            },
             "qualification_report_result": qualification_report["result"],
             "qualification_report_failures": qualification_report["failures"],
             "duration_seconds": round(time.monotonic() - started_mono, 3),
             "limitations": [
-                "Uses prebuilt audio/video format fixtures; does not launch the desktop client or capture camera, microphone, or display devices.",
+                "Uses prebuilt audio/video format fixtures; the Rust virtual client does not launch the desktop app or capture physical camera, microphone, or display devices.",
                 "Does not establish the five-minute run duration, empty-queue start, upload headroom, restart recovery, or production qualification gates.",
                 "The qualification report is expected to fail its omitted gates and must never be presented as a passing qualification.",
+                "The Rust virtual client uses a separate short synthesized session against Compose; it does not capture physical devices or meet the five-minute qualification gate.",
             ],
         }
         (report_dir / "fmp4-linux-e2e.json").write_text(json.dumps(e2e, indent=2, sort_keys=True) + "\n")
@@ -470,8 +626,8 @@ def run_compose(args: argparse.Namespace) -> int:
                 subprocess.run(compose + ["logs", "--no-color"], env=env, check=False, timeout=60)
             else:
                 status = subprocess.run(
-                    compose + ["--profile", "runner", "run", "--rm", "runner"],
-                    env=env, timeout=10 * 60,
+                    compose + ["--profile", "runner", "run", "--build", "--rm", "runner"],
+                    env=env, timeout=25 * 60,
                 ).returncode
                 subprocess.run(
                     compose + ["logs", "--no-color", "server"],
