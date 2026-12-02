@@ -3,5 +3,5 @@
   "identifier": "ci-wdio",
   "description": "Embedded WebDriver access for CI qualification builds",
   "windows": ["main"],
-  "permissions": ["wdio-webdriver:default"]
+  "permissions": ["wdio-webdriver:default", "wdio:default"]
 }

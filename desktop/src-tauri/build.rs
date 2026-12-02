@@ -32,7 +32,7 @@ fn main() {
     let _ = target_os;
     let capabilities_pattern =
         if std::env::var_os("CARGO_FEATURE_CI_INSTALLED_QUALIFICATION").is_some() {
-            "./capabilities/{default,ci-wdio}.json"
+            "./capabilities/*.json"
         } else {
             "./capabilities/default.json"
         };
