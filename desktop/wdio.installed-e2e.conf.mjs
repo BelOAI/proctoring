@@ -13,6 +13,7 @@ export const config = {
   capabilities: [{
     browserName: "tauri",
     "tauri:options": { application },
+    "wdio:tauriServiceOptions": { captureBackendLogs: true },
   }],
   framework: "mocha",
   reporters: ["spec"],

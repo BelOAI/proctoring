@@ -31,6 +31,7 @@ jobs:
         os: [ubuntu-22.04, windows-latest, macos-15]
     env:
       VITE_TAURI_WDIO: "1"
+      RUST_BACKTRACE: "1"
       PROCTORING_E2E_DURATION_SECONDS: ${{ inputs.profile == 'extended' && '300' || '30' }}
       PROCTORING_E2E_INTERVAL_SECONDS: ${{ inputs.profile == 'extended' && '30' || '5' }}
       PROCTORING_KEYRING_SERVICE: com.beloai.proctoring.installed-e2e
@@ -156,6 +157,7 @@ jobs:
           if (-not $app) { Get-ChildItem $installDir -Recurse; throw 'Installed app executable not found' }
           $env:PROCTORING_WDIO_APPLICATION = $app
           npx wdio run wdio.installed-e2e.conf.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../scripts/tests/virtual_source_qualification.py --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" --source-sha "$env:GITHUB_SHA" --validate-report "$env:PROCTORING_E2E_REPORT"
       - name: Install app and run embedded WebDriver on macOS
         if: runner.os == 'macOS'
@@ -176,6 +178,7 @@ jobs:
           export PROCTORING_WDIO_APPLICATION="/Applications/Proctoring Installed E2E.app/Contents/MacOS/$app_bin"
           test -x "$PROCTORING_WDIO_APPLICATION"
           npx wdio run wdio.installed-e2e.conf.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python3 ../scripts/tests/virtual_source_qualification.py \
             --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
             --source-sha "$GITHUB_SHA" \

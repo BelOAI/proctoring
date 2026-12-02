@@ -13,10 +13,10 @@ from verify_ci_installers import verify
 
 def main():
     root = Path(os.environ["RUNNER_TEMP"])
-    source_sha = os.environ["GITHUB_SHA"]
+    source_sha = os.environ["SOURCE_SHA"]
     run_url = (
         f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-        f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+        f"/actions/runs/{os.environ['SOURCE_RUN_ID']}"
     )
     source = root / "demo-installers"
     installers = verify(source, "test", source_sha, run_url)
