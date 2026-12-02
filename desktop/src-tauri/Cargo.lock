@@ -4173,6 +4173,7 @@ dependencies = [
  "hex",
  "keyring",
  "livekit",
+ "md-5",
  "proctoring-analysis-runtime",
  "proctoring-client-core",
  "proctoring-contracts",

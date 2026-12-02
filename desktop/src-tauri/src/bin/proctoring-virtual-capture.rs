@@ -6,6 +6,31 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+    if raw_args
+        .first()
+        .is_some_and(|arg| arg == "--internal-crash-child")
+    {
+        if raw_args.len() != 6 {
+            return Err(
+                "internal crash child expected scenario, journal, media, session, and object"
+                    .into(),
+            );
+        }
+        let session_id = raw_args[4]
+            .parse()
+            .map_err(|error| format!("invalid crash child session ID: {error}"))?;
+        let object_id = raw_args[5]
+            .parse()
+            .map_err(|error| format!("invalid crash child object ID: {error}"))?;
+        return proctoring_desktop_lib::virtual_capture::run_crash_child(
+            &raw_args[1],
+            std::path::Path::new(&raw_args[2]),
+            std::path::Path::new(&raw_args[3]),
+            session_id,
+            object_id,
+        );
+    }
     let mut duration = None;
     let mut interval = None;
     let mut source_scope = None;

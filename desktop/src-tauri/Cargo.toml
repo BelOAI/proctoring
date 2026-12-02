@@ -24,7 +24,7 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 # Explicit opt-in used only by CI unit tests. The backend module is additionally
 # cfg(test)-gated, so enabling this feature cannot put virtual capture in an app.
-ci-virtual-capture = []
+ci-virtual-capture = ["proctoring-client-core/ci-fault-injection"]
 
 [[bin]]
 name = "proctoring-virtual-capture"
@@ -36,6 +36,7 @@ proctoring-client-core = { path = "../../crates/client-core" }
 proctoring-contracts = { path = "../../crates/contracts" }
 base64 = "0.22"
 hex = "0.4"
+md-5 = "0.10"
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

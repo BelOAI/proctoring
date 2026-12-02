@@ -5,13 +5,15 @@ use crate::capture::{
     CaptureBackend, CaptureError, CaptureEvent, CapturedFrame, CoverageEvent, SourceDescriptor,
     SourceKind,
 };
+use md5::Md5;
 use proctoring_client_core::{
     upload::{complete_session, upload_pending, UploadConfig},
     Journal,
 };
 use proctoring_contracts::{
-    CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest, EvidenceReceipt,
-    EvidenceRegistration, SessionManifestReceipt, SessionManifestRequest,
+    CoverageRange, CoverageState, EventBatch, EvidenceCompletionRequest,
+    EvidenceIntegrityVerification, EvidenceReceipt, EvidenceRegistration, EvidenceState,
+    SessionManifestReceipt, SessionManifestRequest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,9 +22,9 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -96,6 +98,7 @@ pub enum VirtualRecord {
 pub struct VirtualCaptureBackend {
     sources: Vec<SourceDescriptor>,
     records: Vec<VirtualRecord>,
+    denied_sources: HashSet<String>,
     cursor: usize,
     running: bool,
     duration_seconds: u64,
@@ -123,6 +126,13 @@ impl CaptureBackend for VirtualCaptureBackend {
             .any(|id| !sources.iter().any(|source| &source.id == id))
         {
             return Err(CaptureError::Backend("unknown virtual source id".into()));
+        }
+        if let Some(source) = sources.iter().find(|source| {
+            source_ids.contains(&source.id) && self.denied_sources.contains(&source.id)
+        }) {
+            return Err(CaptureError::PermissionDenied {
+                source: source.kind,
+            });
         }
         self.sources = sources
             .into_iter()
@@ -155,6 +165,10 @@ impl CaptureBackend for VirtualCaptureBackend {
 }
 
 impl VirtualCaptureBackend {
+    fn inject_permission_denial(&mut self, source_id: impl Into<String>) {
+        self.denied_sources.insert(source_id.into());
+    }
+
     pub fn configure_timing(
         &mut self,
         duration_seconds: u64,
@@ -406,7 +420,18 @@ fn fixture_records(
                 event: CoverageEvent::SourceInterrupted {
                     source_id: "display:synthetic-3".into(),
                     timestamp_ns: interrupted_ns,
-                    reason: "deterministic CI interruption".into(),
+                    reason: "deterministic virtual sleep interruption".into(),
+                },
+            },
+        });
+        let unavailable_ns = interrupted_ns + 125_000_000;
+        records.push(VirtualRecord::Event {
+            timestamp_ns: unavailable_ns,
+            event: VirtualEvent::Coverage {
+                event: CoverageEvent::SourceUnavailable {
+                    source_id: "display:synthetic-3".into(),
+                    timestamp_ns: unavailable_ns,
+                    reason: "deterministic virtual source disappearance".into(),
                 },
             },
         });
@@ -451,11 +476,69 @@ pub struct CiReport {
     manifest: ManifestReport,
     playback: PlaybackReport,
     coverage_events: Vec<serde_json::Value>,
-    injected_failures: Vec<String>,
+    failure_scenarios: Vec<FailureScenarioReport>,
     stage_status: BTreeMap<String, String>,
     confirmed_before_stop: u32,
     first_storage_confirmation_seconds: Option<f64>,
+    first_storage_confirmation_seconds_by_source: BTreeMap<String, f64>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+struct FailureScenarioReport {
+    scenario: &'static str,
+    status: &'static str,
+    evidence: String,
+}
+
+// Keep this list in sync with the virtual-source qualification acceptance
+// plan. A deferred entry is visible in CI output, but never counts as covered.
+const REQUIRED_FAILURE_SCENARIOS: &[(&str, &str, &str)] = &[
+    (
+        "permission_denial",
+        "executed",
+        "virtual backend start returned typed PermissionDenied for an injected source; native OS prompt is not attempted",
+    ),
+    (
+        "source_disappearing",
+        "executed",
+        "virtual backend emitted SourceUnavailable and persisted unavailable coverage for the source",
+    ),
+    (
+        "sleep_resume",
+        "executed",
+        "virtual backend emitted an interrupted interval and recovery; host sleep/wake is not attempted",
+    ),
+    (
+        "disk_pressure",
+        "executed",
+        "CI-only journal fault seam injected a media write failure after a partial write; reopen preserved non-uploadable bytes",
+    ),
+    (
+        "crash_before_finalize",
+        "executed",
+        "child process was killed after the writing row and partial temp bytes existed; reopen recovered a non-uploadable interrupted object",
+    ),
+    (
+        "crash_after_finalize",
+        "executed",
+        "child process was killed after finalized file sync, atomic rename, and SQLite commit; reopen recovered the queued object",
+    ),
+    (
+        "interrupted_put_multipart",
+        "executed",
+        "fixture closed the first multipart part PUT after a partial body; production upload queue retried both parts and confirmed the object",
+    ),
+    (
+        "lost_server_response",
+        "executed",
+        "fixture stored the first PUT then dropped its response; client retried and confirmed",
+    ),
+    (
+        "corrupt_segment",
+        "executed",
+        "the durable file was altered after finalization; client uploader rejected its size or hash before HTTP",
+    ),
+];
 #[derive(Serialize)]
 struct SourceReport {
     source_id: String,
@@ -756,7 +839,11 @@ fn run_ci_with_clock(
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let expected_media = Arc::new(Mutex::new(HashMap::<Uuid, Vec<u8>>::new()));
     let server_expected = Arc::clone(&expected_media);
-    let server = thread::spawn(move || fixture_server(listener, session_id, server_expected));
+    let drop_first_put_response = Arc::new(AtomicBool::new(true));
+    let server_drop_response = Arc::clone(&drop_first_put_response);
+    let server = thread::spawn(move || {
+        fixture_server(listener, session_id, server_expected, server_drop_response)
+    });
 
     let mut config = UploadConfig::new(format!("http://{address}/v1"));
     config.request_timeout = Duration::from_secs(10);
@@ -771,6 +858,10 @@ fn run_ci_with_clock(
     let worker_confirmed = Arc::clone(&upload_confirmed);
     let upload_first_confirmation = Arc::new(Mutex::new(None::<f64>));
     let worker_first_confirmation = Arc::clone(&upload_first_confirmation);
+    let upload_source_ids = Arc::new(Mutex::new(HashMap::<Uuid, String>::new()));
+    let worker_source_ids = Arc::clone(&upload_source_ids);
+    let upload_first_by_source = Arc::new(Mutex::new(BTreeMap::<String, f64>::new()));
+    let worker_first_by_source = Arc::clone(&upload_first_by_source);
     let upload_started = started_wall;
     let uploader = thread::spawn(move || -> Result<(), String> {
         loop {
@@ -794,6 +885,20 @@ fn run_ci_with_clock(
             }
             if !report.confirmed.is_empty() {
                 worker_confirmed.fetch_add(report.confirmed.len(), Ordering::SeqCst);
+                let confirmed_at = upload_started.elapsed().as_secs_f64();
+                let source_ids = worker_source_ids
+                    .lock()
+                    .map_err(|_| "upload source map poisoned")?;
+                let mut first_by_source = worker_first_by_source
+                    .lock()
+                    .map_err(|_| "source confirmation timer poisoned")?;
+                for object_id in &report.confirmed {
+                    if let Some(source_id) = source_ids.get(object_id) {
+                        first_by_source
+                            .entry(source_id.clone())
+                            .or_insert(confirmed_at);
+                    }
+                }
                 let mut first = worker_first_confirmation
                     .lock()
                     .map_err(|_| "confirmation timer poisoned")?;
@@ -1048,6 +1153,10 @@ fn run_ci_with_clock(
                 .lock()
                 .map_err(|_| "fixture map poisoned")?
                 .insert(object_id, bytes);
+            upload_source_ids
+                .lock()
+                .map_err(|_| "upload source map poisoned")?
+                .insert(object_id, encoded.source_id.clone());
             encoded_media.push((object_id, encoded));
         }
 
@@ -1095,6 +1204,10 @@ fn run_ci_with_clock(
     let first_confirmation_seconds = *upload_first_confirmation
         .lock()
         .map_err(|_| "confirmation timer poisoned")?;
+    let first_confirmation_by_source_seconds = upload_first_by_source
+        .lock()
+        .map_err(|_| "source confirmation timer poisoned")?
+        .clone();
     let completion = complete_session(&journal, session_id, "ci-session-token", &config)
         .map_err(|error| format!("complete session manifest: {error}"))?;
     let local = journal.lock().map_err(|_| "journal lock poisoned")?;
@@ -1135,6 +1248,13 @@ fn run_ci_with_clock(
     let coverage_ranges = local
         .coverage_ranges(session_id)
         .map_err(|error| error.to_string())?;
+    if !coverage_ranges.iter().any(|range| {
+        range.source_id == "display:synthetic-3" && range.state == CoverageState::Unavailable
+    }) {
+        return Err(
+            "virtual source disappearance was not persisted as unavailable coverage".into(),
+        );
+    }
     let gap_count = coverage_ranges
         .iter()
         .filter(|range| range.state != CoverageState::Captured)
@@ -1169,8 +1289,33 @@ fn run_ci_with_clock(
             status: "sampled".into(),
         })
         .collect();
+    exercise_corrupt_segment_upload(&root)?;
+    exercise_process_crash_scenario(&root, "before_finalize")?;
+    exercise_process_crash_scenario(&root, "after_finalize")?;
+    exercise_disk_pressure(&root)?;
+    let interrupted_multipart_evidence = exercise_interrupted_multipart_upload(&root)?;
+    exercise_permission_denial()?;
+    let failure_scenarios = REQUIRED_FAILURE_SCENARIOS
+        .iter()
+        .map(|(scenario, status, evidence)| FailureScenarioReport {
+            scenario,
+            status,
+            evidence: if *scenario == "interrupted_put_multipart" {
+                interrupted_multipart_evidence.clone()
+            } else {
+                (*evidence).to_owned()
+            },
+        })
+        .collect::<Vec<_>>();
+    let required_failures_executed = failure_scenarios
+        .iter()
+        .all(|scenario| scenario.status == "executed");
     let report = CiReport {
-        status: "passed",
+        status: if required_failures_executed {
+            "passed"
+        } else {
+            "incomplete"
+        },
         schema_version: 1,
         qualification_scope: "virtualized-ci-only",
         source_sha: source_sha.to_owned(),
@@ -1193,10 +1338,7 @@ fn run_ci_with_clock(
             gaps: gap_count,
         },
         coverage_events: all_coverage_events,
-        injected_failures: vec![
-            "virtual display source interruption/recovery".into(),
-            "session restart recovery uses the same SQLite profile".into(),
-        ],
+        failure_scenarios,
         stage_status: BTreeMap::from([
             ("virtual_capture".into(), "complete".into()),
             ("journal_sqlite".into(), "complete".into()),
@@ -1209,14 +1351,570 @@ fn run_ci_with_clock(
             ("evidence_upload_api_fixture".into(), "complete".into()),
             ("manifest_api_fixture".into(), "complete".into()),
             ("playback_seek".into(), "complete".into()),
-            ("failure_injection".into(), "complete".into()),
+            (
+                "failure_injection".into(),
+                if required_failures_executed {
+                    "complete"
+                } else {
+                    "partial"
+                }
+                .into(),
+            ),
             ("hardware_capture".into(), "not_attempted".into()),
         ]),
         confirmed_before_stop,
         first_storage_confirmation_seconds: first_confirmation_seconds,
+        first_storage_confirmation_seconds_by_source: first_confirmation_by_source_seconds,
     };
     let _ = fs::remove_dir_all(root);
     Ok(report)
+}
+
+fn exercise_permission_denial() -> Result<(), String> {
+    let mut backend = VirtualCaptureBackend::default();
+    let sources = backend
+        .enumerate_sources()
+        .map_err(|error| format!("enumerate permission-denial fixture: {error:?}"))?;
+    let source = sources
+        .iter()
+        .find(|source| source.id == "display:synthetic-1")
+        .ok_or("permission-denial source fixture is missing")?;
+    backend.inject_permission_denial(source.id.clone());
+    match backend.start(std::slice::from_ref(&source.id), 0) {
+        Err(CaptureError::PermissionDenied {
+            source: SourceKind::Display,
+        }) => Ok(()),
+        Err(error) => Err(format!(
+            "permission-denial fixture returned wrong error: {error:?}"
+        )),
+        Ok(()) => Err("permission-denial fixture unexpectedly started capture".into()),
+    }
+}
+
+/// Mutate an already-finalized local object and send it through the production
+/// uploader. Its preflight integrity check must reject it before any HTTP call.
+fn exercise_corrupt_segment_upload(root: &Path) -> Result<(), String> {
+    let scenario_root = root.join("failure-corrupt-segment");
+    let media_root = scenario_root.join("media");
+    fs::create_dir_all(&scenario_root).map_err(|error| error.to_string())?;
+    let session_id = Uuid::new_v4();
+    let object_id = Uuid::new_v4();
+    let mut journal =
+        Journal::open_with_media_root(scenario_root.join("journal.sqlite"), media_root)
+            .map_err(|error| format!("open corruption scenario journal: {error}"))?;
+    journal
+        .admit(session_id, i64::MAX - 1, i64::MAX)
+        .map_err(|error| format!("admit corruption scenario: {error}"))?;
+    let segment = journal
+        .finalize_segment(
+            session_id,
+            object_id,
+            "display:corruption-fixture",
+            0,
+            1_000,
+            2_000,
+            "application/octet-stream",
+            std::io::Cursor::new(b"finalized fixture bytes"),
+        )
+        .map_err(|error| format!("finalize corruption scenario object: {error}"))?;
+    fs::write(&segment.path, b"corrupted after finalization")
+        .map_err(|error| format!("mutate corruption scenario object: {error}"))?;
+    let journal = Mutex::new(journal);
+    let mut config = UploadConfig::new("http://127.0.0.1:1/v1");
+    config.max_attempts = 1;
+    config.request_timeout = Duration::from_millis(100);
+    config.operation_timeout = Duration::from_secs(1);
+    let report = upload_pending(&journal, session_id, "ci-session-token", &config)
+        .map_err(|error| format!("run corruption scenario upload: {error}"))?;
+    if report.confirmed.contains(&object_id)
+        || !report.failed.iter().any(|(failed_id, message)| {
+            *failed_id == object_id
+                && message.contains("local finalized segment")
+                && (message.contains("size differs") || message.contains("checksum differs"))
+        })
+    {
+        return Err(format!(
+            "uploader did not reject the altered finalized segment: confirmed={:?}, failed={:?}",
+            report.confirmed, report.failed
+        ));
+    }
+    Ok(())
+}
+
+fn exercise_disk_pressure(root: &Path) -> Result<(), String> {
+    let scenario_root = root.join("failure-disk-pressure");
+    let media_root = scenario_root.join("media");
+    fs::create_dir_all(&scenario_root).map_err(|error| error.to_string())?;
+    let journal_path = scenario_root.join("journal.sqlite");
+    let session_id = Uuid::new_v4();
+    let object_id = Uuid::new_v4();
+    let mut journal = Journal::open_with_media_root(&journal_path, &media_root)
+        .map_err(|error| format!("open disk-pressure scenario journal: {error}"))?;
+    journal
+        .admit(session_id, i64::MAX - 1, i64::MAX)
+        .map_err(|error| format!("admit disk-pressure scenario: {error}"))?;
+    journal.inject_media_write_failure_after_bytes(8);
+    let result = journal.finalize_segment(
+        session_id,
+        object_id,
+        "display:pressure-fixture",
+        0,
+        1_000,
+        2_000,
+        "application/octet-stream",
+        std::io::Cursor::new(b"deterministic media volume exhaustion"),
+    );
+    if !result.err().is_some_and(|error| {
+        error
+            .to_string()
+            .contains("injected CI media storage pressure")
+    }) {
+        return Err("media storage pressure seam did not interrupt the journal write".into());
+    }
+    drop(journal);
+
+    let recovered = Journal::open_with_media_root(&journal_path, &media_root)
+        .map_err(|error| format!("reopen disk-pressure scenario journal: {error}"))?;
+    let partial_path = media_root.join(format!(".{object_id}.part"));
+    if recovered
+        .segment_receipt(object_id)
+        .map_err(|error| error.to_string())?
+        .state
+        != "interrupted"
+        || !recovered
+            .pending_uploads(session_id)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        || fs::read(partial_path).map_err(|error| error.to_string())? != b"determin"
+    {
+        return Err("disk-pressure recovery invariant failed".into());
+    }
+    Ok(())
+}
+
+fn exercise_interrupted_multipart_upload(root: &Path) -> Result<String, String> {
+    const PART_SIZE: usize = 8 * 1024 * 1024;
+    use std::collections::BTreeMap;
+
+    let scenario_root = root.join("failure-interrupted-multipart");
+    let media_root = scenario_root.join("media");
+    fs::create_dir_all(&scenario_root).map_err(|error| error.to_string())?;
+    let session_id = Uuid::new_v4();
+    let object_id = Uuid::new_v4();
+    let media = vec![0x5a; PART_SIZE + 32];
+    let media_sha = hex::encode(Sha256::digest(&media));
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let interrupt_first_part = Arc::new(AtomicBool::new(true));
+    let server_interrupt = Arc::clone(&interrupt_first_part);
+    let server_media = media.clone();
+    let server = thread::spawn(move || -> Result<(usize, usize, usize, usize), String> {
+        let mut stored_parts = BTreeMap::<i32, (usize, String)>::new();
+        let mut full_puts = 0;
+        let mut partial_put = None;
+        let mut multipart_starts = 0;
+        loop {
+            let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+            let (line, body, interrupted, content_length) =
+                read_request(&mut stream, Some((&server_interrupt, "/put/1")))
+                    .map_err(|error| error.to_string())?;
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or_default();
+            let path = parts.next().unwrap_or_default();
+            if interrupted {
+                partial_put = Some((body.len(), content_length));
+                // Dropping this stream closes the provider connection before
+                // the first multipart body is completely consumed.
+                continue;
+            }
+
+            let response = if method == "POST" && path.ends_with("/evidence") {
+                let registration: EvidenceRegistration =
+                    serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+                if registration.object_id != object_id
+                    || registration.size_bytes != server_media.len() as u64
+                    || registration.sha256 != media_sha
+                {
+                    return Err("multipart registration did not match finalized bytes".into());
+                }
+                serde_json::json!({
+                    "object_id": object_id,
+                    "state": "uploading",
+                    "required_headers": {}
+                })
+            } else if method == "POST" && path.ends_with("/multipart/parts") {
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+                let part_number = request["part_number"]
+                    .as_i64()
+                    .ok_or("multipart sign request omitted part_number")?
+                    as i32;
+                if !matches!(part_number, 1 | 2) {
+                    return Err(format!("unexpected multipart part {part_number}"));
+                }
+                let size = if part_number == 1 {
+                    PART_SIZE
+                } else {
+                    server_media.len() - PART_SIZE
+                };
+                serde_json::json!({
+                    "object_id": object_id,
+                    "part_number": part_number,
+                    "size_bytes": size,
+                    "upload_url": format!("http://{address}/put/{part_number}"),
+                    "expires_at": 9_999_999_999_i64,
+                    "required_headers": {}
+                })
+            } else if method == "POST" && path.ends_with("/multipart") {
+                multipart_starts += 1;
+                multipart_status_json(object_id, PART_SIZE, server_media.len(), &stored_parts)
+            } else if method == "GET" && path.ends_with("/multipart") {
+                multipart_status_json(object_id, PART_SIZE, server_media.len(), &stored_parts)
+            } else if method == "PUT" && path.starts_with("/put/") {
+                let part_number = path
+                    .trim_start_matches("/put/")
+                    .parse::<i32>()
+                    .map_err(|error| error.to_string())?;
+                let (offset, expected_len) = if part_number == 1 {
+                    (0, PART_SIZE)
+                } else if part_number == 2 {
+                    (PART_SIZE, server_media.len() - PART_SIZE)
+                } else {
+                    return Err(format!("unexpected multipart storage path {path}"));
+                };
+                if body.len() != expected_len || body != server_media[offset..offset + expected_len]
+                {
+                    return Err(format!("multipart part {part_number} bytes did not match"));
+                }
+                let etag = hex::encode(Md5::digest(&body));
+                stored_parts.insert(part_number, (body.len(), etag));
+                full_puts += 1;
+                write_response(&mut stream, "application/octet-stream", &[])
+                    .map_err(|error| error.to_string())?;
+                continue;
+            } else if method == "POST" && path.ends_with("/multipart/complete") {
+                if stored_parts.len() != 2 {
+                    return Err("multipart completion arrived before both parts were stored".into());
+                }
+                let completion: EvidenceCompletionRequest =
+                    serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+                if completion.sha256 != media_sha {
+                    return Err("multipart completion SHA did not match finalized bytes".into());
+                }
+                let etag_value = multipart_etag(&stored_parts)?;
+                let receipt = EvidenceReceipt {
+                    object_id,
+                    state: EvidenceState::Verified,
+                    size_bytes: server_media.len() as u64,
+                    sha256: media_sha.clone(),
+                    integrity_verification: EvidenceIntegrityVerification::multipart_part_md5_etag(
+                        etag_value,
+                    ),
+                    verified_at: Some(1_700_000_000),
+                    media_validation_status: "pending".into(),
+                    review_status: "pending".into(),
+                };
+                let body = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
+                write_response(&mut stream, "application/json", &body)
+                    .map_err(|error| error.to_string())?;
+                let (partial_bytes, content_length) =
+                    partial_put.ok_or("multipart fixture never observed an interrupted PUT")?;
+                return Ok((partial_bytes, content_length, full_puts, multipart_starts));
+            } else {
+                return Err(format!(
+                    "unexpected multipart fixture request {method} {path}"
+                ));
+            };
+            let body = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+            write_response(&mut stream, "application/json", &body)
+                .map_err(|error| error.to_string())?;
+        }
+    });
+
+    let journal_path = scenario_root.join("journal.sqlite");
+    let mut journal = Journal::open_with_media_root(&journal_path, &media_root)
+        .map_err(|error| format!("open multipart scenario journal: {error}"))?;
+    journal
+        .admit(session_id, i64::MAX - 1, i64::MAX)
+        .map_err(|error| format!("admit multipart scenario: {error}"))?;
+    journal
+        .finalize_segment(
+            session_id,
+            object_id,
+            "display:multipart-fixture",
+            0,
+            1_000,
+            2_000,
+            "application/octet-stream",
+            std::io::Cursor::new(media),
+        )
+        .map_err(|error| format!("finalize multipart scenario object: {error}"))?;
+    let journal = Mutex::new(journal);
+    let mut config = UploadConfig::new(format!("http://{address}/v1"));
+    config.request_timeout = Duration::from_secs(10);
+    config.operation_timeout = Duration::from_secs(60);
+    config.max_attempts = 2;
+    let report = upload_pending(&journal, session_id, "ci-session-token", &config)
+        .map_err(|error| format!("run multipart failure injection: {error}"))?;
+    if report.confirmed != [object_id] || !report.failed.is_empty() {
+        return Err(format!(
+            "multipart retry did not confirm exactly one object: {report:?}"
+        ));
+    }
+    let (partial_bytes, declared_content_length, full_puts, multipart_starts) = server
+        .join()
+        .map_err(|_| "multipart fixture thread panicked")??;
+    if partial_bytes == 0
+        || partial_bytes >= declared_content_length
+        || full_puts != 2
+        || multipart_starts < 2
+    {
+        return Err(format!(
+            "multipart interruption evidence was incomplete: partial={partial_bytes}, content_length={declared_content_length}, full_puts={full_puts}, multipart_starts={multipart_starts}"
+        ));
+    }
+    Ok(format!(
+        "fixture read {partial_bytes}/{declared_content_length} bytes from the first part PUT before closing; production queue retried ({multipart_starts} multipart starts, {full_puts} complete part PUTs) and confirmed the object"
+    ))
+}
+
+fn multipart_status_json(
+    object_id: Uuid,
+    part_size: usize,
+    media_size: usize,
+    stored: &std::collections::BTreeMap<i32, (usize, String)>,
+) -> serde_json::Value {
+    let parts = stored
+        .iter()
+        .map(|(number, (size, etag))| {
+            serde_json::json!({
+                "part_number": number,
+                "size_bytes": size,
+                "etag": etag
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "object_id": object_id,
+        "state": "active",
+        "part_size_bytes": part_size,
+        "expected_parts": media_size.div_ceil(part_size),
+        "parts": parts
+    })
+}
+
+fn multipart_etag(
+    stored: &std::collections::BTreeMap<i32, (usize, String)>,
+) -> Result<String, String> {
+    let mut part_digests = Vec::new();
+    for number in 1..=stored.len() as i32 {
+        let (_, etag) = stored
+            .get(&number)
+            .ok_or("multipart fixture is missing an ordered part")?;
+        part_digests.extend_from_slice(&hex::decode(etag).map_err(|error| error.to_string())?);
+    }
+    Ok(format!(
+        "{}-{}",
+        hex::encode(Md5::digest(part_digests)),
+        stored.len()
+    ))
+}
+
+const BEFORE_CRASH_BYTES: &[u8] = b"crash checkpoint partial bytes";
+const AFTER_CRASH_BYTES: &[u8] = b"crash after finalized durable bytes";
+
+/// Internal child-process entry point. The parent terminates this process as
+/// soon as it observes the checkpoint line on stdout.
+pub fn run_crash_child(
+    scenario: &str,
+    journal_path: &Path,
+    media_root: &Path,
+    session_id: Uuid,
+    object_id: Uuid,
+) -> Result<(), String> {
+    fn checkpoint_and_wait(scenario: &str) -> ! {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "PROCTORING_CRASH_CHECKPOINT:{scenario}");
+        let _ = stdout.flush();
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    struct PartialInput {
+        emitted: bool,
+    }
+    impl Read for PartialInput {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if !self.emitted {
+                self.emitted = true;
+                output[..BEFORE_CRASH_BYTES.len()].copy_from_slice(BEFORE_CRASH_BYTES);
+                return Ok(BEFORE_CRASH_BYTES.len());
+            }
+            checkpoint_and_wait("before_finalize");
+        }
+    }
+
+    let mut journal = Journal::open_with_media_root(journal_path, media_root)
+        .map_err(|error| format!("child open journal: {error}"))?;
+    journal
+        .admit(session_id, i64::MAX - 1, i64::MAX)
+        .map_err(|error| format!("child admit session: {error}"))?;
+    match scenario {
+        "before_finalize" => {
+            let _ = journal.finalize_segment(
+                session_id,
+                object_id,
+                "display:crash-fixture",
+                0,
+                1_000,
+                2_000,
+                "application/octet-stream",
+                PartialInput { emitted: false },
+            );
+            Err("child passed pre-finalize checkpoint unexpectedly".into())
+        }
+        "after_finalize" => {
+            journal
+                .finalize_segment(
+                    session_id,
+                    object_id,
+                    "display:crash-fixture",
+                    0,
+                    1_000,
+                    2_000,
+                    "application/octet-stream",
+                    std::io::Cursor::new(AFTER_CRASH_BYTES),
+                )
+                .map_err(|error| format!("child finalize segment: {error}"))?;
+            checkpoint_and_wait("after_finalize");
+        }
+        _ => Err(format!("unknown crash scenario {scenario}")),
+    }
+}
+
+fn exercise_process_crash_scenario(root: &Path, scenario: &str) -> Result<(), String> {
+    let scenario_root = root.join(format!("failure-crash-{scenario}"));
+    let media_root = scenario_root.join("media");
+    fs::create_dir_all(&scenario_root).map_err(|error| error.to_string())?;
+    let journal_path = scenario_root.join("journal.sqlite");
+    let session_id = Uuid::new_v4();
+    let object_id = Uuid::new_v4();
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = std::process::Command::new(executable);
+    #[cfg(test)]
+    command
+        .args([
+            "--exact",
+            "virtual_capture::tests::virtual_crash_child_entrypoint",
+            "--nocapture",
+        ])
+        .env("PROCTORING_CRASH_CHILD", scenario)
+        .env("PROCTORING_CRASH_JOURNAL", &journal_path)
+        .env("PROCTORING_CRASH_MEDIA", &media_root)
+        .env("PROCTORING_CRASH_SESSION", session_id.to_string())
+        .env("PROCTORING_CRASH_OBJECT", object_id.to_string());
+    #[cfg(not(test))]
+    command
+        .arg("--internal-crash-child")
+        .arg(scenario)
+        .arg(&journal_path)
+        .arg(&media_root)
+        .arg(session_id.to_string())
+        .arg(object_id.to_string());
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn {scenario} crash-checkpoint child: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("crash child stdout was not captured")?;
+    let expected = format!("PROCTORING_CRASH_CHECKPOINT:{scenario}");
+    let (checkpoint_tx, checkpoint_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        use std::io::BufRead as _;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = checkpoint_tx.send(Err("child closed stdout before checkpoint".into()));
+                    return;
+                }
+                Ok(_) if line.trim() == expected => {
+                    let _ = checkpoint_tx.send(Ok(()));
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = checkpoint_tx.send(Err(error.to_string()));
+                    return;
+                }
+            }
+        }
+    });
+    let checkpoint_result = checkpoint_rx.recv_timeout(Duration::from_secs(30));
+    if !matches!(checkpoint_result, Ok(Ok(()))) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "child did not reach durable checkpoint for {scenario}: {checkpoint_result:?}"
+        ));
+    }
+    child
+        .kill()
+        .map_err(|error| format!("kill crash-checkpoint child: {error}"))?;
+    let status = child
+        .wait()
+        .map_err(|error| format!("wait for crash-checkpoint child: {error}"))?;
+    if status.success() {
+        return Err("crash-checkpoint child exited successfully instead of being killed".into());
+    }
+
+    let recovered = Journal::open_with_media_root(&journal_path, &media_root)
+        .map_err(|error| format!("reopen {scenario} crash profile: {error}"))?;
+    match scenario {
+        "before_finalize" => {
+            let partial_path = media_root.join(format!(".{object_id}.part"));
+            if recovered
+                .segment_receipt(object_id)
+                .map_err(|error| error.to_string())?
+                .state
+                != "interrupted"
+                || !recovered
+                    .pending_uploads(session_id)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+                || fs::read(partial_path).map_err(|error| error.to_string())? != BEFORE_CRASH_BYTES
+            {
+                return Err("pre-finalize process crash recovery invariant failed".into());
+            }
+        }
+        "after_finalize" => {
+            let pending = recovered
+                .pending_uploads(session_id)
+                .map_err(|error| error.to_string())?;
+            if recovered
+                .segment_receipt(object_id)
+                .map_err(|error| error.to_string())?
+                .state
+                != "finalized"
+                || pending.len() != 1
+                || pending[0].registration.object_id != object_id
+                || fs::read(&pending[0].path).map_err(|error| error.to_string())?
+                    != AFTER_CRASH_BYTES
+            {
+                return Err("post-finalize process crash recovery invariant failed".into());
+            }
+        }
+        _ => return Err(format!("unknown crash scenario {scenario}")),
+    }
+    Ok(())
 }
 
 fn coverage_timestamp(event: &CoverageEvent) -> u64 {
@@ -1235,13 +1933,15 @@ fn fixture_server(
     listener: TcpListener,
     session_id: Uuid,
     expected_media: Arc<Mutex<HashMap<Uuid, Vec<u8>>>>,
+    drop_first_put_response: Arc<AtomicBool>,
 ) -> Result<SessionManifestReceipt, String> {
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let mut registrations = HashMap::<Uuid, EvidenceRegistration>::new();
     let mut uploaded = HashSet::<Uuid>::new();
     loop {
         let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
-        let (line, body) = read_request(&mut stream).map_err(|error| error.to_string())?;
+        let (line, body, _, _) =
+            read_request(&mut stream, None).map_err(|error| error.to_string())?;
         let mut request = line.split_whitespace();
         let method = request.next().unwrap_or_default();
         let path = request.next().unwrap_or_default();
@@ -1266,11 +1966,16 @@ fn fixture_server(
                     "registered fMP4 length or SHA-256 does not match its finalized bytes".into(),
                 );
             }
-            if registrations
-                .insert(registration.object_id, registration.clone())
-                .is_some()
-            {
-                return Err("duplicate evidence registration".into());
+            if let Some(previous) = registrations.get(&registration.object_id) {
+                if previous.sha256 != registration.sha256
+                    || previous.size_bytes != registration.size_bytes
+                    || previous.source_id != registration.source_id
+                    || previous.segment_index != registration.segment_index
+                {
+                    return Err("retried evidence registration changed object metadata".into());
+                }
+            } else {
+                registrations.insert(registration.object_id, registration.clone());
             }
             serde_json::json!({"object_id":registration.object_id,"state":"uploading","upload_url":format!("http://{address}/put/{}", registration.object_id),"expires_at":9_999_999_999_i64,"required_headers":{}})
         } else if method == "PUT" && path.starts_with("/put/") {
@@ -1288,6 +1993,11 @@ fn fixture_server(
                 );
             }
             uploaded.insert(object_id);
+            if drop_first_put_response.swap(false, Ordering::SeqCst) {
+                // The fixture persists the entire object, then loses its
+                // response. The production uploader must safely retry.
+                continue;
+            }
             write_response(&mut stream, "application/octet-stream", &[])
                 .map_err(|error| error.to_string())?;
             continue;
@@ -1372,7 +2082,10 @@ fn manifest_hash(request: &SessionManifestRequest) -> Result<String, String> {
     Ok(hex::encode(Sha256::digest(canonical)))
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
+fn read_request(
+    stream: &mut TcpStream,
+    interrupt_put: Option<(&AtomicBool, &str)>,
+) -> std::io::Result<(String, Vec<u8>, bool, usize)> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -1392,9 +2105,20 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
                 .and_then(|v| v.trim().parse::<usize>().ok())
         })
         .unwrap_or(0);
-    let mut body = vec![0; length];
+    let mut request_line = line.split_whitespace();
+    let method = request_line.next().unwrap_or_default();
+    let path = request_line.next().unwrap_or_default();
+    let interrupted = interrupt_put.is_some_and(|(once, target_path)| {
+        method == "PUT" && path == target_path && once.swap(false, Ordering::SeqCst)
+    });
+    let read_length = if interrupted {
+        (length / 2).max(1).min(length)
+    } else {
+        length
+    };
+    let mut body = vec![0; read_length];
     stream.read_exact(&mut body)?;
-    Ok((line, body))
+    Ok((line, body, interrupted, length))
 }
 
 fn write_response(stream: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
@@ -1421,7 +2145,7 @@ pub fn write_reports(
     let junit = if report.status == "passed" {
         "<testsuite name=\"virtual-capture\" tests=\"1\" failures=\"0\"><testcase classname=\"capture.client-path\" name=\"deterministic-source-journal-upload-manifest\"/></testsuite>\n".to_owned()
     } else {
-        "<testsuite name=\"virtual-capture\" tests=\"1\" failures=\"1\"><testcase classname=\"capture.client-path\" name=\"source-derived-media-qualification\"><failure message=\"source-derived fMP4 and playback are blocked\"/></testcase></testsuite>\n".to_owned()
+        "<testsuite name=\"virtual-capture\" tests=\"1\" failures=\"1\"><testcase classname=\"capture.client-path\" name=\"source-derived-media-qualification\"><failure message=\"required failure scenarios remain deferred\"/></testcase></testsuite>\n".to_owned()
     };
     fs::write(junit_path, junit).map_err(|e| e.to_string())
 }
@@ -1429,6 +2153,30 @@ pub fn write_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_crash_child_entrypoint() {
+        let Ok(scenario) = std::env::var("PROCTORING_CRASH_CHILD") else {
+            return;
+        };
+        let journal_path = PathBuf::from(
+            std::env::var_os("PROCTORING_CRASH_JOURNAL").expect("child journal path"),
+        );
+        let media_root =
+            PathBuf::from(std::env::var_os("PROCTORING_CRASH_MEDIA").expect("child media path"));
+        let session_id = std::env::var("PROCTORING_CRASH_SESSION")
+            .expect("child session ID")
+            .parse()
+            .expect("valid child session ID");
+        let object_id = std::env::var("PROCTORING_CRASH_OBJECT")
+            .expect("child object ID")
+            .parse()
+            .expect("valid child object ID");
+        run_crash_child(&scenario, &journal_path, &media_root, session_id, object_id)
+            .expect("child must stop at crash checkpoint");
+        panic!("crash child unexpectedly returned");
+    }
+
     #[test]
     fn virtual_backend_has_typed_deterministic_sources_and_interruption_events() {
         let mut backend = VirtualCaptureBackend::default();
@@ -1477,6 +2225,15 @@ mod tests {
         assert!(records.iter().any(|record| matches!(
             record,
             CaptureEvent::Coverage(CoverageEvent::SourceRecovered { .. })
+        )));
+        assert!(records.iter().any(|record| matches!(
+            record,
+            CaptureEvent::Coverage(CoverageEvent::SourceUnavailable {
+                reason,
+                source_id,
+                ..
+            }) if reason == "deterministic virtual source disappearance"
+                && source_id == "display:synthetic-3"
         )));
         let encoded = serde_json::to_vec(&records).unwrap();
         let second = fixture_records(&source_list, 10, 30);
@@ -1536,6 +2293,17 @@ mod tests {
         );
         assert_eq!(report.segments.len(), 14);
         assert_eq!(report.receipts.len(), 14);
+        assert!(report.coverage_events.iter().any(|event| {
+            event.to_string().contains("SourceUnavailable")
+                && event
+                    .to_string()
+                    .contains("deterministic virtual source disappearance")
+        }));
+        assert_eq!(report.first_storage_confirmation_seconds_by_source.len(), 7);
+        assert!(report
+            .first_storage_confirmation_seconds_by_source
+            .values()
+            .all(|seconds| *seconds <= 60.0));
         assert!(report
             .segments
             .iter()
@@ -1544,5 +2312,41 @@ mod tests {
             report.stage_status.get("media_decode").map(String::as_str),
             Some("complete")
         );
+        assert_eq!(
+            report
+                .stage_status
+                .get("failure_injection")
+                .map(String::as_str),
+            Some("complete"),
+            "all required failure scenarios must execute before qualification passes"
+        );
+        let scenarios = report
+            .failure_scenarios
+            .iter()
+            .map(|scenario| (scenario.scenario, scenario.status))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(scenarios.len(), REQUIRED_FAILURE_SCENARIOS.len());
+        for (required, expected_status, _) in REQUIRED_FAILURE_SCENARIOS {
+            assert_eq!(
+                scenarios.get(required),
+                Some(expected_status),
+                "acceptance case {required} must report its actual execution state"
+            );
+        }
+        assert_eq!(scenarios.get("lost_server_response"), Some(&"executed"));
+        assert!(report
+            .failure_scenarios
+            .iter()
+            .find(|scenario| scenario.scenario == "lost_server_response")
+            .is_some_and(|scenario| scenario.evidence.contains("dropped its response")));
+        assert!(report
+            .failure_scenarios
+            .iter()
+            .find(|scenario| scenario.scenario == "interrupted_put_multipart")
+            .is_some_and(|scenario| {
+                scenario.status == "executed"
+                    && scenario.evidence.contains("first part PUT")
+                    && scenario.evidence.contains("production queue retried")
+            }));
     }
 }
