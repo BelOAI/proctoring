@@ -7,9 +7,9 @@ RUN npm run build
 
 FROM rust:1.100-bookworm AS build
 ENV CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60 \
-    CC=clang-22 CXX=clang++-22 LIBCLANG_PATH=/usr/lib/llvm-22/lib
+    CC=clang-22 CXX=clang++-22 LIBCLANG_PATH=/usr/lib/llvm-14/lib
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential curl ca-certificates clang-22 clang++-22 libclang-22-dev \
+    build-essential curl ca-certificates clang-22 clang++-22 libclang-14-dev \
     file libxdo-dev libssl-dev \
     libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
     libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev \
