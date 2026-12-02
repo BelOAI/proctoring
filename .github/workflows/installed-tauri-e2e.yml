@@ -33,10 +33,13 @@ jobs:
       VITE_TAURI_WDIO: "1"
       PROCTORING_E2E_DURATION_SECONDS: ${{ inputs.profile == 'extended' && '300' || '30' }}
       PROCTORING_E2E_INTERVAL_SECONDS: ${{ inputs.profile == 'extended' && '30' || '5' }}
-      PROCTORING_E2E_REPORT: ${{ runner.temp }}/installed-tauri-e2e.json
-      PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
       PROCTORING_KEYRING_SERVICE: com.beloai.proctoring.installed-e2e
     steps:
+      - name: Set qualification paths on the runner
+        shell: bash
+        run: |
+          echo "PROCTORING_E2E_REPORT=$RUNNER_TEMP/installed-tauri-e2e.json" >> "$GITHUB_ENV"
+          echo "PROCTORING_VIRTUAL_MEDIA_DIR=$RUNNER_TEMP/proctoring-virtual-media" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
