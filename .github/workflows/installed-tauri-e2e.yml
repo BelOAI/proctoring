@@ -184,7 +184,6 @@ jobs:
           export PROCTORING_WDIO_APPLICATION="/Applications/Proctoring Installed E2E.app/Contents/MacOS/$app_bin"
           test -x "$PROCTORING_WDIO_APPLICATION"
           npx wdio run wdio.installed-e2e.conf.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python3 ../scripts/tests/virtual_source_qualification.py \
             --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
             --source-sha "$GITHUB_SHA" \
