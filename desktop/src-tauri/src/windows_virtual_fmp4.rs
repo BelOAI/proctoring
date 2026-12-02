@@ -13,6 +13,9 @@ use std::{
 
 const VIDEO_SIZE: u32 = 64;
 const VIDEO_FPS: u64 = 30;
+// Media Foundation's AAC encoder supports the common 48 kHz configuration;
+// the virtual microphone fixture intentionally supplies 16 kHz PCM.
+const OUTPUT_AUDIO_RATE: u32 = 48_000;
 const HNS_PER_SECOND: u64 = 10_000_000;
 const MF_VERSION: u32 = 0x0002_0070;
 const MFSTARTUP_FULL: u32 = 0;
@@ -127,7 +130,7 @@ fn source_kind_name(kind: SourceKind) -> &'static str {
         SourceKind::Camera => "camera",
         SourceKind::Display => "display",
         SourceKind::Microphone => "microphone",
-        SourceKind::SystemAudio => "systemAudio",
+        SourceKind::SystemAudio => "system_audio",
     }
 }
 
@@ -454,8 +457,8 @@ fn encode_audio(inputs: &[Input<'_>], path: &Path, base_timestamp_ns: u64) -> Re
             _ => None,
         })
         .ok_or("virtual audio source contains no PCM")?;
-    let mut encoder =
-        Fmp4Encoder::audio(path, sample_rate, 96_000).map_err(|error| error.to_string())?;
+    let mut encoder = Fmp4Encoder::audio(path, OUTPUT_AUDIO_RATE, 96_000)
+        .map_err(|error| error.to_string())?;
     for input in inputs {
         let Input::Audio {
             timestamp_ns,
@@ -469,11 +472,11 @@ fn encode_audio(inputs: &[Input<'_>], path: &Path, base_timestamp_ns: u64) -> Re
         if *rate != sample_rate || *count != channels {
             return Err("virtual audio configuration changed within a segment".into());
         }
-        let pcm = to_stereo_pcm(samples, channels)?;
+        let pcm = resample_stereo_pcm(samples, channels, sample_rate, OUTPUT_AUDIO_RATE)?;
         encoder
             .write_audio(
                 &pcm,
-                sample_rate,
+                OUTPUT_AUDIO_RATE,
                 ns_to_hns(timestamp_ns.saturating_sub(base_timestamp_ns))?,
             )
             .map_err(|error| error.to_string())?;
@@ -497,6 +500,40 @@ fn to_stereo_pcm(samples: &[i16], channels: u16) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&right.to_le_bytes());
     }
     Ok(bytes)
+}
+
+fn resample_stereo_pcm(
+    samples: &[i16],
+    channels: u16,
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<Vec<u8>, String> {
+    if input_rate == 0 || output_rate == 0 {
+        return Err("virtual PCM sample rate must be nonzero".into());
+    }
+    let stereo = to_stereo_pcm(samples, channels)?;
+    if input_rate == output_rate {
+        return Ok(stereo);
+    }
+
+    let input_frames = stereo.len() / 4;
+    let output_frames = usize::try_from(
+        (input_frames as u128 * u128::from(output_rate) + u128::from(input_rate) / 2)
+            / u128::from(input_rate),
+    )
+    .map_err(|_| "virtual PCM resampling size overflow")?;
+    let output_bytes = output_frames
+        .checked_mul(4)
+        .ok_or("virtual PCM resampling size overflow")?;
+    let mut output = Vec::with_capacity(output_bytes);
+    for output_frame in 0..output_frames {
+        // Deterministic nearest-neighbor conversion is sufficient for synthetic CI audio.
+        let source_frame = (output_frame as u128 * u128::from(input_rate)
+            / u128::from(output_rate)) as usize;
+        let source_offset = source_frame.min(input_frames - 1) * 4;
+        output.extend_from_slice(&stereo[source_offset..source_offset + 4]);
+    }
+    Ok(output)
 }
 
 fn rgba_to_bgra(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -548,6 +585,17 @@ mod tests {
     }
 
     #[test]
+    fn resamples_virtual_microphone_pcm_to_media_foundation_rate() {
+        let pcm = resample_stereo_pcm(&[100, -200, 300], 1, 16_000, OUTPUT_AUDIO_RATE).unwrap();
+        assert_eq!(pcm.len(), 3 * 3 * 4);
+        let samples = pcm
+            .chunks_exact(4)
+            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .collect::<Vec<_>>();
+        assert_eq!(samples, vec![100, 100, 100, -200, -200, -200, 300, 300, 300]);
+    }
+
+    #[test]
     fn ignores_other_sources_and_coverage_records() {
         let event = CaptureEvent::VideoFrame {
             frame: CapturedFrame {
@@ -583,5 +631,10 @@ mod tests {
             strip_extended_path_prefix(r"D:\runner\capture.mp4"),
             r"D:\runner\capture.mp4"
         );
+    }
+
+    #[test]
+    fn reports_system_audio_kind_in_capture_contract_spelling() {
+        assert_eq!(source_kind_name(SourceKind::SystemAudio), "system_audio");
     }
 }
