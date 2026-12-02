@@ -553,6 +553,30 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.extended
     uses: ./.github/workflows/virtual-source-nightly.yml
 
+  installer-artifact-check:
+    name: Verify installer artifact inventory and checksums
+    needs: [desktop-installers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-test-*
+          path: ${{ runner.temp }}/proctoring-installers
+      - name: Reconcile the six packages
+        run: >-
+          python3 scripts/verify_ci_installers.py "$RUNNER_TEMP/proctoring-installers"
+          --identity test --source-sha "$GITHUB_SHA"
+          --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          --output "$RUNNER_TEMP/installer-inventory.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/installer-inventory.json
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
   proctoring-ci:
     name: proctoring-ci
     if: always()
@@ -567,6 +591,7 @@ jobs:
       - chart
       - chart-k8s-smoke
       - desktop-installers
+      - installer-artifact-check
       - fmp4-linux-e2e
       - virtual-source-client
       - virtual-source-client-macos
@@ -606,10 +631,10 @@ jobs:
         with:
           name: oci-test-candidates-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-candidates
-      - name: Download checked installer artifacts
+      - name: Download the verified installer inventory
         uses: actions/download-artifact@v4
         with:
-          pattern: desktop-test-*
+          name: installer-inventory-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-installers
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -680,35 +705,10 @@ jobs:
           if set(images) != {"server", "analysis-worker", "platform-entitlements"}:
               raise SystemExit("All three published OCI images must be present")
 
-          installers = []
-          for artifact_dir in sorted(path for path in installer_root.iterdir() if path.is_dir()):
-              metadata_path = artifact_dir / "build.json"
-              sums_path = artifact_dir / "SHA256SUMS"
-              if not metadata_path.is_file() or not sums_path.is_file():
-                  raise SystemExit(f"Missing installer metadata in {artifact_dir.name}")
-              metadata = json.loads(metadata_path.read_text())
-              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
-                  raise SystemExit(f"Installer artifact {artifact_dir.name} has a different source SHA")
-              for line in sums_path.read_text().splitlines():
-                  expected, filename = line.split("  ", 1)
-                  installer_path = artifact_dir / filename
-                  actual = hashlib.sha256(installer_path.read_bytes()).hexdigest()
-                  if actual != expected:
-                      raise SystemExit(f"Checksum mismatch for {artifact_dir.name}/{filename}")
-                  installers.append({"artifact": artifact_dir.name, "file": filename, "sha256": actual, "runner": metadata.get("runner")})
-          expected_artifacts = {
-              "desktop-test-linux-deb-ubuntu-22.04",
-              "desktop-test-linux-deb-ubuntu-24.04",
-              "desktop-test-linux-rpm",
-              "desktop-test-linux-appimage",
-              "desktop-test-windows-nsis-x64",
-              "desktop-test-macos-dmg-arm64",
-          }
-          observed_artifacts = {item["artifact"] for item in installers}
-          if expected_artifacts != observed_artifacts:
-              missing = sorted(expected_artifacts - observed_artifacts)
-              unexpected = sorted(observed_artifacts - expected_artifacts)
-              raise SystemExit(f"Missing required package artifacts {missing}; unexpected artifacts {unexpected}")
+          inventory = json.loads((installer_root / "installer-inventory.json").read_text())
+          if inventory["source_sha"] != os.environ["SOURCE_SHA"] or inventory["workflow_run_url"] != os.environ["WORKFLOW_RUN_URL"]:
+              raise SystemExit("Installer inventory is from a different commit or workflow run")
+          installers = inventory["installers"]
 
           manifest = {
               "schema_version": 2,
@@ -728,6 +728,6 @@ jobs:
           name: proctoring-test-build-${{ github.sha }}
           path: |
             ${{ runner.temp }}/proctoring-published/test-build.json
-            ${{ runner.temp }}/proctoring-installers/**/SHA256SUMS
+            ${{ runner.temp }}/proctoring-installers/installer-inventory.json
           if-no-files-found: error
           retention-days: 30

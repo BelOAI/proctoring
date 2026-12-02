@@ -1,7 +1,8 @@
 # Toolkit releases
 
-Create an immutable `vX.Y.Z` tag on a commit that has passed the required
-`proctoring-ci` check. The release workflow refuses to replace an existing
+Create an immutable `vX.Y.Z` tag after the same SHA passes the main push and
+the manual `CI` run with `extended=true`. The main push must also publish
+the test-build manifest. The release verifies both runs through GitHub Actions. The release workflow refuses to replace an existing
 GitHub Release and publishes only from that tagged source commit.
 
 Before the first `v0.1.0` tag, run the `Bootstrap first public npm SDKs` and

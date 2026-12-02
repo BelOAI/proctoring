@@ -12,7 +12,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-evidence:
+    name: Require main qualification and publication evidence
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify successful workflows for this source SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ci-evidence
+          path: ${{ runner.temp }}/release-ci-evidence.json
+          if-no-files-found: error
+          overwrite: true
+
   validate:
+    needs: [release-evidence]
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -433,6 +453,11 @@ jobs:
           }
           helm show chart "$chart_archive" >/dev/null
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-ci-evidence
+          path: dist
+
       - name: Write compatibility and build manifests
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -524,6 +549,8 @@ jobs:
               "version": version,
               "source_commit": os.environ["GITHUB_SHA"],
               "qualification_scope": "virtualized-ci-only",
+              "github_actions": json.loads(Path("dist/release-ci-evidence.json").read_text()),
+              "release_workflow": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
               "container_image": image,
               "container_source_commit": os.environ["GITHUB_SHA"],
               "container_digest": digest,
