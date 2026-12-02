@@ -10,14 +10,14 @@
     "build:tauri": "bash scripts/build-tauri.sh"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/api": "2.12.5",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "2.12.6",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@wdio/cli": "9.33.1",
