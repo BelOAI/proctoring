@@ -1,0 +1,77 @@
+name: Publish desktop v0.1.0
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-v0.1.0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'BelOAI/proctoring' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: v0.1.0
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the immutable tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")"
+          if jq -e --arg ref "refs/tags/$RELEASE_TAG" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            published_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
+            if [[ "$published_sha" != "$GITHUB_SHA" ]]; then
+              gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft == false' | grep -Fx true
+              echo "eligible=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.eligible == 'true'
+        with:
+          pattern: desktop-test-*
+          path: ${{ runner.temp }}/demo-installers
+
+      - name: Stage the verified installer bytes
+        if: steps.release.outputs.eligible == 'true'
+        run: python3 scripts/stage_demo_release.py
+
+      - name: Publish v0.1.0
+        if: steps.release.outputs.eligible == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/demo-release"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft == false' | grep -Fx true; then
+            echo "$RELEASE_TAG already published for this SHA. Verifying public assets."
+          else
+            gh release create "$RELEASE_TAG" ./* --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes-file README.md
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+
+      - name: Verify public downloads
+        if: steps.release.outputs.eligible == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          staged="$RUNNER_TEMP/demo-release"
+          mkdir "$RUNNER_TEMP/demo-release-download"
+          cd "$RUNNER_TEMP/demo-release-download"
+          for file in "$staged"/*; do
+            name="${file##*/}"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+              --max-time 180 -o "$name" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$name"
+          done
+          cmp "$staged/SHA256SUMS" SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          echo "[Download $RELEASE_TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"

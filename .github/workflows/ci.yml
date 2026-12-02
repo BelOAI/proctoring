@@ -612,6 +612,13 @@ jobs:
               raise SystemExit(1)
           print(f"All {len(results)} required proctoring checks passed.")
           PY
+  publish-demo-v0-1-0:
+    if: github.repository == 'BelOAI/proctoring' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [proctoring-ci]
+    uses: ./.github/workflows/demo-release.yml
+    permissions:
+      contents: write
+
   publish-test-images:
     name: Publish checked test images
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.proctoring-ci.result == 'success'

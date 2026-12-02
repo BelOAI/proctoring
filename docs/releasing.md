@@ -1,11 +1,17 @@
 # Toolkit releases
 
+The initial desktop demo is `v0.1.0`. A successful required CI check on
+`main` publishes the installer bytes from that run and downloads them again
+from the public release to verify their checksums. See the [demo instructions](demo-v0.1.0.md).
+
+The full toolkit publication below applies to later releases.
+
 Create an immutable `vX.Y.Z` tag after the same SHA passes the main push and
 the manual `CI` run with `extended=true`. The main push must also publish
 the test-build manifest. The release verifies both runs through GitHub Actions. The release workflow refuses to replace an existing
 GitHub Release and publishes only from that tagged source commit.
 
-Before the first `v0.1.0` tag, run the `Bootstrap first public npm SDKs` and
+Before the first full toolkit release, run the `Bootstrap first public npm SDKs` and
 `Bootstrap public OCI packages` workflows from the same checked `main` SHA.
 Make the resulting GHCR image packages and `charts/proctoring` chart package
 Public in organization package settings. Make both npm SDK packages Public as
@@ -50,7 +56,7 @@ devices, signing or notarization, production parity, or operational readiness.
 ## First npm package publication
 
 GitHub Packages creates npm packages as private by default, even when the
-source repository is public. The bootstrap workflow publishes version `0.1.0`
+source repository is public. The bootstrap workflow reserves version `0.1.0` for the initial SDK packages
 from a commit that already passed `proctoring-ci` and retains its SHA-256
 report. An organization package administrator must set both packages to Public
 before creating the tag. The workflow verifies public visibility and compares
