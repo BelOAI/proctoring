@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Run the desktop virtual-source CI command and validate its evidence report.
+"""Run the CI-only Rust virtual-source client and validate its evidence.
 
-The client command is intentionally supplied by CI. Until the desktop client
-provides the virtual-source qualification executable, this harness emits a
-machine-readable blocking report instead of substituting fixtures or mocks.
+GitHub Actions supplies the command for the packaged Tauri client built with
+the virtual-capture feature. This harness validates the client's observed
+SQLite, media, upload, manifest, playback, and failure-injection report; it
+does not substitute fixtures for client execution or claim physical-device
+qualification.
 """
 
 from __future__ import annotations
