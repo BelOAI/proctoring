@@ -440,7 +440,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
   virtual-source-client-macos:
-    needs: [desktop-macos-arm]
+    needs: [desktop-macos-arm, desktop-installers]
     name: Virtual-source client check (macOS ARM)
     runs-on: macos-15
     timeout-minutes: 15
