@@ -1,3 +1,10 @@
+FROM node:22-bookworm AS frontend
+WORKDIR /workspace/desktop
+COPY desktop/package.json desktop/package-lock.json ./
+RUN npm ci
+COPY desktop/ ./
+RUN npm run build
+
 FROM rust:1.100-bookworm AS build
 ENV CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 COPY . .
+COPY --from=frontend /workspace/desktop/dist /workspace/desktop/dist
 RUN cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml \
     --features ci-virtual-capture --bin proctoring-virtual-capture
 
