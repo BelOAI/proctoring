@@ -52,7 +52,9 @@ GitHub Packages creates npm packages as private by default, even when the
 source repository is public. The bootstrap workflow publishes version `0.1.0`
 from a commit that already passed `proctoring-ci` and retains its SHA-256
 report. An organization package administrator must set both packages to Public
-before creating the tag; anonymous registry reads are checked by the workflow.
+before creating the tag. The workflow verifies public visibility and compares
+authenticated registry downloads with the built tarballs. The public GitHub
+Release provides both tarballs for download without a token.
 GitHub documents this as a one-way change: a public package cannot later be
 made private. Later versions publish through `GITHUB_TOKEN` with
 `packages: write`.

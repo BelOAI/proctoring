@@ -3,6 +3,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      extended:
+        description: Run the five-minute virtual-source qualification
+        type: boolean
+        default: false
   workflow_call:
 permissions:
   contents: read
@@ -544,6 +549,10 @@ jobs:
             ${{ runner.temp }}/virtual-source-qualification/*
           if-no-files-found: warn
           retention-days: 14
+  extended-qualification:
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
+    uses: ./.github/workflows/virtual-source-nightly.yml
+
   proctoring-ci:
     name: proctoring-ci
     if: always()
@@ -561,10 +570,12 @@ jobs:
       - fmp4-linux-e2e
       - virtual-source-client
       - virtual-source-client-macos
+      - extended-qualification
     runs-on: ubuntu-latest
     steps:
       - name: Require every platform and integration job to pass
         env:
+          EXTENDED_REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
           JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
@@ -573,6 +584,8 @@ jobs:
           import sys
 
           results = json.loads(os.environ["JOB_RESULTS"])
+          if os.environ["EXTENDED_REQUIRED"] != "true" and results["extended-qualification"]["result"] == "skipped":
+              del results["extended-qualification"]
           failures = [name for name, result in results.items() if result["result"] != "success"]
           if failures:
               print("Required proctoring checks did not pass: " + ", ".join(failures), file=sys.stderr)

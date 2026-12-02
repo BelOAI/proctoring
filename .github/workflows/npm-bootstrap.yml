@@ -115,31 +115,39 @@ jobs:
           (out / "bootstrap.json").write_text(json.dumps(report, indent=2) + "\n")
           PY
           cp "$RUNNER_TEMP/proctoring-npm-bootstrap/SHA256SUMS" "$RUNNER_TEMP/proctoring-npm-bootstrap-report/"
-      - name: Verify anonymous npm reads before tagging
+      - name: Verify public visibility and downloaded tarballs
         env:
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/anonymous-npmrc
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
+        shell: bash
         run: |
           set -euo pipefail
-          : > "$NPM_CONFIG_USERCONFIG"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          owner="${owner,,}"
+          downloads="$(mktemp -d)"
           for package in proctoring-sdk proctoring-review; do
-            npm view "@beloai/${package}@${VERSION}" version \
-              --registry=https://npm.pkg.github.com
+            name="@${owner}/${package}"
+            archive="${owner}-${package}-${VERSION}.tgz"
+            visibility="$(gh api "orgs/${owner}/packages/npm/%40${owner}%2F${package}" --jq '.visibility')"
+            if [[ "$visibility" != public ]]; then
+              echo "$name is $visibility. Set package visibility to Public and rerun this workflow." >&2
+              exit 1
+            fi
+            npm pack "${name}@${VERSION}" --registry=https://npm.pkg.github.com --pack-destination "$downloads"
+            cmp "$downloads/$archive" "$RUNNER_TEMP/proctoring-npm-bootstrap/$archive"
           done
-          python3 - <<'PY'
+          python3 - <<'PYCODE'
           import json, os
           from pathlib import Path
           report = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report" / "bootstrap.json"
           data = json.loads(report.read_text())
-          data["anonymous_reads_verified"] = True
+          data["authenticated_downloads_verified"] = True
           data["visibility"] = "public"
           report.write_text(json.dumps(data, indent=2) + "\n")
-          packages = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap"
-          (Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report" / "SHA256SUMS").write_text(
-              "\n".join(f"{__import__('hashlib').sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in sorted(packages.glob("*.tgz"))) + "\n"
-          )
-          PY
+          PYCODE
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: proctoring-npm-bootstrap-${{ github.sha }}
           path: ${{ runner.temp }}/proctoring-npm-bootstrap-report/*

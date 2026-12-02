@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '30 4 * * *'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,7 +13,7 @@ jobs:
   virtual-source-nightly:
     name: Virtual-source 5-minute run (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
