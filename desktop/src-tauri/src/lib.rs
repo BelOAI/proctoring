@@ -72,7 +72,9 @@ async fn ci_run_virtual_qualification(
                     interval_seconds,
                     "virtualized-ci-only",
                     &source_sha,
-                    session_id.parse().map_err(|_| "invalid synthetic session ID")?,
+                    session_id
+                        .parse()
+                        .map_err(|_| "invalid synthetic session ID")?,
                     credential,
                     "http://server:8080",
                 );
