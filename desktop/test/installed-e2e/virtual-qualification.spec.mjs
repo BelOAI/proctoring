@@ -10,16 +10,29 @@ describe("installed Tauri virtual qualification", function () {
     const durationSeconds = Number(process.env.PROCTORING_E2E_DURATION_SECONDS || 30);
     const intervalSeconds = Number(process.env.PROCTORING_E2E_INTERVAL_SECONDS || 5);
     const sourceSha = process.env.GITHUB_SHA || "installed-e2e-local";
-    await browser.setTimeout({ script: durationSeconds * 1000 + 150_000 });
-    const report = await browser.tauri.execute(
-      ({ core }, duration, interval, sha) => core.invoke(
-        "ci_run_virtual_qualification",
-        { durationSeconds: duration, intervalSeconds: interval, sourceSha: sha },
-      ),
+    await browser.tauri.execute(
+      ({ core }, duration, interval, sha) => {
+        window.__proctoringQualification = null;
+        void core.invoke(
+          "ci_run_virtual_qualification",
+          { durationSeconds: duration, intervalSeconds: interval, sourceSha: sha },
+        ).then(
+          report => { window.__proctoringQualification = { report }; },
+          error => { window.__proctoringQualification = { error: String(error) }; },
+        );
+        return true;
+      },
       durationSeconds,
       intervalSeconds,
       sourceSha,
     );
+    await browser.waitUntil(
+      () => browser.execute(() => window.__proctoringQualification !== null),
+      { timeout: durationSeconds * 1000 + 150_000, interval: 1000 },
+    );
+    const result = await browser.execute(() => window.__proctoringQualification);
+    assert.ok(result?.report, result?.error || "the installed application did not return a report");
+    const { report } = result;
 
     const reportPath = process.env.PROCTORING_E2E_REPORT;
     if (reportPath) {
