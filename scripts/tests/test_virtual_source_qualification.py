@@ -37,6 +37,7 @@ def valid_report() -> dict:
         "duration_seconds": 300,
         "wall_clock_duration_seconds": 301.0,
         "confirmed_before_stop": 2,
+        "peak_upload_slots": 2,
         "first_storage_confirmation_seconds": 3.5,
         "segment_interval_seconds": 5,
         "source_records": [{"source_id": "display:ci", "kind": "display", "status": "sampled"}],

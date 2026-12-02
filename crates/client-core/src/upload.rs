@@ -35,6 +35,8 @@ static UPLOAD_LIMITER: OnceLock<UploadLimiter> = OnceLock::new();
 #[derive(Default)]
 struct UploadLimiterState {
     active: usize,
+    #[cfg(feature = "ci-fault-injection")]
+    peak_active: usize,
     next_ticket: u64,
     waiting: VecDeque<u64>,
 }
@@ -64,6 +66,10 @@ impl UploadLimiter {
             if state.active < GLOBAL_UPLOAD_SLOTS && state.waiting.front() == Some(&ticket) {
                 state.waiting.pop_front();
                 state.active += 1;
+                #[cfg(feature = "ci-fault-injection")]
+                {
+                    state.peak_active = state.peak_active.max(state.active);
+                }
                 // A second free slot may be available, so wake the next FIFO
                 // waiter rather than waiting for this transfer to finish.
                 self.changed.notify_all();
@@ -95,6 +101,17 @@ impl Drop for UploadPermit<'_> {
 
 fn acquire_upload_slot() -> UploadPermit<'static> {
     UPLOAD_LIMITER.get_or_init(UploadLimiter::new).acquire()
+}
+
+/// Observed high-water mark of simultaneous transfers in the CI process.
+#[cfg(feature = "ci-fault-injection")]
+pub fn observed_peak_upload_slots() -> usize {
+    UPLOAD_LIMITER
+        .get_or_init(UploadLimiter::new)
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .peak_active
 }
 
 #[derive(Clone, Debug)]

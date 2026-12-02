@@ -242,6 +242,9 @@ def validate_client_report(report: object, requested_duration: int, requested_in
         errors.append("client did not report two storage-confirmed objects before capture stop")
     if receipt_ids != segment_ids:
         errors.append("storage receipt set does not match finalized segments")
+    peak_slots = report.get("peak_upload_slots")
+    if type(peak_slots) is not int or not 1 <= peak_slots <= 2:
+        errors.append("the observed upload concurrency must be between one and two slots")
     if requested_duration >= 300:
         before_stop = report.get("confirmed_object_ids_before_stop")
         if (not isinstance(before_stop, list)

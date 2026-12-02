@@ -481,6 +481,7 @@ pub struct CiReport {
     stage_status: BTreeMap<String, String>,
     confirmed_before_stop: u32,
     confirmed_object_ids_before_stop: Vec<String>,
+    peak_upload_slots: usize,
     first_storage_confirmation_seconds: Option<f64>,
     first_storage_confirmation_seconds_by_source: BTreeMap<String, f64>,
 }
@@ -1548,6 +1549,7 @@ fn run_ci_internal(
         ]),
         confirmed_before_stop,
         confirmed_object_ids_before_stop,
+        peak_upload_slots: proctoring_client_core::upload::observed_peak_upload_slots(),
         first_storage_confirmation_seconds: first_confirmation_seconds,
         first_storage_confirmation_seconds_by_source: first_confirmation_by_source_seconds,
     };
