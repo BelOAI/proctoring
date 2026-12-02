@@ -355,15 +355,16 @@ final class SegmentRecorderTests: XCTestCase {
             originNanoseconds: origin,
             outputDirectory: outputDirectory,
             segmentDurationSeconds: segmentDurationSeconds,
+            sequentialSources: true,
             produceSamples: { consume in
-                for window in 0..<windowCount {
-                    let windowDurationSeconds = min(
-                        Int(segmentDurationSeconds),
-                        durationSeconds - window * Int(segmentDurationSeconds)
-                    )
-                    let frameCount = windowDurationSeconds * 30
-                    for frameIndex in 0..<frameCount {
-                        for sourceID in videoSourceIDs {
+                for sourceID in videoSourceIDs {
+                    for window in 0..<windowCount {
+                        let windowDurationSeconds = min(
+                            Int(segmentDurationSeconds),
+                            durationSeconds - window * Int(segmentDurationSeconds)
+                        )
+                        let frameCount = windowDurationSeconds * 30
+                        for frameIndex in 0..<frameCount {
                             let frameOffset = UInt64(frameIndex) * 1_000_000_000 / 30
                             let timestampOffset = UInt64(window) * segmentDurationNanoseconds + frameOffset
                             if sourceID == "display:synthetic-3",

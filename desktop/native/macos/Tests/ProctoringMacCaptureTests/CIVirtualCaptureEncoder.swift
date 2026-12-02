@@ -85,6 +85,7 @@ public enum CIVirtualCaptureEncoder {
         originNanoseconds: UInt64 = 0,
         outputDirectory: URL,
         segmentDurationSeconds: UInt32 = 30,
+        sequentialSources: Bool = false,
         produceSamples: (_ consume: (CIVirtualCaptureInput) throws -> Void) throws -> Void
     ) throws -> Manifest {
         let events = EventBuffer()
@@ -101,7 +102,12 @@ public enum CIVirtualCaptureEncoder {
         defer { recorder.stop() }
         var lastTimestampBySource: [String: UInt64] = [:]
 
+        var currentSourceID: String?
         try produceSamples { sample in
+            if sequentialSources, let currentSourceID, currentSourceID != sample.sourceID {
+                recorder.finishVirtualFixtureSource(currentSourceID)
+            }
+            currentSourceID = sample.sourceID
             if let previous = lastTimestampBySource[sample.sourceID], sample.timestampNanoseconds < previous {
                 throw FixtureError.nonMonotonicSource(
                     sourceID: sample.sourceID,

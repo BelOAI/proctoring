@@ -266,6 +266,12 @@ public final class SegmentRecorder {
         }
     }
 
+    // CI can encode deterministic sources one at a time on runner VMs with a
+    // limited VideoToolbox encoder pool.
+    func finishVirtualFixtureSource(_ sourceID: String) {
+        stateQueue.sync { finalize(sourceID: sourceID) }
+    }
+
     /// Deterministic/manual deadline check using the same monotonic clock as
     /// capture timestamps. A recorder-owned timer calls this check while live.
     public func flushDueSegments(nowNanoseconds: UInt64) {

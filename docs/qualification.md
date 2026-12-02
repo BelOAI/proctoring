@@ -27,7 +27,7 @@ bounded media samples.
 | Gate | Required evidence | Current state |
 | --- | --- | --- |
 | Native feasibility | Packaged minimum-OS builds: multisource capture, system audio, gaze, on-demand live publishing, restart recovery | Not qualified |
-| Virtual-source CI | Required Actions matrix completes source-derived fMP4, decode, SQLite recovery, confirmed upload, gaps, playback mapping and manifest reconciliation on all three runner OS families | In progress; local PR-profile run passed, Actions matrix pending |
+| Virtual-source CI | Required Actions matrix completes source-derived fMP4, decode, SQLite recovery, confirmed upload, gaps, playback mapping and manifest reconciliation on all three runner OS families | Fixture matrix passed on GitHub Actions at `d4949f0`; installed-app and extended qualification require their own green Actions evidence |
 | Client parity | OS matrix including four displays, permission denial, device changes, sleep/resume, disk pressure, crashes, corrupt media, expired URLs and interrupted transfers | Not qualified |
 | Authorization | Wrong issuer/audience, disallowed algorithm, expired token, forged claim, scope escalation, unauthorized reference and revocation are rejected | Not qualified |
 | Outage tolerance | Admitted recording completes and uploads through OIDC and BeloAI outage until its entitlement deadline | Not qualified |
