@@ -6,6 +6,8 @@ export { analysisResultsToItems } from "./analysis-review.js";
 export type { ReviewFinding, ReviewTranscript } from "./analysis-review.js";
 export { technicalEventsToItems } from "./technical-events.js";
 export type { ReviewTechnicalEvent } from "./technical-events.js";
+export { mapPlaybackTimeline } from "./review-interactions.js";
+export type { PlaybackTimelineMapping, PlaybackTimelineSegment, PlaybackTimelineSource } from "./review-interactions.js";
 import "./style.css";
 
 export type ReviewSegment = {

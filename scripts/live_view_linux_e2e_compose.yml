@@ -1,0 +1,93 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+
+  livekit:
+    image: livekit/livekit-server:v1.8.4
+    command: ["--config", "/etc/livekit.yaml"]
+    depends_on:
+      redis:
+        condition: service_started
+    volumes:
+      - ${FMP4_E2E_REPO}/scripts/live_view_linux_e2e_livekit.yml:/etc/livekit.yaml:ro
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: proctoring
+      POSTGRES_PASSWORD: e2e-only-password
+      POSTGRES_DB: proctoring
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proctoring -d proctoring"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    tmpfs: [/var/lib/postgresql/data]
+
+  s3:
+    image: adobe/s3mock:5.0.0
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: proctoring-e2e
+      COM_ADOBE_TESTING_S3MOCK_STORE_REGION: us-east-1
+
+  oidc:
+    image: python:3.12-alpine
+    command: ["python", "/workspace/scripts/fmp4_e2e_oidc.py"]
+    volumes:
+      - ${FMP4_E2E_REPO}:/workspace:ro
+      - ${FMP4_E2E_KEY_DIR}:/keys:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/jwks', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  server:
+    image: proctoring-ci/server:candidate
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3:
+        condition: service_started
+      oidc:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://proctoring:e2e-only-password@postgres:5432/proctoring
+      SESSION_CREDENTIAL_PEPPER: disposable-local-e2e-pepper-0123456789
+      ANALYSIS_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
+      OIDC_ISSUER: http://oidc:8765
+      OIDC_JWKS_URL: http://oidc:8765/jwks
+      OIDC_AUDIENCE: proctoring-synthetic
+      OIDC_ALLOWED_ALGORITHMS: RS256
+      S3_ENDPOINT: http://s3:9090
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: e2e-access-key
+      S3_SECRET_ACCESS_KEY: e2e-only-secret-key
+      S3_BUCKET: proctoring-e2e
+      LIVEKIT_API_KEY: e2e-key
+      LIVEKIT_API_SECRET: e2e-only-livekit-secret-with-more-than-32-bytes
+      LIVEKIT_URL: ws://livekit:7880
+    ports:
+      - "127.0.0.1:${FMP4_E2E_API_PORT:-18080}:8080"
+
+  runner:
+    image: proctoring-ci/fmp4-e2e-runner
+    build:
+      context: ${FMP4_E2E_REPO}
+      dockerfile: scripts/fmp4_linux_e2e_runner.Dockerfile
+    profiles: ["runner"]
+    depends_on:
+      server:
+        condition: service_started
+    entrypoint: ["python", "/workspace/scripts/live_view_linux_e2e.py", "--inside-compose"]
+    environment:
+      FMP4_E2E_API_URL: http://server:8080
+      FMP4_E2E_ISSUER: http://oidc:8765
+      FMP4_E2E_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
+      GITHUB_SHA: ${GITHUB_SHA:-local-source-tree}
+    volumes:
+      - ${FMP4_E2E_REPO}:/workspace:ro
+      - ${FMP4_E2E_KEY_DIR}:/keys:ro
+      - ${FMP4_E2E_REPORT_DIR}:/reports

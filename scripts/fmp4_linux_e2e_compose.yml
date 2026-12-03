@@ -59,7 +59,10 @@ services:
       - "127.0.0.1:${FMP4_E2E_API_PORT:-18080}:8080"
 
   runner:
-    image: python:3.12-slim
+    image: proctoring-ci/fmp4-e2e-runner
+    build:
+      context: ${FMP4_E2E_REPO}
+      dockerfile: scripts/fmp4_linux_e2e_runner.Dockerfile
     profiles: ["runner"]
     depends_on:
       server:
@@ -69,6 +72,7 @@ services:
       FMP4_E2E_API_URL: http://server:8080
       FMP4_E2E_ISSUER: http://oidc:8765
       FMP4_E2E_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
+      GITHUB_SHA: ${GITHUB_SHA:-local-source-tree}
     volumes:
       - ${FMP4_E2E_REPO}:/workspace:ro
       - ${FMP4_E2E_KEY_DIR}:/keys:ro

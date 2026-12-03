@@ -60,6 +60,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
       - name: Install Linux build and display dependencies
         if: runner.os == 'Linux'
         shell: bash
@@ -151,6 +155,21 @@ jobs:
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           npx tauri build --bundles nsis --config $env:CONFIG_PATH
+      - name: Reject CI automation in ordinary packages
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import os
+          from pathlib import Path
+
+          suffix = ".exe" if os.environ["RUNNER_OS"] == "Windows" else ""
+          executable = Path("desktop/src-tauri/target/release") / f"proctoring-desktop{suffix}"
+          binary = executable.read_bytes()
+          for marker in (b"ci_run_virtual_qualification", b"PROCTORING_CRASH_CHECKPOINT:",
+                         b"wdio-webdriver:default"):
+              if marker in binary:
+                  raise SystemExit(f"CI-only marker in the ordinary installer executable: {marker!r}")
+          PYCODE
       - name: Install and cold-start Linux package
         if: runner.os == 'Linux'
         shell: bash

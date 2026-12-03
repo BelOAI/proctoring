@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "com.beloai.proctoring.installed-e2e",
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": ["default", "ci-wdio"]
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
+  }
+}

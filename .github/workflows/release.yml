@@ -2,7 +2,7 @@ name: Publish immutable release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*.*.*", "!v0.1.0"]
 
 permissions:
   contents: read
@@ -12,7 +12,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-evidence:
+    name: Require main qualification and publication evidence
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify successful workflows for this source SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ci-evidence
+          path: ${{ runner.temp }}/release-ci-evidence.json
+          if-no-files-found: error
+          overwrite: true
+
   validate:
+    needs: [release-evidence]
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -59,6 +79,10 @@ jobs:
       - uses: azure/setup-helm@v4.3.0
         with:
           version: v3.17.3
+
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -197,53 +221,27 @@ jobs:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
           SOURCE_SHA: ${{ github.sha }}
         run: |
+          python3 scripts/verify_ci_installers.py "$INSTALLERS_DIR" \
+            --identity release --source-sha "$SOURCE_SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/release-installers.json"
           python3 - <<'PY'
-          import hashlib, json, os, re, shutil
+          import json, os, shutil
           from pathlib import Path
 
           root = Path(os.environ["INSTALLERS_DIR"])
           dist = Path("dist")
-          packages = []
-          expected = {
-              "desktop-release-linux-deb-ubuntu-22.04",
-              "desktop-release-linux-deb-ubuntu-24.04",
-              "desktop-release-linux-rpm",
-              "desktop-release-linux-appimage",
-              "desktop-release-windows-nsis-x64",
-              "desktop-release-macos-dmg-arm64",
-          }
-          optional = {"desktop-release-macos-dmg-x64"}
-          found = {path.name for path in root.iterdir() if path.is_dir()}
-          if not expected <= found or found - (expected | optional):
-              raise SystemExit(
-                  f"Missing required desktop installers {sorted(expected - found)}; "
-                  f"unexpected artifacts {sorted(found - (expected | optional))}"
-              )
-          for artifact in sorted(found):
+          inventory = Path(os.environ["RUNNER_TEMP"]) / "release-installers.json"
+          packages = json.loads(inventory.read_text())["installers"]
+          for package in packages:
+              artifact = package["artifact"]
               folder = root / artifact
               metadata_path = folder / "build.json"
-              sums_path = folder / "SHA256SUMS"
-              if not metadata_path.is_file() or not sums_path.is_file():
-                  raise SystemExit(f"{artifact} is missing build metadata or checksums")
               metadata = json.loads(metadata_path.read_text())
-              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
-                  raise SystemExit(f"{artifact} was built from a different source SHA")
-              matches = []
-              for line in sums_path.read_text().splitlines():
-                  expected_hash, filename = line.split("  ", 1)
-                  source = folder / filename
-                  if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
-                      raise SystemExit(f"Checksum mismatch for {artifact}/{filename}")
-                  safe_artifact = re.sub(r"[^a-zA-Z0-9.-]+", "-", artifact)
-                  target_name = f"{safe_artifact}-{source.name}"
-                  target = dist / target_name
-                  shutil.copy2(source, target)
-                  actual = hashlib.sha256(target.read_bytes()).hexdigest()
-                  matches.append({"artifact": artifact, "file": target_name, "sha256": actual})
-              (dist / f"build-{safe_artifact}.json").write_text(
-                      json.dumps(metadata, indent=2) + "\n"
-                  )
-              packages.extend(matches)
+              filename = f"{artifact}-{package['file']}"
+              shutil.copyfile(folder / package["file"], dist / filename)
+              shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
+              package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"])
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
           PY
 
@@ -376,6 +374,49 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Verify anonymous pulls by immutable digest
+        env:
+          OWNER: ${{ steps.version.outputs.owner }}
+          SERVER_DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM_DIGEST: ${{ steps.platform_image.outputs.digest }}
+          WORKER_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${OWNER,,}"
+          [[ "$SERVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$PLATFORM_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$WORKER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$CHART_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          anonymous_docker="$RUNNER_TEMP/anonymous-docker-config"
+          mkdir -p "$anonymous_docker"
+          printf '{}\n' > "$anonymous_docker/config.json"
+          for image in \
+            "proctoring-server@$SERVER_DIGEST" \
+            "proctoring-platform-entitlements@$PLATFORM_DIGEST" \
+            "proctoring-analysis-worker@$WORKER_DIGEST"; do
+            DOCKER_CONFIG="$anonymous_docker" docker pull "ghcr.io/$owner/$image"
+          done
+          anonymous_registry="$RUNNER_TEMP/anonymous-oras-config.json"
+          printf '{}\n' > "$anonymous_registry"
+          chart_dir="$RUNNER_TEMP/anonymous-chart-pull"
+          mkdir -p "$chart_dir"
+          oras --registry-config "$anonymous_registry" pull \
+            --output "$chart_dir" \
+            "ghcr.io/$owner/charts/proctoring@$CHART_DIGEST"
+          chart_archive=$(find "$chart_dir" -maxdepth 1 -type f -name 'proctoring-*.tgz' -print -quit)
+          test -n "$chart_archive" || {
+            echo "Anonymous OCI chart pull did not return a Helm chart archive" >&2
+            exit 1
+          }
+          helm show chart "$chart_archive" >/dev/null
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-ci-evidence
+          path: dist
+
       - name: Write compatibility and build manifests
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -402,6 +443,7 @@ jobs:
           image = f"ghcr.io/{owner}/proctoring-server"
           compatibility = {
               "version": version,
+              "qualification_scope": "virtualized-ci-only",
               "api": "/v1",
               "openapi": "openapi.yaml",
               "server": {"version": version, "image": image, "digest": digest},
@@ -443,6 +485,7 @@ jobs:
               },
               "desktop": {
                   "status": "unsigned-installers",
+                  "qualification_scope": "virtualized-ci-only",
                   "packaged_client": True,
                   "signed": False,
                   "updater_feed_published": False,
@@ -464,14 +507,21 @@ jobs:
           build = {
               "version": version,
               "source_commit": os.environ["GITHUB_SHA"],
+              "qualification_scope": "virtualized-ci-only",
+              "github_actions": json.loads(Path("dist/release-ci-evidence.json").read_text()),
+              "release_workflow": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
               "container_image": image,
+              "container_source_commit": os.environ["GITHUB_SHA"],
               "container_digest": digest,
               "platform_entitlements_image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
+              "platform_entitlements_source_commit": os.environ["GITHUB_SHA"],
               "platform_entitlements_digest": platform_digest,
               "analysis_worker_image": f"ghcr.io/{owner}/proctoring-analysis-worker",
+              "analysis_worker_source_commit": os.environ["GITHUB_SHA"],
               "analysis_worker_digest": worker_digest,
               "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
               "chart_digest": chart_digest,
+              "chart_pull_by_digest": f"oci://ghcr.io/{owner}/charts/proctoring@{chart_digest}",
               "desktop_toolkit": {
                   "artifact": desktop_toolkit.name,
                   "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),

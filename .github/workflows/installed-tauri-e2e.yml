@@ -1,0 +1,215 @@
+name: Installed Tauri E2E qualification
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: "Qualification duration: short or extended"
+        required: false
+        type: string
+        default: short
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Qualification duration: short or extended"
+        required: false
+        type: choice
+        options: [short, extended]
+        default: short
+
+permissions:
+  contents: read
+
+jobs:
+  installed-tauri-e2e:
+    name: Installed app E2E (${{ matrix.os }}, ${{ inputs.profile || 'short' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+    env:
+      VITE_TAURI_WDIO: "1"
+      RUST_BACKTRACE: "1"
+      PROCTORING_E2E_DURATION_SECONDS: ${{ inputs.profile == 'extended' && '300' || '30' }}
+      PROCTORING_E2E_INTERVAL_SECONDS: ${{ inputs.profile == 'extended' && '30' || '5' }}
+      PROCTORING_KEYRING_SERVICE: com.beloai.proctoring.installed-e2e
+    steps:
+      - name: Set qualification paths on the runner
+        shell: bash
+        run: |
+          echo "PROCTORING_E2E_PANIC_LOG=$RUNNER_TEMP/installed-tauri-panic.log" >> "$GITHUB_ENV"
+          echo "PROCTORING_E2E_REPORT=$RUNNER_TEMP/installed-tauri-e2e.json" >> "$GITHUB_ENV"
+          echo "PROCTORING_VIRTUAL_MEDIA_DIR=$RUNNER_TEMP/proctoring-virtual-media" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: installed-tauri-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
+      - name: Install Linux desktop and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev curl file libayatana-appindicator3-dev librsvg2-dev patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libgtk-3-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config xvfb
+          if [[ -d /usr/lib/llvm-18/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          elif [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
+      - name: Install Clang 22 for Linux WebRTC bindings
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+      - name: Install desktop dependencies
+        run: npm ci --prefix desktop
+      - name: Generate macOS virtual media fixture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_DURATION_SECONDS: ${{ env.PROCTORING_E2E_DURATION_SECONDS }}
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: ${{ env.PROCTORING_E2E_INTERVAL_SECONDS }}
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+        run: swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest
+      - name: Build installed qualification bundle
+        shell: bash
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            npx tauri build --bundles deb --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            bash scripts/tauri-dmg-build-retry.sh --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
+          else
+            npx tauri build --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
+          fi
+      - name: Admit installed Linux client through the isolated API
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FMP4_E2E_REPO="$GITHUB_WORKSPACE"
+          export FMP4_E2E_KEY_DIR="$RUNNER_TEMP/installed-tauri-keys"
+          export FMP4_E2E_REPORT_DIR="$RUNNER_TEMP/installed-tauri-compose-reports"
+          export FMP4_E2E_API_PORT=8080
+          mkdir -p "$FMP4_E2E_REPORT_DIR"
+          for key in FMP4_E2E_REPO FMP4_E2E_KEY_DIR FMP4_E2E_REPORT_DIR FMP4_E2E_API_PORT; do
+            echo "$key=${!key}" >> "$GITHUB_ENV"
+          done
+          echo "127.0.0.1 server s3" | sudo tee -a /etc/hosts
+          python3 - <<'PYCODE'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from synthetic_control_load import create_keypair
+          create_keypair(Path(os.environ["FMP4_E2E_KEY_DIR"]), "installed-tauri-ci")
+          PYCODE
+          docker build --platform linux/amd64 -t proctoring-ci/server:candidate --file services/server/Dockerfile .
+          compose=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml)
+          "${compose[@]}" up -d server
+          python3 scripts/admit_installed_tauri_ci.py
+          "${compose[@]}" stop oidc
+      - name: Install app and run embedded WebDriver on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd desktop
+          deb=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb"
+          sudo dpkg -i "$deb"
+          test -x /usr/bin/proctoring-desktop
+          export PROCTORING_WDIO_APPLICATION=/usr/bin/proctoring-desktop
+          xvfb-run -a npx wdio run wdio.installed-e2e.conf.mjs
+          python3 ../scripts/tests/virtual_source_qualification.py \
+            --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
+            --source-sha "$GITHUB_SHA" \
+            --validate-report "$PROCTORING_E2E_REPORT" --expect-compose
+          cd ..
+          python3 scripts/reconcile_installed_tauri_ci.py "$RUNNER_TEMP/installed-tauri-reconciliation.json"
+      - name: Install app and run embedded WebDriver on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Location desktop
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer not found' }
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs/ProctoringInstalledE2E'
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          Start-Process $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait
+          $app = Get-ChildItem $installDir -Filter '*.exe' -Recurse | Where-Object { $_.Name -match 'Proctoring' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $app) { Get-ChildItem $installDir -Recurse; throw 'Installed app executable not found' }
+          $env:PROCTORING_WDIO_APPLICATION = $app
+          npx wdio run wdio.installed-e2e.conf.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../scripts/tests/virtual_source_qualification.py --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" --source-sha "$env:GITHUB_SHA" --validate-report "$env:PROCTORING_E2E_REPORT"
+      - name: Install app and run embedded WebDriver on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd desktop
+          dmg=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)
+          test -n "$dmg"
+          mount="$RUNNER_TEMP/proctoring-e2e-dmg"
+          mkdir -p "$mount"
+          hdiutil attach "$dmg" -nobrowse -mountpoint "$mount"
+          app=$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$app"
+          ditto "$app" /Applications/Proctoring\ Installed\ E2E.app
+          hdiutil detach "$mount"
+          app_bin=$(defaults read "/Applications/Proctoring Installed E2E.app/Contents/Info" CFBundleExecutable)
+          export PROCTORING_WDIO_APPLICATION="/Applications/Proctoring Installed E2E.app/Contents/MacOS/$app_bin"
+          test -x "$PROCTORING_WDIO_APPLICATION"
+          npx wdio run wdio.installed-e2e.conf.mjs
+          python3 ../scripts/tests/virtual_source_qualification.py \
+            --profile "${{ inputs.profile == 'extended' && 'nightly' || 'pull-request' }}" \
+            --source-sha "$GITHUB_SHA" \
+            --validate-report "$PROCTORING_E2E_REPORT"
+      - name: Complete the Linux recording analysis job without a model
+        if: runner.os == 'Linux' && inputs.profile == 'extended'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
+          compose=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis)
+          "${compose[@]}" up -d analysis-worker
+          if ! python3 scripts/verify_installed_tauri_worker.py "$RUNNER_TEMP/installed-tauri-analysis.json"; then
+            "${compose[@]}" logs --no-color analysis-worker
+            exit 1
+          fi
+      - name: Tear down installed Linux client services
+        if: always() && runner.os == 'Linux' && env.FMP4_E2E_REPO != ''
+        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis down --volumes --remove-orphans
+      - name: Retain installed qualification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-tauri-e2e-${{ matrix.os }}-${{ inputs.profile || 'short' }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/installed-tauri-e2e.json
+            ${{ runner.temp }}/installed-tauri-panic.log
+          if-no-files-found: warn
+          retention-days: 30

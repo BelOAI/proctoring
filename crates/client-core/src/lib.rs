@@ -114,6 +114,8 @@ pub struct Journal {
     db: Connection,
     media_root: PathBuf,
     on_segment_ready: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "ci-fault-injection")]
+    media_write_failure_after_bytes: Option<u64>,
 }
 
 impl Journal {
@@ -307,6 +309,8 @@ impl Journal {
             db,
             media_root,
             on_segment_ready: None,
+            #[cfg(feature = "ci-fault-injection")]
+            media_write_failure_after_bytes: None,
         };
         journal.recover_after_restart()?;
         Ok(journal)
@@ -315,6 +319,13 @@ impl Journal {
     /// Install a nonblocking wakeup called after a finalized object is committed.
     pub fn set_segment_ready_callback(&mut self, callback: impl Fn() + Send + Sync + 'static) {
         self.on_segment_ready = Some(Box::new(callback));
+    }
+
+    /// Inject one deterministic media-write failure for virtual-source CI.
+    /// This seam is absent unless the explicit CI fault-injection feature is enabled.
+    #[cfg(feature = "ci-fault-injection")]
+    pub fn inject_media_write_failure_after_bytes(&mut self, bytes: u64) {
+        self.media_write_failure_after_bytes = Some(bytes);
     }
 
     pub fn admit(
@@ -773,20 +784,35 @@ impl Journal {
         let mut md5 = Md5::new();
         let mut size = 0u64;
         let mut buffer = [0u8; COPY_BUFFER_BYTES];
+        #[cfg(feature = "ci-fault-injection")]
+        let mut fail_after_bytes = self.media_write_failure_after_bytes.take();
         loop {
             let read = input.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
+            #[cfg(feature = "ci-fault-injection")]
+            let write_len = fail_after_bytes
+                .as_mut()
+                .map_or(read, |remaining| read.min(*remaining as usize));
+            #[cfg(not(feature = "ci-fault-injection"))]
+            let write_len = read;
             size = size
-                .checked_add(read as u64)
+                .checked_add(write_len as u64)
                 .ok_or(JournalError::SegmentTooLarge)?;
             if size > MAX_SEGMENT_BYTES {
                 return Err(JournalError::SegmentTooLarge);
             }
-            file.write_all(&buffer[..read])?;
-            sha.update(&buffer[..read]);
-            md5.update(&buffer[..read]);
+            file.write_all(&buffer[..write_len])?;
+            sha.update(&buffer[..write_len]);
+            md5.update(&buffer[..write_len]);
+            #[cfg(feature = "ci-fault-injection")]
+            if let Some(remaining) = fail_after_bytes.as_mut() {
+                *remaining = remaining.saturating_sub(write_len as u64);
+                if write_len < read || *remaining == 0 {
+                    return Err(io::Error::other("injected CI media storage pressure").into());
+                }
+            }
         }
         if size == 0 {
             return Err(JournalError::InvalidMetadata("segment must not be empty"));

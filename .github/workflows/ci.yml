@@ -1,8 +1,14 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      extended:
+        description: Run the five-minute virtual-source qualification
+        type: boolean
+        default: false
   workflow_call:
 permissions:
   contents: read
@@ -10,7 +16,7 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "60"
 concurrency:
-  group: proctoring-ci-${{ github.event.pull_request.number || github.ref }}
+  group: proctoring-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   native-capture:
@@ -115,6 +121,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
       - name: Install Swift FFI symbol tool
         if: runner.os == 'macOS'
         run: rustup component add llvm-tools
@@ -175,13 +185,6 @@ jobs:
     uses: ./.github/workflows/desktop-macos.yml
     with:
       runner: macos-15
-    permissions:
-      contents: read
-  desktop-macos-intel:
-    uses: ./.github/workflows/desktop-macos.yml
-    with:
-      runner: macos-15-intel
-      optional: true
     permissions:
       contents: read
   desktop-toolkit-bundle:
@@ -354,6 +357,220 @@ jobs:
     uses: ./.github/workflows/fmp4-linux-e2e.yml
     permissions:
       contents: read
+  virtual-source-client:
+    name: Virtual-source client check (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Windows x64
+            runner: windows-latest
+          - target: Linux x64
+            runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: virtual-client-${{ runner.os }}-${{ runner.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install and build the packaged client frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Install Linux desktop and media dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          if [[ -d /usr/lib/llvm-18/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          elif [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
+      - name: Run short virtual-source client qualification
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: >-
+            cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml
+            --features ci-virtual-capture --bin proctoring-virtual-capture --
+        run: >-
+          python3 scripts/tests/virtual_source_qualification.py
+          --profile pull-request
+          --source-sha "$GITHUB_SHA"
+          --report-dir "$RUNNER_TEMP/virtual-source-qualification"
+      - name: Retain virtual-source JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-pr-${{ matrix.runner }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/virtual-source-swift-report/*
+            ${{ runner.temp }}/virtual-source-qualification/*
+          if-no-files-found: warn
+          retention-days: 14
+  virtual-source-client-macos:
+    needs: [desktop-macos-arm, desktop-installers]
+    name: Virtual-source client check (macOS ARM)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: virtual-client-${{ runner.os }}-${{ runner.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install and build the packaged client frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Run Swift virtual-capture fixture
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_DURATION_SECONDS: "30"
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "5"
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+        run: |
+          set -euo pipefail
+          report_dir="$RUNNER_TEMP/virtual-source-swift-report"
+          mkdir -p "$report_dir"
+          log_path="$report_dir/xctest.log"
+          set +e
+          swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest >"$log_path" 2>&1
+          test_status=$?
+          set -e
+          python3 - "$report_dir" "$test_status" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+
+          report_dir = pathlib.Path(sys.argv[1])
+          status = int(sys.argv[2])
+          log_text = (report_dir / "xctest.log").read_text(errors="replace")
+          result = {
+              "schemaVersion": 1,
+              "name": "macOS virtual capture Swift fixture",
+              "status": "passed" if status == 0 else "failed",
+              "exitCode": status,
+              "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
+              "logFile": "xctest.log",
+              "failureSummary": "\n".join(log_text.splitlines()[-80:]) if status else None,
+          }
+          (report_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+
+          failures = 0 if status == 0 else 1
+          suite = ET.Element("testsuite", name="macOS virtual capture Swift fixture", tests="1", failures=str(failures), errors="0")
+          case = ET.SubElement(suite, "testcase", classname="ProctoringMacCaptureTests.SegmentRecorderTests", name="testCIVirtualCaptureFixtureWritesStableFMP4Manifest")
+          if status:
+              failure = ET.SubElement(case, "failure", message=f"swift test exited with status {status}", type="XCTestFailure")
+              failure.text = "\n".join(log_text.splitlines()[-80:])
+          ET.indent(suite)
+          ET.ElementTree(suite).write(report_dir / "junit.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          cat "$log_path"
+          exit "$test_status"
+      - name: Run short virtual-source client qualification
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: >-
+            cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml
+            --features ci-virtual-capture --bin proctoring-virtual-capture --
+        run: >-
+          python3 scripts/tests/virtual_source_qualification.py
+          --profile pull-request
+          --source-sha "$GITHUB_SHA"
+          --report-dir "$RUNNER_TEMP/virtual-source-qualification"
+      - name: Upload failed Swift virtual-capture fixture outputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-swift-pr-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/proctoring-virtual-media/**
+            ${{ runner.temp }}/virtual-source-swift-report/**
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain virtual-source JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-pr-macos-arm-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/virtual-source-swift-report/*
+            ${{ runner.temp }}/virtual-source-qualification/*
+          if-no-files-found: warn
+          retention-days: 14
+  installed-tauri-e2e:
+    uses: ./.github/workflows/installed-tauri-e2e.yml
+    with:
+      profile: short
+
+  extended-qualification:
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
+    uses: ./.github/workflows/virtual-source-nightly.yml
+
+  installer-artifact-check:
+    name: Verify installer artifact inventory and checksums
+    needs: [desktop-installers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-test-*
+          path: ${{ runner.temp }}/proctoring-installers
+      - name: Reconcile the six packages
+        run: >-
+          python3 scripts/verify_ci_installers.py "$RUNNER_TEMP/proctoring-installers"
+          --identity test --source-sha "$GITHUB_SHA"
+          --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          --output "$RUNNER_TEMP/installer-inventory.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/installer-inventory.json
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
   proctoring-ci:
     name: proctoring-ci
     if: always()
@@ -368,11 +585,17 @@ jobs:
       - chart
       - chart-k8s-smoke
       - desktop-installers
+      - installer-artifact-check
+      - installed-tauri-e2e
       - fmp4-linux-e2e
+      - virtual-source-client
+      - virtual-source-client-macos
+      - extended-qualification
     runs-on: ubuntu-latest
     steps:
       - name: Require every platform and integration job to pass
         env:
+          EXTENDED_REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
           JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
@@ -381,6 +604,8 @@ jobs:
           import sys
 
           results = json.loads(os.environ["JOB_RESULTS"])
+          if os.environ["EXTENDED_REQUIRED"] != "true" and results["extended-qualification"]["result"] == "skipped":
+              del results["extended-qualification"]
           failures = [name for name, result in results.items() if result["result"] != "success"]
           if failures:
               print("Required proctoring checks did not pass: " + ", ".join(failures), file=sys.stderr)
@@ -401,10 +626,10 @@ jobs:
         with:
           name: oci-test-candidates-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-candidates
-      - name: Download checked installer artifacts
+      - name: Download the verified installer inventory
         uses: actions/download-artifact@v4
         with:
-          pattern: desktop-test-*
+          name: installer-inventory-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-installers
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -475,38 +700,10 @@ jobs:
           if set(images) != {"server", "analysis-worker", "platform-entitlements"}:
               raise SystemExit("All three published OCI images must be present")
 
-          installers = []
-          for artifact_dir in sorted(path for path in installer_root.iterdir() if path.is_dir()):
-              metadata_path = artifact_dir / "build.json"
-              sums_path = artifact_dir / "SHA256SUMS"
-              if not metadata_path.is_file() or not sums_path.is_file():
-                  raise SystemExit(f"Missing installer metadata in {artifact_dir.name}")
-              metadata = json.loads(metadata_path.read_text())
-              if metadata.get("source_sha") != os.environ["SOURCE_SHA"]:
-                  raise SystemExit(f"Installer artifact {artifact_dir.name} has a different source SHA")
-              for line in sums_path.read_text().splitlines():
-                  expected, filename = line.split("  ", 1)
-                  installer_path = artifact_dir / filename
-                  actual = hashlib.sha256(installer_path.read_bytes()).hexdigest()
-                  if actual != expected:
-                      raise SystemExit(f"Checksum mismatch for {artifact_dir.name}/{filename}")
-                  installers.append({"artifact": artifact_dir.name, "file": filename, "sha256": actual, "runner": metadata.get("runner")})
-          expected_artifacts = {
-              "desktop-test-linux-deb-ubuntu-22.04",
-              "desktop-test-linux-deb-ubuntu-24.04",
-              "desktop-test-linux-rpm",
-              "desktop-test-linux-appimage",
-              "desktop-test-windows-nsis-x64",
-              "desktop-test-macos-dmg-arm64",
-          }
-          optional_artifacts = {"desktop-test-macos-dmg-x64"}
-          observed_artifacts = {item["artifact"] for item in installers}
-          if not expected_artifacts <= observed_artifacts or observed_artifacts - (expected_artifacts | optional_artifacts):
-              missing = sorted(expected_artifacts - observed_artifacts)
-              unexpected = sorted(observed_artifacts - (expected_artifacts | optional_artifacts))
-              raise SystemExit(f"Missing required package artifacts {missing}; unexpected artifacts {unexpected}")
-          if "desktop-test-macos-dmg-x64" not in observed_artifacts:
-              print("Warning: optional macOS Intel DMG was unavailable; continuing with Apple Silicon release package.")
+          inventory = json.loads((installer_root / "installer-inventory.json").read_text())
+          if inventory["source_sha"] != os.environ["SOURCE_SHA"] or inventory["workflow_run_url"] != os.environ["WORKFLOW_RUN_URL"]:
+              raise SystemExit("Installer inventory is from a different commit or workflow run")
+          installers = inventory["installers"]
 
           manifest = {
               "schema_version": 2,
@@ -526,6 +723,6 @@ jobs:
           name: proctoring-test-build-${{ github.sha }}
           path: |
             ${{ runner.temp }}/proctoring-published/test-build.json
-            ${{ runner.temp }}/proctoring-installers/**/SHA256SUMS
+            ${{ runner.temp }}/proctoring-installers/installer-inventory.json
           if-no-files-found: error
           retention-days: 30

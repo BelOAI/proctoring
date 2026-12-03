@@ -76,3 +76,101 @@ export function clipTimeSeconds(atMs: number, startedAtMs: number, durationSecon
   const target = Math.max(0, (atMs - startedAtMs) / 1000);
   return Number.isFinite(durationSeconds) ? Math.min(target, durationSeconds) : target;
 }
+
+export type PlaybackTimelineSegment = {
+  id: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  mediaValidationStatus?: "pending" | "valid" | "invalid" | "unavailable" | string;
+};
+
+export type PlaybackTimelineSource = {
+  id: string;
+  segments?: readonly PlaybackTimelineSegment[];
+};
+
+export type PlaybackTimelineMapping<S extends PlaybackTimelineSegment = PlaybackTimelineSegment> = {
+  sourceId: string;
+  requestedAtMs: number;
+  /** Session time represented by the selected segment and media offset. */
+  atMs?: number;
+  segment?: S;
+  /** Offset within the independent media object, in seconds. */
+  mediaOffsetSeconds?: number;
+  status: "mapped" | "gap" | "pending" | "invalid" | "unavailable" | "no-media";
+  /** Present for a true gap when a neighboring playable segment was selected. */
+  gap?: TimelineInterval;
+  clamped: boolean;
+};
+
+/**
+ * Map a session-clock position independently for every source. Gaps are
+ * clamped to the nearest playable segment edge (ties choose the later edge),
+ * and remain explicitly marked so callers can explain the seek to users.
+ * Segment intervals are half-open: a segment owns [startedAtMs, endedAtMs).
+ */
+export function mapPlaybackTimeline<S extends PlaybackTimelineSegment>(
+  sources: readonly { id: string; segments?: readonly S[] }[],
+  sessionTimeMs: number,
+): PlaybackTimelineMapping<S>[] {
+  const requestedAtMs = Math.max(0, Number.isFinite(sessionTimeMs) ? sessionTimeMs : 0);
+  return sources.map((source): PlaybackTimelineMapping<S> => {
+    const segments = (source.segments ?? [])
+      .filter(segment => Number.isFinite(segment.startedAtMs) && Number.isFinite(segment.endedAtMs)
+        && segment.endedAtMs > segment.startedAtMs)
+      .slice()
+      .sort((a, b) => a.startedAtMs - b.startedAtMs || a.endedAtMs - b.endedAtMs);
+    const playable = segments.filter(segment => segment.mediaValidationStatus == null || segment.mediaValidationStatus === "valid");
+    const atRequested = playable.find(segment => requestedAtMs >= segment.startedAtMs && requestedAtMs < segment.endedAtMs);
+    if (atRequested) return mappingFor<S>(source.id, requestedAtMs, requestedAtMs, atRequested, "mapped", false);
+
+    const covered = segments.find(segment => requestedAtMs >= segment.startedAtMs && requestedAtMs < segment.endedAtMs);
+    if (covered) {
+      const status: PlaybackTimelineMapping["status"] = covered.mediaValidationStatus === "pending" || covered.mediaValidationStatus === "invalid" || covered.mediaValidationStatus === "unavailable"
+        ? covered.mediaValidationStatus
+        : "unavailable";
+      return { sourceId: source.id, requestedAtMs, status, clamped: false };
+    }
+
+    if (!playable.length) {
+      return { sourceId: source.id, requestedAtMs, status: segments.length ? "unavailable" : "no-media", clamped: false };
+    }
+
+    let previous: S | undefined;
+    let next: S | undefined;
+    for (const segment of playable) {
+      if (segment.endedAtMs <= requestedAtMs) previous = segment;
+      if (segment.startedAtMs > requestedAtMs) { next = segment; break; }
+    }
+    const previousAt = previous?.endedAtMs;
+    const nextAt = next?.startedAtMs;
+    const useNext = next !== undefined && (previousAt === undefined || nextAt! - requestedAtMs <= requestedAtMs - previousAt);
+    const segment = useNext ? next! : previous!;
+    const atMs = useNext ? segment.startedAtMs : segment.endedAtMs;
+    const gapStart = previousAt ?? requestedAtMs;
+    const gapEnd = nextAt ?? requestedAtMs;
+    return {
+      ...mappingFor<S>(source.id, requestedAtMs, atMs, segment, "gap", true),
+      gap: { startMs: gapStart, endMs: gapEnd },
+    };
+  });
+}
+
+function mappingFor<S extends PlaybackTimelineSegment>(
+  sourceId: string,
+  requestedAtMs: number,
+  atMs: number,
+  segment: S,
+  status: "mapped" | "gap",
+  clamped: boolean,
+): PlaybackTimelineMapping<S> {
+  return {
+    sourceId,
+    requestedAtMs,
+    atMs,
+    segment,
+    mediaOffsetSeconds: Math.max(0, (atMs - segment.startedAtMs) / 1000),
+    status,
+    clamped,
+  };
+}

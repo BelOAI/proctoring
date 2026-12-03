@@ -309,6 +309,188 @@ final class SegmentRecorderTests: XCTestCase {
         }
     }
 
+    func testCIVirtualCaptureFixtureWritesStableFMP4Manifest() async throws {
+        guard let outputPath = ProcessInfo.processInfo.environment["PROCTORING_VIRTUAL_MEDIA_DIR"] else {
+            throw XCTSkip("PROCTORING_VIRTUAL_MEDIA_DIR not set")
+        }
+        guard let inputPath = ProcessInfo.processInfo.environment["PROCTORING_FMP4_AUDIO_INPUT"] else {
+            throw XCTSkip("PROCTORING_FMP4_AUDIO_INPUT not set")
+        }
+        let durationSeconds = max(1, Int(ProcessInfo.processInfo.environment["PROCTORING_VIRTUAL_DURATION_SECONDS"] ?? "30") ?? 30)
+        let segmentDurationSeconds = UInt32(max(1, Int(ProcessInfo.processInfo.environment["PROCTORING_VIRTUAL_SEGMENT_SECONDS"] ?? "5") ?? 5))
+        let windowCount = (durationSeconds + Int(segmentDurationSeconds) - 1) / Int(segmentDurationSeconds)
+        let segmentDurationNanoseconds = UInt64(segmentDurationSeconds) * 1_000_000_000
+
+        let audioAsset = AVURLAsset(url: URL(fileURLWithPath: inputPath))
+        let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+        let audioReader = try AVAssetReader(asset: audioAsset)
+        let audioOutput = AVAssetReaderTrackOutput(
+            track: try XCTUnwrap(audioTracks.first),
+            outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM]
+        )
+        XCTAssertTrue(audioReader.canAdd(audioOutput))
+        audioReader.add(audioOutput)
+        XCTAssertTrue(audioReader.startReading())
+
+        // Keep the independent host-clock timer ahead of the entire fixture
+        // while preserving session-relative PTS.
+        let origin = currentHostTimeNanoseconds() + UInt64(durationSeconds + 3_600) * 1_000_000_000
+        let videoSourceIDs = (1...4).map { "display:synthetic-\($0)" } + ["camera:synthetic"]
+        let interruptionStartNanoseconds = UInt64(durationSeconds) * 500_000_000
+        let recoveryNanoseconds = interruptionStartNanoseconds + 250_000_000
+        var decodedAudioSamples: [CMSampleBuffer] = []
+        while let buffer = audioOutput.copyNextSampleBuffer() {
+            decodedAudioSamples.append(buffer)
+        }
+        XCTAssertEqual(audioReader.status, .completed)
+        XCTAssertFalse(decodedAudioSamples.isEmpty)
+        decodedAudioSamples.sort {
+            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), CMSampleBufferGetPresentationTimeStamp($1)) < 0
+        }
+        let audioClipDurationNanoseconds = try audioDurationNanoseconds(decodedAudioSamples)
+
+        let outputDirectory = URL(fileURLWithPath: outputPath, isDirectory: true)
+        let manifest = try CIVirtualCaptureEncoder.encodeStreaming(
+            sessionID: UUID(uuidString: "00000000-0000-4000-8000-000000000001")!,
+            originNanoseconds: origin,
+            outputDirectory: outputDirectory,
+            segmentDurationSeconds: segmentDurationSeconds,
+            sequentialSources: true,
+            produceSamples: { consume in
+                for sourceID in videoSourceIDs {
+                    for window in 0..<windowCount {
+                        let windowDurationSeconds = min(
+                            Int(segmentDurationSeconds),
+                            durationSeconds - window * Int(segmentDurationSeconds)
+                        )
+                        let frameCount = windowDurationSeconds * 30
+                        for frameIndex in 0..<frameCount {
+                            let frameOffset = UInt64(frameIndex) * 1_000_000_000 / 30
+                            let timestampOffset = UInt64(window) * segmentDurationNanoseconds + frameOffset
+                            if sourceID == "display:synthetic-3",
+                               timestampOffset >= interruptionStartNanoseconds,
+                               timestampOffset < recoveryNanoseconds {
+                                continue
+                            }
+                            let timestamp = origin + timestampOffset
+                            try consume(CIVirtualCaptureInput(
+                                sourceID: sourceID,
+                                timestampNanoseconds: timestamp,
+                                sampleBuffer: try syntheticFrame(
+                                    timestampNs: timestamp,
+                                    frameIndex: window * Int(segmentDurationSeconds) * 30 + frameIndex
+                                ).nativeSampleBuffer
+                            ))
+                        }
+                    }
+                }
+                for sourceID in ["microphone:synthetic", "systemAudio:synthetic"] {
+                    for window in 0..<windowCount {
+                        let windowStart = origin + UInt64(window) * segmentDurationNanoseconds
+                        let windowDurationNanoseconds = UInt64(min(
+                            Int(segmentDurationSeconds),
+                            durationSeconds - window * Int(segmentDurationSeconds)
+                        )) * 1_000_000_000
+                        var clipOffset: UInt64 = 0
+                        while clipOffset < windowDurationNanoseconds {
+                            for buffer in decodedAudioSamples {
+                                let presentation = CMSampleBufferGetPresentationTimeStamp(buffer)
+                                let offset = CMTimeConvertScale(presentation, timescale: 1_000_000_000, method: .default).value
+                                let sampleOffset = clipOffset + UInt64(max(offset, 0))
+                                let sampleDuration = sampleDurationNanoseconds(buffer)
+                                guard sampleOffset < windowDurationNanoseconds,
+                                      sampleOffset + sampleDuration <= windowDurationNanoseconds else { continue }
+                                let timestamp = windowStart + sampleOffset
+                                try consume(CIVirtualCaptureInput(
+                                    sourceID: sourceID,
+                                    timestampNanoseconds: timestamp,
+                                    sampleBuffer: try sampleBuffer(
+                                        buffer,
+                                        shiftingPresentationByNanoseconds: windowStart + clipOffset
+                                    )
+                                ))
+                            }
+                            clipOffset += audioClipDurationNanoseconds
+                        }
+                    }
+                }
+            }
+        )
+        XCTAssertEqual(manifest.schemaVersion, 1)
+        XCTAssertEqual(manifest.format, "fmp4")
+        let sourceIDs = ["camera:synthetic"] + (1...4).map { "display:synthetic-\($0)" }
+            + ["microphone:synthetic", "systemAudio:synthetic"]
+        XCTAssertEqual(manifest.objects.count, sourceIDs.count * windowCount)
+        XCTAssertEqual(Set(manifest.objects.map(\.sourceID)), Set(sourceIDs))
+        for sourceID in sourceIDs {
+            let sourceObjects = manifest.objects.filter { $0.sourceID == sourceID }
+            XCTAssertEqual(sourceObjects.map(\.segmentIndex), (0..<windowCount).map(UInt64.init))
+            XCTAssertEqual(sourceObjects.map(\.fileName), (0..<windowCount).map { "\(sourceID.replacingOccurrences(of: ":", with: "-"))-\($0).mp4" })
+            for object in sourceObjects {
+                let windowStartOffset = UInt64(object.segmentIndex) * segmentDurationNanoseconds
+                let windowDurationSeconds = min(
+                    Int(segmentDurationSeconds),
+                    durationSeconds - Int(object.segmentIndex) * Int(segmentDurationSeconds)
+                )
+                let windowEndOffset = windowStartOffset + UInt64(windowDurationSeconds) * 1_000_000_000
+                var firstIncludedFrameOffset = windowStartOffset
+                if sourceID == "display:synthetic-3", windowStartOffset == interruptionStartNanoseconds {
+                    let localFrameCount = windowDurationSeconds * 30
+                    firstIncludedFrameOffset = (0..<localFrameCount).map { frameIndex in
+                        windowStartOffset + UInt64(frameIndex) * 1_000_000_000 / 30
+                    }.first { $0 >= recoveryNanoseconds } ?? windowStartOffset
+                    firstIncludedFrameOffset = max(firstIncludedFrameOffset, windowStartOffset)
+                }
+                let expectedStartedAtMs = Int64(firstIncludedFrameOffset / 1_000_000)
+                let expectedEndedAtMs = Int64(windowEndOffset / 1_000_000)
+                XCTAssertEqual(object.startedAtMs, expectedStartedAtMs)
+                let tolerance: Int64 = object.contentType == "video/mp4" ? 2 : 200
+                XCTAssertLessThanOrEqual(
+                    abs(object.endedAtMs - expectedEndedAtMs),
+                    tolerance
+                )
+            }
+        }
+
+        for object in manifest.objects {
+            let url = outputDirectory.appendingPathComponent(object.fileName)
+            let data = try Data(contentsOf: url)
+            XCTAssertEqual(Int64(data.count), object.sizeBytes)
+            XCTAssertGreaterThan(data.count, 0)
+            XCTAssertTrue(hasCMAFInitializationAndMediaSegments(data), "\(object.fileName) should contain fMP4 init and media boxes")
+            let windowStartOffset = UInt64(object.segmentIndex) * segmentDurationNanoseconds
+            let windowDurationSeconds = min(
+                Int(segmentDurationSeconds),
+                durationSeconds - Int(object.segmentIndex) * Int(segmentDurationSeconds)
+            )
+            var expectedVideoFrames: Int?
+            if object.contentType == "video/mp4" {
+                let includedFrames = (0..<(windowDurationSeconds * 30)).filter { frameIndex in
+                    let timestampOffset = windowStartOffset + UInt64(frameIndex) * 1_000_000_000 / 30
+                    return object.sourceID != "display:synthetic-3"
+                        || timestampOffset < interruptionStartNanoseconds
+                        || timestampOffset >= recoveryNanoseconds
+                }
+                expectedVideoFrames = includedFrames.count
+            }
+            let expectedDurationMs = object.endedAtMs - object.startedAtMs
+            let windowEndOffset = windowStartOffset + UInt64(windowDurationSeconds) * 1_000_000_000
+            let expectedInterruptionGap = object.sourceID == "display:synthetic-3"
+                && windowStartOffset < interruptionStartNanoseconds
+                && windowEndOffset >= recoveryNanoseconds
+            try await assertReadableMedia(
+                at: url,
+                contentType: object.contentType,
+                expectedVideoFrames: expectedVideoFrames,
+                expectedDurationMs: expectedDurationMs,
+                expectedInterruptionGap: expectedInterruptionGap
+            )
+        }
+        let manifestURL = outputDirectory.appendingPathComponent("manifest.json")
+        let manifestOnDisk = try JSONDecoder().decode(CIVirtualCaptureEncoder.Manifest.self, from: Data(contentsOf: manifestURL))
+        XCTAssertEqual(manifestOnDisk.objects.map(\.fileName), manifest.objects.map(\.fileName))
+    }
+
     private func syntheticFrame(timestampNs: UInt64, frameIndex: Int) throws -> CaptureSample {
         let width = 320
         let height = 240
@@ -421,6 +603,145 @@ final class SegmentRecorderTests: XCTestCase {
         XCTAssertTrue(decodedDurationMs.isFinite)
         XCTAssertLessThanOrEqual(abs(decodedDurationMs - Double(expectedDurationMs)), 50,
                                  "AAC padding should not extend the decoded object beyond one codec frame")
+    }
+
+    private func assertReadableMedia(
+        at url: URL,
+        contentType: String,
+        expectedVideoFrames: Int?,
+        expectedDurationMs: Int64,
+        expectedInterruptionGap: Bool
+    ) async throws {
+        let asset = AVURLAsset(url: url)
+        let type: AVMediaType = contentType == "video/mp4" ? .video : .audio
+        let tracks = try await asset.loadTracks(withMediaType: type)
+        XCTAssertEqual(tracks.count, 1)
+        let reader = try AVAssetReader(asset: asset)
+        let outputSettings: [String: Any] = type == .video
+            ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            : [AVFormatIDKey: kAudioFormatLinearPCM]
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: outputSettings)
+        XCTAssertTrue(reader.canAdd(output))
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var decodedCount = 0
+        var firstPresentation: CMTime?
+        var decodedEnd = CMTime.invalid
+        var previousPresentation: CMTime?
+        var presentationGaps: [Double] = []
+        while let sample = output.copyNextSampleBuffer() {
+            decodedCount += 1
+            let presentation = CMSampleBufferGetPresentationTimeStamp(sample)
+            if firstPresentation == nil { firstPresentation = presentation }
+            if let previousPresentation {
+                let gap = CMTimeSubtract(presentation, previousPresentation)
+                presentationGaps.append(gap.seconds)
+                decodedEnd = presentation
+            }
+            let duration = CMSampleBufferGetDuration(sample)
+            if duration.isNumeric && duration.seconds > 0 {
+                decodedEnd = CMTimeAdd(presentation, duration)
+            }
+            previousPresentation = presentation
+        }
+        XCTAssertEqual(reader.status, .completed, "\(url.lastPathComponent) should decode with AVAssetReader")
+        XCTAssertGreaterThan(decodedCount, 0)
+        if let expectedVideoFrames {
+            XCTAssertEqual(decodedCount, expectedVideoFrames, "\(url.lastPathComponent) should retain the 30fps frame cadence")
+            let largeGaps = presentationGaps.filter { $0 > 1.5 / 30.0 }
+            if expectedInterruptionGap {
+                XCTAssertEqual(largeGaps.count, 1, "only the injected interruption may create a multi-frame gap")
+                if let interruptionGap = largeGaps.first {
+                    XCTAssertLessThanOrEqual(abs(interruptionGap - 9.0 / 30.0), 0.002,
+                                             "the injected interruption should span exactly the omitted 8 frame ticks")
+                }
+            } else {
+                XCTAssertTrue(largeGaps.isEmpty, "\(url.lastPathComponent) must not contain a multi-frame video gap")
+            }
+            if let previousPresentation {
+                decodedEnd = CMTimeAdd(previousPresentation, CMTime(value: 1, timescale: 30))
+            }
+        }
+        let firstMs = try XCTUnwrap(firstPresentation).seconds * 1_000
+        XCTAssertLessThanOrEqual(abs(firstMs), 2, "each fMP4 object should decode from media time zero")
+        let endMs = decodedEnd.seconds * 1_000
+        XCTAssertTrue(endMs.isFinite)
+        XCTAssertLessThanOrEqual(abs(endMs - Double(expectedDurationMs)), type == .video ? 2 : 50,
+                                 "decoded media should span its declared window interval")
+    }
+
+    private func sampleBuffer(_ sample: CMSampleBuffer, shiftingPresentationByNanoseconds offset: UInt64) throws -> CMSampleBuffer {
+        var needed: CMItemCount = 0
+        XCTAssertEqual(CMSampleBufferGetSampleTimingInfoArray(sample, entryCount: 0, arrayToFill: nil, entriesNeededOut: &needed), noErr)
+        var timings = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid), count: Int(needed))
+        XCTAssertEqual(timings.withUnsafeMutableBufferPointer { buffer in
+            CMSampleBufferGetSampleTimingInfoArray(sample, entryCount: needed, arrayToFill: buffer.baseAddress, entriesNeededOut: nil)
+        }, noErr)
+        let shift = CMTime(value: Int64(offset), timescale: 1_000_000_000)
+        for index in timings.indices {
+            if timings[index].presentationTimeStamp.isNumeric {
+                timings[index].presentationTimeStamp = CMTimeAdd(timings[index].presentationTimeStamp, shift)
+            }
+            if timings[index].decodeTimeStamp.isNumeric {
+                timings[index].decodeTimeStamp = CMTimeAdd(timings[index].decodeTimeStamp, shift)
+            }
+        }
+        var copy: CMSampleBuffer?
+        let status = timings.withUnsafeBufferPointer { buffer in
+            CMSampleBufferCreateCopyWithNewTiming(
+                allocator: kCFAllocatorDefault,
+                sampleBuffer: sample,
+                sampleTimingEntryCount: needed,
+                sampleTimingArray: buffer.baseAddress!,
+                sampleBufferOut: &copy
+            )
+        }
+        XCTAssertEqual(status, noErr)
+        return try XCTUnwrap(copy)
+    }
+
+    private func sampleDurationNanoseconds(_ sample: CMSampleBuffer) -> UInt64 {
+        let duration = CMSampleBufferGetDuration(sample)
+        guard duration.isNumeric, duration.seconds > 0 else { return 0 }
+        let nanoseconds = CMTimeConvertScale(duration, timescale: 1_000_000_000, method: .roundTowardPositiveInfinity)
+        return UInt64(max(nanoseconds.value, 0))
+    }
+
+    private func audioDurationNanoseconds(_ samples: [CMSampleBuffer]) throws -> UInt64 {
+        var latestEnd = CMTime.zero
+        for sample in samples {
+            let presentation = CMSampleBufferGetPresentationTimeStamp(sample)
+            let duration = CMSampleBufferGetDuration(sample)
+            guard presentation.isNumeric, duration.isNumeric, duration.seconds > 0 else { continue }
+            latestEnd = CMTimeMaximum(latestEnd, CMTimeAdd(presentation, duration))
+        }
+        let nanoseconds = CMTimeConvertScale(latestEnd, timescale: 1_000_000_000, method: .roundTowardPositiveInfinity)
+        guard nanoseconds.isNumeric, nanoseconds.value > 0 else { throw XCTSkip("Audio fixture has no measurable duration") }
+        return UInt64(nanoseconds.value)
+    }
+
+    private func hasCMAFInitializationAndMediaSegments(_ data: Data) -> Bool {
+        var offset = 0
+        var boxTypes = Set<String>()
+        while offset + 8 <= data.count {
+            let size32 = data[offset..<(offset + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            let type = String(data: data[(offset + 4)..<(offset + 8)], encoding: .ascii) ?? ""
+            let headerSize = size32 == 1 ? 16 : 8
+            let boxSize: UInt64
+            if size32 == 1 {
+                guard offset + 16 <= data.count else { return false }
+                boxSize = data[(offset + 8)..<(offset + 16)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            } else if size32 == 0 {
+                boxSize = UInt64(data.count - offset)
+            } else {
+                boxSize = UInt64(size32)
+            }
+            guard boxSize >= UInt64(headerSize), boxSize <= UInt64(data.count - offset) else { return false }
+            boxTypes.insert(type)
+            offset += Int(boxSize)
+        }
+        return offset == data.count && boxTypes.contains("ftyp") && boxTypes.contains("moov")
+            && boxTypes.contains("moof") && boxTypes.contains("mdat")
     }
 
     private func eventType(_ json: String) throws -> String {

@@ -255,6 +255,23 @@ public final class SegmentRecorder {
         }
     }
 
+    /// Test-target-only backpressure path for synthetic CI inputs. Live capture
+    /// continues to drop samples when the writer is not ready; deterministic
+    /// fixture producers wait for the writer so host scheduling cannot create
+    /// artificial coverage gaps.
+    func consumeVirtualFixtureSample(_ sample: CaptureSample) {
+        stateQueue.sync {
+            guard !stopped else { return }
+            consume(sample, waitUntilWriterReady: true)
+        }
+    }
+
+    // CI can encode deterministic sources one at a time on runner VMs with a
+    // limited VideoToolbox encoder pool.
+    func finishVirtualFixtureSource(_ sourceID: String) {
+        stateQueue.sync { finalize(sourceID: sourceID) }
+    }
+
     /// Deterministic/manual deadline check using the same monotonic clock as
     /// capture timestamps. A recorder-owned timer calls this check while live.
     public func flushDueSegments(nowNanoseconds: UInt64) {
@@ -297,7 +314,7 @@ public final class SegmentRecorder {
         }
     }
 
-    private func consume(_ sample: CaptureSample) {
+    private func consume(_ sample: CaptureSample, waitUntilWriterReady: Bool = false) {
         guard sample.timestampNanoseconds >= originNanoseconds else {
             eventHandler(.sourceFailure(
                 sourceID: sample.sourceID,
@@ -336,6 +353,21 @@ public final class SegmentRecorder {
                 active[sample.sourceID] = try makeSegment(for: sample, windowIndex: windowIndex)
             }
             guard let segment = active[sample.sourceID] else { return }
+            if waitUntilWriterReady {
+                let readinessDeadline = DispatchTime.now() + .seconds(15)
+                while !segment.input.isReadyForMoreMediaData {
+                    guard segment.writer.status == .writing else {
+                        fail(sourceID: sample.sourceID,
+                             reason: segment.writer.error?.localizedDescription ?? "AVAssetWriter stopped before fixture input was ready")
+                        return
+                    }
+                    guard DispatchTime.now() < readinessDeadline else {
+                        fail(sourceID: sample.sourceID, reason: "timed out waiting for AVAssetWriter fixture input readiness")
+                        return
+                    }
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+            }
             if !segment.input.isReadyForMoreMediaData {
                 pendingDroppedCounts[sample.sourceID, default: 0] += 1
                 firstPendingDroppedTimestampNanoseconds[sample.sourceID] = min(

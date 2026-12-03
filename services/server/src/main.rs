@@ -3409,6 +3409,51 @@ mod playback_tests {
         .unwrap()
         .unwrap();
         assert_eq!(failure.state, CoverageState::Unavailable);
+        let disappearance_payload = serde_json::json!({
+            "sourceId": "display:synthetic-3",
+            "startedAtMs": 6_125,
+            "endedAtMs": 6_126,
+            "state": "unavailable",
+            "reason": "deterministic virtual source disappearance"
+        });
+        let disappearance =
+            coverage_range_from_event("capture.source_unavailable", &disappearance_payload)
+                .unwrap()
+                .unwrap();
+        assert_eq!(disappearance.state, CoverageState::Unavailable);
+        assert_eq!(disappearance.started_at_ms, 6_125);
+        assert_eq!(disappearance.ended_at_ms, 6_126);
+        let submitted_disappearance = CoverageRange {
+            source_id: "display:synthetic-3".into(),
+            started_at_ms: 6_125,
+            ended_at_ms: 6_126,
+            state: CoverageState::Unavailable,
+        };
+        assert!(same_coverage_ranges(
+            vec![submitted_disappearance],
+            vec![disappearance]
+        ));
+
+        let gap_payload = serde_json::json!({
+            "sourceId": "display:synthetic-3",
+            "startedAtMs": 6_000,
+            "endedAtMs": 6_251,
+            "state": "gap",
+            "reason": "deterministic virtual sleep interruption"
+        });
+        let gap = coverage_range_from_event("capture.coverage_gap", &gap_payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gap.state, CoverageState::Gap);
+        assert_eq!(gap.started_at_ms, 6_000);
+        assert_eq!(gap.ended_at_ms, 6_251);
+        let submitted_gap = CoverageRange {
+            source_id: "display:synthetic-3".into(),
+            started_at_ms: 6_000,
+            ended_at_ms: 6_251,
+            state: CoverageState::Gap,
+        };
+        assert!(same_coverage_ranges(vec![submitted_gap], vec![gap]));
 
         let interrupted = serde_json::json!({
             "reason": "application_restart",

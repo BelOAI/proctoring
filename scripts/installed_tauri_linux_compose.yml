@@ -1,0 +1,24 @@
+services:
+  s3:
+    ports:
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:8080:8080"
+
+  server:
+    network_mode: service:s3
+    ports: !reset []
+    environment:
+      S3_ENDPOINT: http://127.0.0.1:9090
+
+  analysis-worker:
+    image: proctoring-ci/analysis-worker:candidate
+    profiles: [analysis]
+    network_mode: service:s3
+    depends_on:
+      s3:
+        condition: service_started
+    environment:
+      PROCTORING_API_BASE: http://127.0.0.1:8080/v1
+      PROCTORING_ANALYSIS_WORKER_MODE: queue
+      PROCTORING_WORKER_STATE_DIR: /tmp/installed-tauri-worker
+      ANALYSIS_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes

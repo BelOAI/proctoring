@@ -1,0 +1,244 @@
+name: Virtual-source extended qualification
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  installed-tauri-e2e:
+    uses: ./.github/workflows/installed-tauri-e2e.yml
+    with:
+      profile: extended
+
+  live-view-e2e:
+    uses: ./.github/workflows/live-view-linux-e2e.yml
+
+  virtual-source-nightly:
+    name: Virtual-source 5-minute run (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Windows x64
+            runner: windows-latest
+          - target: macOS ARM
+            runner: macos-15
+          - target: Linux x64
+            runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build the desktop frontend before compiling the Tauri crate
+        working-directory: desktop
+        run: npm ci && npm run build
+      - name: Use the Ubuntu archive mirror
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/configure-ci-ubuntu-apt.sh
+      - name: Install Linux desktop and media dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          if [[ -d /usr/lib/llvm-18/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+          elif [[ -d /usr/lib/llvm-14/lib ]]; then
+            echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
+          else
+            echo "No supported distro libclang installation found" >&2
+            exit 1
+          fi
+      - name: Run Swift virtual-capture fixture
+        if: matrix.target == 'macOS ARM'
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_DURATION_SECONDS: "300"
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "30"
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+        run: |
+          set -euo pipefail
+          report_dir="$RUNNER_TEMP/virtual-source-swift-report"
+          mkdir -p "$report_dir"
+          log_path="$report_dir/xctest.log"
+          set +e
+          swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest >"$log_path" 2>&1
+          test_status=$?
+          set -e
+          python3 - "$report_dir" "$test_status" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+
+          report_dir = pathlib.Path(sys.argv[1])
+          status = int(sys.argv[2])
+          log_text = (report_dir / "xctest.log").read_text(errors="replace")
+          result = {
+              "schemaVersion": 1,
+              "name": "macOS virtual capture Swift fixture",
+              "status": "passed" if status == 0 else "failed",
+              "exitCode": status,
+              "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
+              "logFile": "xctest.log",
+              "failureSummary": "\n".join(log_text.splitlines()[-80:]) if status else None,
+          }
+          (report_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+
+          failures = 0 if status == 0 else 1
+          suite = ET.Element("testsuite", name="macOS virtual capture Swift fixture", tests="1", failures=str(failures), errors="0")
+          case = ET.SubElement(suite, "testcase", classname="ProctoringMacCaptureTests.SegmentRecorderTests", name="testCIVirtualCaptureFixtureWritesStableFMP4Manifest")
+          if status:
+              failure = ET.SubElement(case, "failure", message=f"swift test exited with status {status}", type="XCTestFailure")
+              failure.text = "\n".join(log_text.splitlines()[-80:])
+          ET.indent(suite)
+          ET.ElementTree(suite).write(report_dir / "junit.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          cat "$log_path"
+          exit "$test_status"
+      - name: Run extended virtual-source qualification
+        shell: bash
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: >-
+            cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml
+            --features ci-virtual-capture --bin proctoring-virtual-capture --
+        run: >-
+          python3 scripts/tests/virtual_source_qualification.py
+          --profile nightly
+          --source-sha "$GITHUB_SHA"
+          --report-dir "$RUNNER_TEMP/virtual-source-qualification"
+      - name: Upload failed Swift virtual-capture fixture outputs
+        if: failure() && matrix.target == 'macOS ARM'
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-swift-nightly-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/proctoring-virtual-media/**
+            ${{ runner.temp }}/virtual-source-swift-report/**
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Retain virtual-source JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-source-nightly-${{ matrix.runner }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/virtual-source-swift-report/*
+            ${{ runner.temp }}/virtual-source-qualification/*
+          if-no-files-found: warn
+          retention-days: 30
+
+  nightly-api-and-worker:
+    name: Disposable API load and no-model worker check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      FMP4_E2E_REPO: ${{ github.workspace }}
+      FMP4_E2E_KEY_DIR: ${{ github.workspace }}/.synthetic-oidc-keys
+      FMP4_E2E_REPORT_DIR: ${{ github.workspace }}/.nightly-companion
+      FMP4_E2E_API_PORT: "18080"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build disposable server image
+        run: docker build --platform linux/amd64 -t proctoring-ci/server:candidate --file services/server/Dockerfile .
+      - name: Create disposable OIDC keys
+        run: |
+          mkdir -p "$FMP4_E2E_REPORT_DIR"
+          python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR"
+      - name: Start disposable PostgreSQL, S3Mock, JWKS, and server
+        run: docker compose -f scripts/fmp4_linux_e2e_compose.yml up -d postgres s3 oidc server
+      - name: Wait for isolated server readiness
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = "http://127.0.0.1:18080/readyz"
+          deadline = time.monotonic() + 120
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=2) as response:
+                      if response.status == 200:
+                          print("disposable API is ready")
+                          break
+              except (OSError, urllib.error.URLError):
+                  time.sleep(1)
+          else:
+              raise SystemExit("disposable API did not become ready")
+          PY
+      - name: Run five-minute synthetic API workload
+        continue-on-error: true
+        run: >-
+          python3 scripts/synthetic_control_load.py run
+          --key-dir "$FMP4_E2E_KEY_DIR"
+          --base-url http://127.0.0.1:18080
+          --issuer http://oidc:8765
+          --audience proctoring-synthetic
+          --sessions 50
+          --workers 64
+          --duration-seconds 300
+          --interval-seconds 30
+          --upload-control-interval-seconds 30
+          --allow-local-target
+          --report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
+      - name: Build no-model analysis worker image
+        continue-on-error: true
+        run: docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
+      - name: Run analysis worker self-test without a model
+        continue-on-error: true
+        shell: bash
+        run: docker run --rm proctoring-ci/analysis-worker:candidate --self-test > "$FMP4_E2E_REPORT_DIR/analysis-worker-self-test.json"
+      - name: Reconcile API load and analysis worker results
+        if: always()
+        run: >-
+          python3 scripts/tests/nightly_companion_checks.py
+          --load-report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
+          --worker-report "$FMP4_E2E_REPORT_DIR/analysis-worker-self-test.json"
+          --report-dir "$RUNNER_TEMP/nightly-companion-report"
+      - name: Retain nightly companion reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-companion-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/nightly-companion-report/*
+            ${{ github.workspace }}/.nightly-companion/*
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Stop disposable services and remove test keys
+        if: always()
+        run: |
+          docker compose -f scripts/fmp4_linux_e2e_compose.yml down --volumes --remove-orphans || true
+          rm -rf "$FMP4_E2E_KEY_DIR"
+          rm -rf "$FMP4_E2E_REPORT_DIR"

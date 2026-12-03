@@ -1,14 +1,30 @@
 # Toolkit releases
 
-Create an immutable `vX.Y.Z` tag on a commit that has passed the required
-`proctoring-ci` check. The release workflow refuses to replace an existing
+The initial desktop demo is `v0.1.0`. A successful required CI check on
+`main` publishes the installer bytes from that run and downloads them again
+from the public release to verify their checksums. See the [demo instructions](demo-v0.1.0.md).
+
+The full toolkit publication below applies to later releases.
+
+Create an immutable `vX.Y.Z` tag after the same SHA passes the main push and
+the manual `CI` run with `extended=true`. The main push must also publish
+the test-build manifest. The release verifies both runs through GitHub Actions. The release workflow refuses to replace an existing
 GitHub Release and publishes only from that tagged source commit.
+
+Before the first full toolkit release, run the `Bootstrap first public npm SDKs` and
+`Bootstrap public OCI packages` workflows from the same checked `main` SHA.
+Make the resulting GHCR image packages and `charts/proctoring` chart package
+Public in organization package settings. Make both npm SDK packages Public as
+well. Verify the anonymous digest-pull workflow succeeds before tagging. The
+release workflow then reuses the immutable `0.1.0` npm tarballs and verifies
+anonymous image/chart pulls for its exact release digests.
 
 ## Release contents
 
-- Unsigned desktop installers: Linux `.deb`, `.rpm`, and AppImage; Windows
-  NSIS `.exe`; macOS `.dmg` for x64 and Apple Silicon. Each file has a
-  SHA-256 entry and runner/source metadata.
+- Six unsigned desktop installers: Linux `.deb` for Ubuntu 22.04 and 24.04,
+  `.rpm`, and AppImage; Windows x64 NSIS `.exe`; and Apple Silicon macOS
+  `.dmg`. Intel macOS DMG is excluded. Each installer has a SHA-256 digest,
+  runner metadata, and the tagged source commit SHA in `build-manifest.json`.
 - Public npm packages: `@beloai/proctoring-sdk` and
   `@beloai/proctoring-review` in GitHub Packages. Their package tarballs are
   also attached to the GitHub Release.
@@ -17,23 +33,38 @@ GitHub Release and publishes only from that tagged source commit.
   and release checksums as GitHub Release assets.
 - Multi-architecture GHCR images for the server, analysis worker, and optional
   Platform entitlement API; an OCI Helm chart pinned to those exact digests.
-  The build manifest records the source SHA and image/chart digests.
+  The build manifest records the source SHA and image/chart digests, and the
+  workflow verifies anonymous pulls of every image and the chart by digest.
+  GHCR supports anonymous pulls for public Container registry packages. New
+  packages may be private, so an organization package administrator must set
+  each image package and the `charts/proctoring` chart package to Public. The
+  release workflow fails before creating the GitHub Release if any pull is
+  denied; it does not change package visibility.
 
 Release publication does not deploy services. It does not sign or notarize
 desktop installers and does not publish a Tauri updater feed. Model bytes stay
 out of public packages until their license, provenance, and redistribution
 rights are approved.
 
+## Qualification scope
+
+`build-manifest.json` marks release qualification as `virtualized-ci-only`.
+The release workflow checks hosted-runner builds, installer smoke starts,
+artifact checksums, and anonymous digest pulls. This does not qualify physical
+devices, signing or notarization, production parity, or operational readiness.
+
 ## First npm package publication
 
 GitHub Packages creates npm packages as private by default, even when the
-source repository is public. On the first tagged release, the workflow
-publishes both exact npm tarballs, then stops before publishing the GitHub
-Release unless both packages are Public. An organization package administrator
-must set both packages to Public in package settings and rerun the same tag;
-the workflow verifies and reuses the already-published tarballs. GitHub
-documents this as a one-way change: a public package cannot later be made
-private. Later versions publish through `GITHUB_TOKEN` with `packages: write`.
+source repository is public. The bootstrap workflow reserves version `0.1.0` for the initial SDK packages
+from a commit that already passed `proctoring-ci` and retains its SHA-256
+report. An organization package administrator must set both packages to Public
+before creating the tag. The workflow verifies public visibility and compares
+authenticated registry downloads with the built tarballs. The public GitHub
+Release provides both tarballs for download without a token.
+GitHub documents this as a one-way change: a public package cannot later be
+made private. Later versions publish through `GITHUB_TOKEN` with
+`packages: write`.
 
 ## Rollback boundary
 
