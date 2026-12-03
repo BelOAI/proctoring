@@ -30,8 +30,6 @@ case "${1:-}" in
       docker buildx build --platform "linux/$ARCH" --load --provenance=false --sbom=false \
         --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
         --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-        --cache-from "type=gha,scope=server-release-$component-$ARCH" \
-        --cache-to "type=gha,mode=max,scope=server-release-$component-$ARCH" \
         --tag "$tag" --file "services/$component/Dockerfile" .
       test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
       if [[ "$component" == analysis-worker ]]; then

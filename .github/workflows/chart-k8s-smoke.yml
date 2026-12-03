@@ -9,7 +9,7 @@ on:
         default: false
 
 concurrency:
-  group: chart-k8s-smoke-${{ github.event.pull_request.number || github.ref }}
+  group: chart-k8s-smoke-${{ inputs.candidate && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -48,22 +48,14 @@ jobs:
           name: server-release-candidate
           path: ${{ runner.temp }}/server-release-candidate
 
-      - name: Import the exact GHCR images and select the packaged chart
+      - name: Verify the packaged chart
         if: inputs.candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           candidate="$RUNNER_TEMP/server-release-candidate"
           test "$(jq -r .source_sha "$candidate/manifest.json")" = "$GITHUB_SHA"
           (cd "$candidate" && sha256sum --check --strict SHA256SUMS)
-          for component in server platform-entitlements; do
-            image="$(jq -er --arg name "$component" '.images[$name].reference' "$candidate/manifest.json")"
-            [[ "$image" =~ ^ghcr\.io/beloai/proctoring-[a-z-]+@sha256:[0-9a-f]{64}$ ]]
-            docker exec proctoring-chart-smoke-control-plane ctr --namespace k8s.io images pull \
-              --user "$GITHUB_ACTOR:$GH_TOKEN" "$image"
-          done
           echo "CHART_SMOKE_PACKAGE=$candidate/proctoring-$(jq -r .version "$candidate/manifest.json").tgz" >> "$GITHUB_ENV"
 
       - name: Start PostgreSQL and S3Mock in KinD
@@ -212,6 +204,8 @@ jobs:
             --from-literal=DATABASE_URL="$migration_database_url"
 
       - name: Install chart and run migration hook
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
@@ -234,8 +228,12 @@ jobs:
             enabled: false
           YAML
           if [[ -n "${CHART_SMOKE_PACKAGE:-}" ]]; then
+            kubectl create secret docker-registry proctoring-registry --namespace proctoring \
+              --docker-server=ghcr.io --docker-username="$GITHUB_ACTOR" --docker-password="$GH_TOKEN"
             cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
           replicaCount: 1
+          imagePullSecrets:
+            - name: proctoring-registry
           existingSecret: proctoring-server-secrets
           migrations:
             existingSecret: proctoring-migration-secrets
