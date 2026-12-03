@@ -58,8 +58,10 @@ scratch space is exhausted.
 
 The worker is disabled by default. Enable it with
 `analysisWorker.enabled=true` after creating its dedicated Secret. The worker
-Secret contains the shared `ANALYSIS_WORKER_SECRET` and approved model
-configuration; it must not contain `DATABASE_URL`. The API creates durable
+Secret contains the shared `ANALYSIS_WORKER_SECRET` and
+`PROCTORING_API_BASE` set to the trusted HTTPS origin of the server, without
+a `/v1` suffix. It may include approved model configuration. Keep database
+credentials in the separate server and migration secrets. The API creates durable
 analysis work when a session is completed. Worker replicas claim tasks from
 the API's internal queue and receive credentials restricted to one session,
 collection, operation set, and retention deadline. No host trigger or message

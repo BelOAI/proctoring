@@ -2,9 +2,11 @@ name: Helm KinD smoke
 
 on:
   workflow_call:
-
-permissions:
-  contents: read
+    inputs:
+      candidate:
+        description: Install the digest-pinned chart artifact instead of the source chart
+        type: boolean
+        default: false
 
 concurrency:
   group: chart-k8s-smoke-${{ github.event.pull_request.number || github.ref }}
@@ -28,6 +30,7 @@ jobs:
           wait: 120s
 
       - name: Build the exact server source image
+        if: ${{ !inputs.candidate }}
         run: |
           set -euo pipefail
           docker build \
@@ -38,6 +41,30 @@ jobs:
             --tag proctoring-ci/server:chart-smoke \
             .
           kind load docker-image proctoring-ci/server:chart-smoke --name proctoring-chart-smoke
+
+      - uses: actions/download-artifact@v4
+        if: inputs.candidate
+        with:
+          name: server-release-candidate
+          path: ${{ runner.temp }}/server-release-candidate
+
+      - name: Import the exact GHCR images and select the packaged chart
+        if: inputs.candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/server-release-candidate"
+          test "$(jq -r .source_sha "$candidate/manifest.json")" = "$GITHUB_SHA"
+          (cd "$candidate" && sha256sum --check --strict SHA256SUMS)
+          for component in server platform-entitlements; do
+            image="$(jq -er --arg name "$component" '.images[$name].reference' "$candidate/manifest.json")"
+            [[ "$image" =~ ^ghcr\.io/beloai/proctoring-[a-z-]+@sha256:[0-9a-f]{64}$ ]]
+            docker exec proctoring-chart-smoke-control-plane ctr --namespace k8s.io images pull \
+              --user "$GITHUB_ACTOR:$GH_TOKEN" "$image"
+          done
+          echo "CHART_SMOKE_PACKAGE=$candidate/proctoring-$(jq -r .version "$candidate/manifest.json").tgz" >> "$GITHUB_ENV"
 
       - name: Start PostgreSQL and S3Mock in KinD
         shell: bash
@@ -53,6 +80,7 @@ jobs:
             namespace: proctoring-dependencies
           data:
             010-roles.sql: |
+              CREATE DATABASE platform_entitlements;
               CREATE ROLE proctoring_runtime LOGIN PASSWORD 'runtime-only-password';
               CREATE ROLE proctoring_migrator LOGIN PASSWORD 'migration-only-password';
               GRANT CONNECT ON DATABASE proctoring TO proctoring_runtime, proctoring_migrator;
@@ -205,12 +233,41 @@ jobs:
           metrics:
             enabled: false
           YAML
-          helm upgrade --install proctoring deploy/chart \
+          if [[ -n "${CHART_SMOKE_PACKAGE:-}" ]]; then
+            cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
+          replicaCount: 1
+          existingSecret: proctoring-server-secrets
+          migrations:
+            existingSecret: proctoring-migration-secrets
+          oidc:
+            issuer: http://oidc-smoke.invalid
+            audience: proctoring-chart-smoke
+            jwksUrl: http://oidc-smoke.invalid/jwks
+          platformEntitlements:
+            enabled: true
+            existingSecret: proctoring-platform-entitlements-secrets
+            migrations:
+              existingSecret: proctoring-platform-entitlements-migration-secrets
+          metrics:
+            enabled: false
+          YAML
+            platform_database='postgres://postgres:smoke-postgres-password@proctoring-postgres.proctoring-dependencies.svc.cluster.local:5432/platform_entitlements'
+            kubectl create secret generic proctoring-platform-entitlements-secrets --namespace proctoring \
+              --from-literal=DATABASE_URL="$platform_database" \
+              --from-literal=HYDRA_CONSENT_SERVICE_TOKEN=smoke-only-hydra-service-token-0123456789
+            kubectl create secret generic proctoring-platform-entitlements-migration-secrets --namespace proctoring \
+              --from-literal=DATABASE_URL="$platform_database"
+          fi
+          helm upgrade --install proctoring "${CHART_SMOKE_PACKAGE:-deploy/chart}" \
             --namespace proctoring \
             --values "$RUNNER_TEMP/chart-smoke-values.yaml" \
             --wait --timeout 5m
           kubectl rollout status --namespace proctoring \
             deployment/proctoring --timeout=180s
+          if [[ -n "${CHART_SMOKE_PACKAGE:-}" ]]; then
+            kubectl rollout status --namespace proctoring \
+              deployment/proctoring-platform-entitlements --timeout=180s
+          fi
 
       - name: Verify readiness, migration schema, and least privilege
         shell: bash
@@ -275,7 +332,7 @@ jobs:
             > "$RUNNER_TEMP/chart-smoke-upgrade-port-forward.log" 2>&1 &
           port_forward_pid=$!
           trap 'kill "$port_forward_pid" >/dev/null 2>&1 || true' EXIT
-          helm upgrade proctoring deploy/chart \
+          helm upgrade proctoring "${CHART_SMOKE_PACKAGE:-deploy/chart}" \
             --namespace proctoring \
             --reuse-values \
             --set server.apiMaxInFlight=513 \

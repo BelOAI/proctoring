@@ -1,0 +1,225 @@
+name: Publish server and Helm chart
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New immutable server and chart version
+        required: true
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Server, queue and entitlement tests
+    if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: proctoring_test
+        ports: ['5432:5432']
+        options: --health-cmd 'pg_isready -U postgres -d proctoring_test' --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/proctoring_test
+      PLATFORM_ENTITLEMENTS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/platform_entitlements_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server-release-tests
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+      - name: Prepare separate entitlement database and native dependencies
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE platform_entitlements_test'
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
+      - name: Run server and worker tests against PostgreSQL
+        run: |
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+          cargo test --locked --manifest-path services/platform-entitlements/Cargo.toml
+      - name: Check Helm templates and digest requirements
+        run: |
+          helm lint deploy/chart
+          python3 -m unittest scripts.test_chart_templates scripts.test_pin_release_chart -v
+
+  build:
+    name: Build and smoke images (linux/${{ matrix.arch }})
+    if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      GHCR_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build, start and publish architecture candidates
+        shell: bash
+        run: bash scripts/server-release.sh build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-image-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/server-image-digests-${{ matrix.arch }}.tsv
+          if-no-files-found: error
+          overwrite: true
+
+  candidate:
+    name: Assemble OCI indexes and package the pinned Helm chart
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GHCR_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: server-image-digests-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/server-image-digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Assemble exact images and verify the OCI chart round trip
+        run: bash scripts/server-release.sh candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-release-candidate
+          path: ${{ runner.temp }}/server-release-candidate/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  server-e2e:
+    name: Exercise GHCR server candidate with PostgreSQL and S3Mock
+    needs: [candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-release-candidate
+          path: ${{ runner.temp }}/server-release-candidate
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify and start the exact server image
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/server-release-candidate/manifest.json"
+          test "$(jq -r .source_sha "$manifest")" = "$GITHUB_SHA"
+          image="$(jq -er .images.server.reference "$manifest")"
+          docker pull "$image"
+          test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+          docker tag "$image" proctoring-ci/server:candidate
+          python3 scripts/fmp4_linux_e2e.py --output-dir "$RUNNER_TEMP/server-release-e2e"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: server-release-e2e
+          path: ${{ runner.temp }}/server-release-e2e/*.json
+          if-no-files-found: warn
+          overwrite: true
+
+  helm:
+    name: Install packaged chart, upgrade and roll back
+    needs: [candidate]
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/chart-k8s-smoke.yml
+    with:
+      candidate: true
+
+  publish:
+    name: Publish and verify the tested OCI release
+    needs: [candidate, server-e2e, helm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GHCR_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-release-candidate
+          path: ${{ runner.temp }}/server-release-candidate
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote exact digests and verify versioned downloads
+        run: bash scripts/server-release.sh publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-release-${{ inputs.version }}
+          path: ${{ runner.temp }}/server-release-evidence/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90

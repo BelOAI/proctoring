@@ -4,7 +4,17 @@ The initial desktop demo is `v0.1.0`. A successful required CI check on
 `main` publishes the installer bytes from that run and downloads them again
 from the public release to verify their checksums. See the [demo instructions](demo-v0.1.0.md).
 
-The full toolkit publication below applies to later releases.
+## Server and Helm releases
+
+Run **Publish server and Helm chart** on `main` with an unused version.
+The workflow tests the server with PostgreSQL and S3Mock, tests the analysis
+worker image on amd64 and arm64, and installs, upgrades and rolls back the
+packaged chart in KinD. It then publishes the tested chart and image digests
+to GHCR under the supplied version. The `server-release-<version>` Actions
+artifact contains the source SHA, digest references and package checksums.
+The chart is available as `oci://ghcr.io/beloai/charts/proctoring`.
+
+## Full toolkit releases
 
 Create an immutable `vX.Y.Z` tag after the same SHA passes the main push and
 the manual `CI` run with `extended=true`. The main push must also publish

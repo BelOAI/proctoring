@@ -84,8 +84,6 @@ spec:
           env:
             - name: PROCTORING_ANALYSIS_WORKER_MODE
               value: "queue"
-            - name: PROCTORING_API_BASE
-              value: {{ printf "http://%s.%s.svc.cluster.local:%v" .Release.Name .Release.Namespace .Values.service.port | quote }}
             - name: PROCTORING_WORKER_STATE_DIR
               value: /var/lib/proctoring-analysis
             - name: ANALYSIS_WORKER_CONCURRENCY
