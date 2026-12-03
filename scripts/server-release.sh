@@ -21,26 +21,27 @@ registry_login() {
 case "${1:-}" in
   build)
     [[ "$ARCH" == amd64 || "$ARCH" == arm64 ]]
+    case "$COMPONENT" in
+      server|analysis-worker|platform-entitlements) ;;
+      *) exit 2 ;;
+    esac
     registry_login
-    output="$RUNNER_TEMP/server-image-digests-$ARCH.tsv"
-    : > "$output"
-    for component in "${components[@]}"; do
-      repository="$registry/proctoring-$component"
-      tag="$repository:$candidate_tag-$ARCH"
-      docker buildx build --platform "linux/$ARCH" --load --provenance=false --sbom=false \
-        --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-        --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-        --tag "$tag" --file "services/$component/Dockerfile" .
-      test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
-      if [[ "$component" == analysis-worker ]]; then
-        docker run --rm "$tag" --self-test | tee "$RUNNER_TEMP/analysis-worker-self-test.json"
-        jq -e '.result == "pass" and .audio_decode == "pass" and .model_status == "model_unavailable"' "$RUNNER_TEMP/analysis-worker-self-test.json"
-      fi
-      docker push "$tag"
-      digest="$(oras resolve "$tag")"
-      require_digest "$digest"
-      printf '%s\t%s\t%s\t%s\n' "$component" "$ARCH" "$digest" "$GITHUB_SHA" >> "$output"
-    done
+    output="$RUNNER_TEMP/server-image-digests-$COMPONENT-$ARCH.tsv"
+    repository="$registry/proctoring-$COMPONENT"
+    tag="$repository:$candidate_tag-$ARCH"
+    docker buildx build --platform "linux/$ARCH" --load --provenance=false --sbom=false \
+      --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+      --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+      --tag "$tag" --file "services/$COMPONENT/Dockerfile" .
+    test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
+    if [[ "$COMPONENT" == analysis-worker ]]; then
+      docker run --rm "$tag" --self-test | tee "$RUNNER_TEMP/analysis-worker-self-test.json"
+      jq -e '.result == "pass" and .audio_decode == "pass" and .model_status == "model_unavailable"' "$RUNNER_TEMP/analysis-worker-self-test.json"
+    fi
+    docker push "$tag"
+    digest="$(oras resolve "$tag")"
+    require_digest "$digest"
+    printf '%s\t%s\t%s\t%s\n' "$COMPONENT" "$ARCH" "$digest" "$GITHUB_SHA" > "$output"
     ;;
   candidate)
     mkdir -p "$root"
@@ -50,8 +51,10 @@ case "${1:-}" in
       repository="$registry/proctoring-$component"
       refs=()
       for arch in amd64 arm64; do
-        entry="$(awk -F '\t' -v component="$component" -v arch="$arch" '$1 == component && $2 == arch {print $3 " " $4}' "$RUNNER_TEMP/server-image-digests/server-image-digests-$arch.tsv")"
-        read -r digest source <<< "$entry"
+        IFS=$'\t' read -r built_component built_arch digest source \
+          < "$RUNNER_TEMP/server-image-digests/server-image-digests-$component-$arch.tsv"
+        test "$built_component" = "$component"
+        test "$built_arch" = "$arch"
         require_digest "$digest"
         test "$source" = "$GITHUB_SHA"
         refs+=("$repository@$digest")
@@ -76,7 +79,11 @@ case "${1:-}" in
     helm template proctoring "$root/proctoring-$version.tgz" \
       --set analysisWorker.enabled=true --set platformEntitlements.enabled=true > "$RUNNER_TEMP/server-release-chart.yaml"
     for component in "${components[@]}"; do
-      grep -F "image: $registry/proctoring-$component@${indexes[$component]}" "$RUNNER_TEMP/server-release-chart.yaml"
+      expected="image: \"$registry/proctoring-$component@${indexes[$component]}\""
+      if ! grep -F "$expected" "$RUNNER_TEMP/server-release-chart.yaml"; then
+        echo "Rendered chart is missing $expected" >&2
+        exit 1
+      fi
     done
     if helm template proctoring "$root/proctoring-$version.tgz" --set image.digest='' >/dev/null 2>&1; then
       echo "The release chart accepted an empty server digest" >&2
