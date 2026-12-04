@@ -63,6 +63,10 @@ class LiveMediaPolicy(BaseModel):
         extra='forbid',
     )
     version: int = Field(..., ge=1, le=2147483647)
+    required: bool = Field(
+        False,
+        description='Live viewing must stay enabled throughout the recording. A proctor still needs an authorized viewer lease to receive media.',
+    )
     allowed_sources: list[LiveMediaSource] = Field(..., max_length=4, min_length=1)
 
 

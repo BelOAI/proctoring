@@ -37,6 +37,7 @@ LiveMediaSource = Literal["screen_share", "microphone", "camera", "system_audio"
 
 class LiveMediaPolicy(Contract):
     version: int = Field(gt=0)
+    required: bool = False
     allowed_sources: list[LiveMediaSource]
 
 
@@ -344,8 +345,12 @@ class ProctoringClient:
         self.host_token = host_token
         self.http = httpx.AsyncClient(timeout=timeout)
 
-    async def _request(self, method: str, path: str, token: str, body: Any = None) -> Any:
-        response = await self.http.request(method, self.root + path, headers={"Authorization": f"Bearer {token}"}, json=body)
+    async def _request(
+        self, method: str, path: str, token: str, body: Any = None, *, headers: dict[str, str] | None = None
+    ) -> Any:
+        response = await self.http.request(
+            method, self.root + path, headers={"Authorization": f"Bearer {token}", **(headers or {})}, json=body
+        )
         if not response.is_success:
             try:
                 error = response.json()
@@ -354,9 +359,14 @@ class ProctoringClient:
             raise ProctoringError(response.status_code, error.get("code", "request_failed"), error.get("message", "Proctoring request failed"))
         return response.json() if response.content else None
 
-    async def admit(self, entitlement_id: str, idempotency_key: str) -> Admission:
-        return Admission.model_validate(await self._request("POST", "/sessions/admit", self.host_token,
-                                                            {"entitlement_id": entitlement_id, "idempotency_key": idempotency_key}))
+    async def admit(
+        self, entitlement_id: str, idempotency_key: str, *, supports_required_live_viewing: bool = False
+    ) -> Admission:
+        return Admission.model_validate(await self._request(
+            "POST", "/sessions/admit", self.host_token,
+            {"entitlement_id": entitlement_id, "idempotency_key": idempotency_key},
+            headers={"x-proctoring-live-policy": "1"} if supports_required_live_viewing else None,
+        ))
 
     async def session(self, session_id: str, credential: str) -> Session:
         return Session.model_validate(await self._request("GET", f"/sessions/{quote(session_id, safe='')}", credential))

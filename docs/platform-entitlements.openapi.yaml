@@ -186,6 +186,10 @@ components:
         version:
           type: integer
           minimum: 1
+        required:
+          type: boolean
+          default: false
+          description: Live viewing must stay enabled throughout the recording. A proctor still needs an authorized viewer lease to receive media.
         allowed_sources:
           type: array
           minItems: 1

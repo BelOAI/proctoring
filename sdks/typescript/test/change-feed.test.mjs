@@ -117,6 +117,18 @@ test("slow WebSocket consumer gets a recoverable overload error at the bounded b
   assert.match(socket.closeReason, /consumer is behind/);
 });
 
+test("admission advertises mandatory live viewing only when the client opts in", async () => {
+  const headers = [];
+  const client = createProctoringClient("https://proctoring.example", async () => "host-token", async (_url, init) => {
+    headers.push(new Headers(init.headers));
+    return Response.json({}, { status: 201 });
+  });
+  await client.admit("entitlement", "first");
+  await client.admit("entitlement", "second", { supportsRequiredLiveViewing: true });
+  assert.equal(headers[0].get("x-proctoring-live-policy"), null);
+  assert.equal(headers[1].get("x-proctoring-live-policy"), "1");
+});
+
 test("live media consent uses the participant credential and pinned policy version", async () => {
   const requests = [];
   const client = createProctoringClient(

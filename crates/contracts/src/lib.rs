@@ -5,6 +5,44 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const API_VERSION: u32 = 1;
+/// Participant admission support for mandatory live viewing.
+pub const LIVE_POLICY_SUPPORT_HEADER: &str = "x-proctoring-live-policy";
+pub const LIVE_POLICY_SUPPORT_VERSION: &str = "1";
+
+/// Decode an OIDC epoch-second claim. Some providers re-encode whole seconds
+/// in exponent form when they copy custom consent claims into a signed JWT.
+pub fn oidc_epoch_seconds(value: &serde_json::Value) -> Option<i64> {
+    if let Some(seconds) = value.as_i64() {
+        return Some(seconds);
+    }
+    const MAX_SAFE_FLOAT_INTEGER: f64 = 9_007_199_254_740_991.0;
+    let seconds = value.as_f64()?;
+    (seconds.abs() <= MAX_SAFE_FLOAT_INTEGER && seconds.fract() == 0.0).then_some(seconds as i64)
+}
+
+pub fn deserialize_oidc_epoch_seconds<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    oidc_epoch_seconds(&value)
+        .ok_or_else(|| serde::de::Error::custom("expected a whole number of epoch seconds"))
+}
+
+#[cfg(test)]
+#[test]
+fn oidc_accepts_hydra_whole_seconds_in_exponent_form() {
+    let parse = |value| oidc_epoch_seconds(&serde_json::from_str(value).unwrap());
+    assert_eq!(parse("1.796392263e+09"), Some(1_796_392_263));
+    assert_eq!(parse("1796392263"), Some(1_796_392_263));
+    assert_eq!(parse("1.7963922635e+09"), None);
+    assert_eq!(parse("9.007199254740992e+15"), None);
+    assert_eq!(parse("\"1796392263\""), None);
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 /// Compact JSON bound for host process-risk policy so the admitted client can
 /// cache it in platform credential stores, including Windows Credential Manager.
 pub const MAX_PROCESS_RISK_POLICY_JSON_BYTES: usize = 2_048;
@@ -36,12 +74,15 @@ impl LiveMediaSource {
 }
 
 /// Immutable host-issued source allowlist copied into the admitted session.
-/// Missing policy means screen sharing only, preserving the current reviewed
-/// behavior while failing closed for newly introduced media sources.
+/// Default admission allows all supported categories, subject to the active
+/// viewer lease and any required participant consent.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LiveMediaPolicy {
     pub version: u32,
+    /// The participant must leave live viewing enabled during this session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
     pub allowed_sources: Vec<LiveMediaSource>,
 }
 
@@ -49,7 +90,13 @@ impl Default for LiveMediaPolicy {
     fn default() -> Self {
         Self {
             version: 1,
-            allowed_sources: vec![LiveMediaSource::ScreenShare],
+            required: false,
+            allowed_sources: vec![
+                LiveMediaSource::ScreenShare,
+                LiveMediaSource::Camera,
+                LiveMediaSource::Microphone,
+                LiveMediaSource::SystemAudio,
+            ],
         }
     }
 }
@@ -144,8 +191,7 @@ pub struct SessionCapabilities {
     /// Host-issued exact-basename process policy, when authorized for the
     /// admitted session. This is never inferred by the client.
     pub process_risk_policy: Option<ProcessRiskPolicySpec>,
-    /// Host-issued allowlist for live publication. Screen sharing is the
-    /// compatibility default for claims that predate this field.
+    /// Host-issued requirements and allowlist for live publication.
     pub live_media_policy: LiveMediaPolicy,
 }
 
@@ -640,9 +686,26 @@ mod live_media_policy_tests {
     use super::*;
 
     #[test]
+    fn persisted_legacy_policy_defaults_to_optional() {
+        let legacy = serde_json::json!({"version": 1, "allowed_sources": ["screen_share"]});
+        let mut policy: LiveMediaPolicy = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!policy.required);
+        assert_eq!(serde_json::to_value(&policy).unwrap(), legacy);
+        policy.required = true;
+        let mandatory = serde_json::to_value(&policy).unwrap();
+        assert_eq!(mandatory["required"], true);
+        assert!(
+            serde_json::from_value::<LiveMediaPolicy>(mandatory)
+                .unwrap()
+                .required
+        );
+    }
+
+    #[test]
     fn microphone_requires_session_bound_consent_and_host_allowlist() {
         let session_id = Uuid::new_v4();
         let policy = LiveMediaPolicy {
+            required: false,
             version: 3,
             allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::Microphone],
         };
@@ -672,7 +735,11 @@ mod live_media_policy_tests {
             LiveMediaSource::Microphone
         ));
 
-        let screen_only = LiveMediaPolicy::default();
+        let screen_only = LiveMediaPolicy {
+            required: false,
+            version: 1,
+            allowed_sources: vec![LiveMediaSource::ScreenShare],
+        };
         assert!(!live_source_is_authorized(
             &screen_only,
             Some(&consent),
@@ -685,6 +752,7 @@ mod live_media_policy_tests {
     fn system_audio_uses_screen_share_audio_and_requires_exact_consent() {
         let session_id = Uuid::new_v4();
         let policy = LiveMediaPolicy {
+            required: false,
             version: 9,
             allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::SystemAudio],
         };
@@ -728,10 +796,15 @@ mod live_media_policy_tests {
     }
 
     #[test]
-    fn policy_defaults_to_screen_share_and_serializes_canonical_livekit_names() {
+    fn policy_defaults_to_all_supported_sources_and_serializes_canonical_livekit_names() {
         assert_eq!(
             LiveMediaPolicy::default().allowed_sources,
-            vec![LiveMediaSource::ScreenShare]
+            vec![
+                LiveMediaSource::ScreenShare,
+                LiveMediaSource::Camera,
+                LiveMediaSource::Microphone,
+                LiveMediaSource::SystemAudio
+            ]
         );
         assert_eq!(LiveMediaSource::Microphone.livekit_name(), "microphone");
         assert_eq!(LiveMediaSource::Camera.livekit_name(), "camera");

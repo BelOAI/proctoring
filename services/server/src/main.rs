@@ -6,7 +6,10 @@ use axum::{
         DefaultBodyLimit, Extension, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -75,6 +78,7 @@ impl IntoResponse for ApiError {
             "unauthorized" => StatusCode::UNAUTHORIZED,
             "forbidden" => StatusCode::FORBIDDEN,
             "conflict" => StatusCode::CONFLICT,
+            "client_update_required" => StatusCode::UPGRADE_REQUIRED,
             "too_many_requests" => StatusCode::TOO_MANY_REQUESTS,
             "invalid_request" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
@@ -307,8 +311,11 @@ struct Entitlement {
     process_risk_policy: Option<ProcessRiskPolicySpec>,
     #[serde(default)]
     live_media_policy: Option<LiveMediaPolicy>,
+    #[serde(deserialize_with = "proctoring_contracts::deserialize_oidc_epoch_seconds")]
     recording_deadline: i64,
+    #[serde(deserialize_with = "proctoring_contracts::deserialize_oidc_epoch_seconds")]
     upload_deadline: i64,
+    #[serde(deserialize_with = "proctoring_contracts::deserialize_oidc_epoch_seconds")]
     retention_deadline: i64,
 }
 
@@ -350,7 +357,18 @@ fn admission_binding_matches(
                 .is_ok_and(|value| persisted.process_risk_policy.as_ref() == Some(&value)),
             None => persisted.process_risk_policy.is_none(),
         }
-        && persisted.live_media_policy == entitlement.live_media_policy.clone().unwrap_or_default()
+        && match &entitlement.live_media_policy {
+            Some(policy) => persisted.live_media_policy == *policy,
+            None => {
+                // Keep existing implicit screen-only admissions retryable
+                // without broadening the policy already stored on the session.
+                persisted.live_media_policy == LiveMediaPolicy::default()
+                    || (!persisted.live_media_policy.required
+                        && persisted.live_media_policy.version == 1
+                        && persisted.live_media_policy.allowed_sources
+                            == [LiveMediaSource::ScreenShare])
+            }
+        }
 }
 
 impl OidcVerifier {
@@ -578,6 +596,21 @@ async fn request_claims(state: &AppState, headers: &HeaderMap) -> Result<HostCla
     }
     state.oidc.validate(token).await
 }
+fn require_live_policy_support(required: bool, headers: &HeaderMap) -> Result<(), ApiError> {
+    if required
+        && headers
+            .get(proctoring_contracts::LIVE_POLICY_SUPPORT_HEADER)
+            .and_then(|value| value.to_str().ok())
+            != Some(proctoring_contracts::LIVE_POLICY_SUPPORT_VERSION)
+    {
+        return Err(ApiError {
+            code: "client_update_required",
+            message: "Update Proctoring to open sessions that require live sharing.",
+        });
+    }
+    Ok(())
+}
+
 async fn admit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -592,6 +625,12 @@ async fn admit(
     if !participant_entitlement_has_valid_shape(ent) {
         return Err(forbidden());
     }
+    require_live_policy_support(
+        ent.live_media_policy
+            .as_ref()
+            .is_some_and(|policy| policy.required),
+        &headers,
+    )?;
     let session_id = Uuid::new_v4();
     let mut secret = Sha256::digest(
         [
@@ -1998,6 +2037,28 @@ async fn renew_live_viewer(
         .map_err(live_view_api_error)
 }
 
+async fn live_publisher_requested(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_session(&state, session_id, &headers).await?;
+    let scopes: Vec<String> = sqlx::query_scalar("SELECT scopes FROM sessions WHERE id=$1")
+        .bind(session_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| unavailable())?;
+    if !scopes.iter().any(|scope| scope == "live:publish") {
+        return Err(forbidden());
+    }
+    let requested = state
+        .live_view
+        .publisher_requested(session_id)
+        .await
+        .map_err(live_view_api_error)?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(requested)))
+}
+
 async fn acquire_live_publisher(
     State(state): State<AppState>,
     axum::extract::Path(session_id): axum::extract::Path<Uuid>,
@@ -3222,7 +3283,7 @@ async fn main() {
         )
         .route(
             "/sessions/{session_id}/live-view/publisher",
-            post(acquire_live_publisher),
+            get(live_publisher_requested).post(acquire_live_publisher),
         )
         .route(
             "/sessions/{session_id}/live-view/consents",
@@ -4288,6 +4349,25 @@ mod playback_tests {
     }
 
     #[test]
+    fn mandatory_admission_requires_explicit_client_support() {
+        use proctoring_contracts::{LIVE_POLICY_SUPPORT_HEADER, LIVE_POLICY_SUPPORT_VERSION};
+        let mut headers = HeaderMap::new();
+        assert!(require_live_policy_support(false, &headers).is_ok());
+        let Err(error) = require_live_policy_support(true, &headers) else {
+            panic!("mandatory admission accepted a legacy client");
+        };
+        assert_eq!(error.code, "client_update_required");
+        assert_eq!(error.into_response().status(), StatusCode::UPGRADE_REQUIRED);
+        headers.insert(LIVE_POLICY_SUPPORT_HEADER, "0".parse().unwrap());
+        assert!(require_live_policy_support(true, &headers).is_err());
+        headers.insert(
+            LIVE_POLICY_SUPPORT_HEADER,
+            LIVE_POLICY_SUPPORT_VERSION.parse().unwrap(),
+        );
+        assert!(require_live_policy_support(true, &headers).is_ok());
+    }
+
+    #[test]
     fn live_media_policy_is_host_issued_bounded_and_screen_share_compatible() {
         let mut entitlement = verifier(&["ext", "proctoring"])
             .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
@@ -4297,6 +4377,7 @@ mod playback_tests {
         assert_eq!(entitlement.live_media_policy, None);
 
         entitlement.live_media_policy = Some(LiveMediaPolicy {
+            required: false,
             version: 7,
             allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::Microphone],
         });
@@ -4328,7 +4409,7 @@ mod playback_tests {
             .proctoring_entitlements(&host_claims(&["ext", "proctoring"]))
             .unwrap();
         let entitlement = &entitlements[0];
-        let persisted = PersistedAdmissionBinding {
+        let mut persisted = PersistedAdmissionBinding {
             entitlement_id: entitlement.id.clone(),
             capture_policy_version: entitlement.capture_policy_version as i32,
             recording_deadline: chrono::DateTime::from_timestamp(entitlement.recording_deadline, 0)
@@ -4345,6 +4426,13 @@ mod playback_tests {
             live_media_policy: LiveMediaPolicy::default(),
         };
         assert!(admission_binding_matches(entitlement, &persisted));
+        persisted.live_media_policy = LiveMediaPolicy {
+            required: false,
+            version: 1,
+            allowed_sources: vec![LiveMediaSource::ScreenShare],
+        };
+        assert!(admission_binding_matches(entitlement, &persisted));
+        persisted.live_media_policy = LiveMediaPolicy::default();
 
         let mut policy_entitlement = entitlement.clone();
         policy_entitlement
@@ -4384,6 +4472,7 @@ mod playback_tests {
             &policy_persisted
         ));
         policy_entitlement.live_media_policy = Some(LiveMediaPolicy {
+            required: false,
             version: 2,
             allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::Microphone],
         });

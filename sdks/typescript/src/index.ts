@@ -154,10 +154,10 @@ async function* changePages(url: string, collectionId: string, after: number, li
 
 export function createProctoringClient(baseUrl: string, hostToken: () => Promise<string>, fetcher: typeof fetch = fetch) {
   const root = baseUrl.replace(/\/+$/, "") + "/v1";
-  async function call<T>(path: string, token: () => Promise<string>, method = "GET", body?: unknown): Promise<T> {
+  async function call<T>(path: string, token: () => Promise<string>, method = "GET", body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
     const response = await fetcher(root + path, {
       method,
-      headers: { Authorization: `Bearer ${await token()}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      headers: { Authorization: `Bearer ${await token()}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...extraHeaders },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       cache: "no-store",
     });
@@ -169,7 +169,9 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
     return payload as T;
   }
   return {
-    admit: (entitlementId: string, idempotencyKey: string) => call<AdmissionResponse>("/sessions/admit", hostToken, "POST", { entitlement_id: entitlementId, idempotency_key: idempotencyKey }),
+    admit: (entitlementId: string, idempotencyKey: string, options?: { supportsRequiredLiveViewing?: boolean }) =>
+      call<AdmissionResponse>("/sessions/admit", hostToken, "POST", { entitlement_id: entitlementId, idempotency_key: idempotencyKey },
+        options?.supportsRequiredLiveViewing ? { "x-proctoring-live-policy": "1" } : undefined),
     session: (sessionId: string, credential: string) => call<SessionSnapshot>(`/sessions/${encodeURIComponent(sessionId)}`, async () => credential),
     capabilities: (sessionId: string, credential: string, mediaProfile?: SessionCapabilities["media_profile"]) =>
       call<SessionCapabilities>(`/sessions/${encodeURIComponent(sessionId)}/capabilities${mediaProfile ? `?media_profile=${encodeURIComponent(mediaProfile)}` : ""}`, async () => credential),

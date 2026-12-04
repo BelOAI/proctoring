@@ -267,8 +267,9 @@ async fn migrations_apply_and_preserve_operational_invariants() {
             .expect("read compatibility live-media policy");
     assert_eq!(
         default_live_media_policy,
-        serde_json::json!({"version": 1, "allowed_sources": ["screen_share"]}),
-        "existing session inserts must remain screen-share-only by default"
+        serde_json::to_value(proctoring_contracts::LiveMediaPolicy::default())
+            .expect("serialize default live-media policy"),
+        "session inserts without an explicit live-media policy must use the voluntary default"
     );
 
     let pending_upload_id = Uuid::new_v4();

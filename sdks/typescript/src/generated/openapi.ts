@@ -446,7 +446,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Check for an active authorized live viewer
+         * @description Requires the admitted participant session credential with live:publish scope.
+         */
+        get: operations["isLivePublisherRequested"];
         put?: never;
         /**
          * Acquire a participant publisher lease
@@ -470,7 +474,7 @@ export interface paths {
         put?: never;
         /**
          * Record participant consent for one host-authorized live source
-         * @description Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants. Screen sharing remains the compatibility default for older entitlements.
+         * @description Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants.
          */
         post: operations["consentLiveMediaSource"];
         delete?: never;
@@ -653,9 +657,14 @@ export interface components {
         };
         /** @enum {string} */
         LiveMediaSource: "screen_share" | "microphone" | "camera" | "system_audio";
-        /** @description Immutable host-issued source allowlist. Claims omitting this field resolve to screen_share only. Optional sources require a participant consent record bound to this session and policy version before they are granted to LiveKit. */
+        /** @description Immutable host-issued source allowlist and live-viewing requirement. Camera and audio publication require a participant consent record bound to this session and policy version. */
         LiveMediaPolicy: {
             version: number;
+            /**
+             * @description Live viewing must stay enabled throughout the recording. A proctor still needs an authorized viewer lease to receive media.
+             * @default false
+             */
+            required: boolean;
             allowed_sources: components["schemas"]["LiveMediaSource"][];
         };
         LiveMediaConsentRequest: {
@@ -1006,7 +1015,10 @@ export interface operations {
     admitSession: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Required for participant clients admitting to sessions with mandatory live viewing. */
+                "X-Proctoring-Live-Policy"?: "1";
+            };
             path?: never;
             cookie?: never;
         };
@@ -1079,6 +1091,19 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description The client must support mandatory live viewing to open this session. */
+            426: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @constant */
+                        code: "client_update_required";
+                        message: string;
+                    };
+                };
             };
             /** @description Admission store unavailable */
             503: {
@@ -2395,6 +2420,49 @@ export interface operations {
                 content?: never;
             };
             /** @description LiveKit participant removal failed; retry the request */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    isLivePublisherRequested: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether an active viewer has requested live media during the recording window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": boolean;
+                };
+            };
+            /** @description Invalid or expired session credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session credential lacks live:publish */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Viewer request status unavailable */
             503: {
                 headers: {
                     [name: string]: unknown;

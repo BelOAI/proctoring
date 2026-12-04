@@ -276,6 +276,18 @@ impl LiveViewService {
     /// Create or renew a publisher lease only while a reviewer lease is active.
     /// The participant subject must match the immutable admitted session owner.
     /// The resulting publisher token is short-lived and cannot subscribe.
+    pub async fn publisher_requested(&self, session_id: Uuid) -> Result<bool, LiveViewError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM live_view_leases v JOIN sessions s ON s.id=v.session_id \
+             WHERE s.id=$1 AND s.status IN ('recording','uploading') AND s.recording_deadline>now() \
+             AND s.retention_deadline>now() AND v.role='viewer' AND v.revoked_at IS NULL AND v.expires_at>now())",
+        )
+        .bind(session_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|_| LiveViewError::Database)
+    }
+
     pub async fn acquire_publisher(
         &self,
         session_id: Uuid,
@@ -910,6 +922,7 @@ mod tests {
         );
 
         let expanded = LiveMediaPolicy {
+            required: false,
             version: 2,
             allowed_sources: vec![
                 proctoring_contracts::LiveMediaSource::ScreenShare,

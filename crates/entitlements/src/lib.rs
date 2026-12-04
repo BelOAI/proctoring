@@ -523,11 +523,16 @@ mod tests {
         let mut trusted = policy();
         trusted.scopes.push("live:publish".into());
         trusted.live_media_policy = Some(LiveMediaPolicy {
+            required: true,
             version: 2,
             allowed_sources: vec![LiveMediaSource::ScreenShare, LiveMediaSource::Microphone],
         });
         let claim = build_participant_entitlement(trusted, 1_800_000_000).unwrap();
         let value = claim.hydra_access_token_claims();
+        assert_eq!(
+            value["ext"]["proctoring"]["entitlements"][0]["live_media_policy"]["required"],
+            true
+        );
         assert_eq!(
             value["ext"]["proctoring"]["entitlements"][0]["live_media_policy"]["version"],
             2
@@ -538,7 +543,10 @@ mod tests {
         );
 
         let mut missing_scope = policy();
-        missing_scope.live_media_policy = Some(LiveMediaPolicy::default());
+        missing_scope.live_media_policy = Some(LiveMediaPolicy {
+            required: true,
+            ..LiveMediaPolicy::default()
+        });
         assert_eq!(
             build_participant_entitlement(missing_scope, 1_800_000_000),
             Err(EntitlementBuildError::LiveMediaPolicyScopeMismatch)
@@ -550,6 +558,7 @@ mod tests {
         let mut invalid = policy();
         invalid.scopes.push("live:publish".into());
         invalid.live_media_policy = Some(LiveMediaPolicy {
+            required: false,
             version: 1,
             allowed_sources: vec![
                 LiveMediaSource::ScreenShare,
@@ -565,6 +574,7 @@ mod tests {
         let mut invalid = policy();
         invalid.scopes.push("live:publish".into());
         invalid.live_media_policy = Some(LiveMediaPolicy {
+            required: false,
             version: 1,
             allowed_sources: vec![LiveMediaSource::Microphone],
         });

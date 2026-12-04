@@ -11,6 +11,11 @@ paths:
     post:
       summary: Exchange a host entitlement for a proctoring session credential
       operationId: admitSession
+      parameters:
+        - in: header
+          name: X-Proctoring-Live-Policy
+          schema: { type: string, enum: ['1'] }
+          description: Required for participant clients admitting to sessions with mandatory live viewing.
       requestBody:
         required: true
         content:
@@ -23,6 +28,16 @@ paths:
                 entitlement_id: { type: string, minLength: 1, maxLength: 128 }
                 idempotency_key: { type: string, format: uuid, description: Stable across retries of one admission command }
       responses:
+        '426':
+          description: The client must support mandatory live viewing to open this session.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string, const: client_update_required }
+                  message: { type: string }
         '201':
           description: Session admitted
           content:
@@ -708,6 +723,23 @@ paths:
         '403': { description: "Token lacks live:view or lease is not a viewer lease for this session" }
         '503': { description: LiveKit participant removal failed; retry the request }
   /sessions/{session_id}/live-view/publisher:
+    get:
+      operationId: isLivePublisherRequested
+      summary: Check for an active authorized live viewer
+      description: Requires the admitted participant session credential with live:publish scope.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Whether an active viewer has requested live media during the recording window
+          content:
+            application/json:
+              schema: { type: boolean }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: Session credential lacks live:publish }
+        '503': { description: Viewer request status unavailable }
     post:
       operationId: acquireLivePublisherLease
       summary: Acquire a participant publisher lease
@@ -735,7 +767,7 @@ paths:
     post:
       operationId: consentLiveMediaSource
       summary: Record participant consent for one host-authorized live source
-      description: "Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants. Screen sharing remains the compatibility default for older entitlements."
+      description: "Requires the admitted session credential with live:publish. The source and policy version must match the immutable host-issued policy for this exact session. Consent is stored server-side and is required before that optional source appears in publisher LiveKit grants."
       security:
         - SessionCredential: []
       parameters:
@@ -926,11 +958,15 @@ components:
       enum: [screen_share, microphone, camera, system_audio]
     LiveMediaPolicy:
       type: object
-      description: Immutable host-issued source allowlist. Claims omitting this field resolve to screen_share only. Optional sources require a participant consent record bound to this session and policy version before they are granted to LiveKit.
+      description: Immutable host-issued source allowlist and live-viewing requirement. Camera and audio publication require a participant consent record bound to this session and policy version.
       additionalProperties: false
       required: [version, allowed_sources]
       properties:
         version: { type: integer, minimum: 1, maximum: 2147483647 }
+        required:
+          type: boolean
+          default: false
+          description: Live viewing must stay enabled throughout the recording. A proctor still needs an authorized viewer lease to receive media.
         allowed_sources:
           type: array
           minItems: 1
