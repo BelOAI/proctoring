@@ -269,9 +269,9 @@ jobs:
               exit 1
             fi
           done
-          chart_ref="oci://ghcr.io/${owner}/charts/proctoring:${VERSION}"
-          if helm show chart "$chart_ref" >/dev/null 2>&1; then
-            echo "Refusing to overwrite existing Helm chart ${chart_ref}" >&2
+          chart_ref="oci://ghcr.io/${owner}/charts/proctoring"
+          if helm show chart "$chart_ref" --version "$VERSION" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing Helm chart ${chart_ref}:${VERSION}" >&2
             exit 1
           fi
 
@@ -340,6 +340,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
+          PLATFORM_IMAGE_DIGEST: ${{ steps.platform_image.outputs.digest }}
           OWNER: ${{ steps.version.outputs.owner }}
         shell: bash
         run: |
@@ -348,11 +349,18 @@ jobs:
           [[ "$ANALYSIS_WORKER_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           chart_dir="$RUNNER_TEMP/proctoring-chart"
           cp -R deploy/chart "$chart_dir"
-          python3 scripts/pin-release-chart.py "$chart_dir" "$OWNER" "$IMAGE_DIGEST" "$ANALYSIS_WORKER_IMAGE_DIGEST" "${{ steps.platform_image.outputs.digest }}"
+          python3 scripts/pin-release-chart.py "$chart_dir" "$OWNER" "$IMAGE_DIGEST" "$ANALYSIS_WORKER_IMAGE_DIGEST" "$PLATFORM_IMAGE_DIGEST"
           CHART_DIR="$chart_dir" helm lint "$chart_dir"
           CHART_DIR="$chart_dir" helm package "$chart_dir" --version "$VERSION" --app-version "$VERSION" --destination dist
-          helm template proctoring "dist/proctoring-$VERSION.tgz" | grep -F "image: ghcr.io/${OWNER,,}/proctoring-server@$IMAGE_DIGEST"
-          helm template proctoring "dist/proctoring-$VERSION.tgz" --set analysisWorker.enabled=true | grep -F "image: ghcr.io/${OWNER,,}/proctoring-analysis-worker@$ANALYSIS_WORKER_IMAGE_DIGEST"
+          rendered_chart="$RUNNER_TEMP/proctoring-release-chart.yaml"
+          helm template proctoring "dist/proctoring-$VERSION.tgz" \
+            --set analysisWorker.enabled=true --set platformEntitlements.enabled=true > "$rendered_chart"
+          for image in \
+            "proctoring-server@$IMAGE_DIGEST" \
+            "proctoring-analysis-worker@$ANALYSIS_WORKER_IMAGE_DIGEST" \
+            "proctoring-platform-entitlements@$PLATFORM_IMAGE_DIGEST"; do
+            grep -F "image: \"ghcr.io/${OWNER,,}/$image\"" "$rendered_chart"
+          done
           if helm template proctoring "dist/proctoring-$VERSION.tgz" --set image.digest='' >/dev/null 2>&1; then
             echo "Packaged release chart accepted an empty image digest" >&2
             exit 1
@@ -376,6 +384,7 @@ jobs:
 
       - name: Verify anonymous pulls by immutable digest
         env:
+          VERSION: ${{ steps.version.outputs.version }}
           OWNER: ${{ steps.version.outputs.owner }}
           SERVER_DIGEST: ${{ steps.image.outputs.digest }}
           PLATFORM_DIGEST: ${{ steps.platform_image.outputs.digest }}
@@ -402,14 +411,13 @@ jobs:
           printf '{}\n' > "$anonymous_registry"
           chart_dir="$RUNNER_TEMP/anonymous-chart-pull"
           mkdir -p "$chart_dir"
-          oras --registry-config "$anonymous_registry" pull \
-            --output "$chart_dir" \
-            "ghcr.io/$owner/charts/proctoring@$CHART_DIGEST"
-          chart_archive=$(find "$chart_dir" -maxdepth 1 -type f -name 'proctoring-*.tgz' -print -quit)
-          test -n "$chart_archive" || {
-            echo "Anonymous OCI chart pull did not return a Helm chart archive" >&2
-            exit 1
-          }
+          chart_repo="ghcr.io/$owner/charts/proctoring"
+          chart_layer="$(oras manifest fetch --registry-config "$anonymous_registry" "$chart_repo@$CHART_DIGEST" \
+            | jq -er '.layers[] | select(.mediaType == "application/vnd.cncf.helm.chart.content.v1.tar+gzip") | .digest')"
+          [[ "$chart_layer" =~ ^sha256:[0-9a-f]{64}$ ]]
+          chart_archive="$chart_dir/proctoring-$VERSION.tgz"
+          oras blob fetch --registry-config "$anonymous_registry" --output "$chart_archive" "$chart_repo@$chart_layer"
+          cmp "dist/proctoring-$VERSION.tgz" "$chart_archive"
           helm show chart "$chart_archive" >/dev/null
 
       - uses: actions/download-artifact@v4
