@@ -18,3 +18,5 @@ desktop/src-tauri/tauri.updater.generated.json
 
 __pycache__/
 *.py[cod]
+*.tsbuildinfo
+.pytest_cache/
