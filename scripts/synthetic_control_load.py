@@ -37,6 +37,7 @@ from concurrent.futures import FIRST_COMPLETED, wait
 MAX_SESSIONS = 2_000
 MAX_WORKERS = 256
 MAX_BODY_BYTES = 16_384
+MAX_CHANGE_PAGE_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024
 MAX_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_FIXTURE_TOTAL_BYTES = 64 * 1024 * 1024
@@ -219,6 +220,8 @@ def http_json(
     body: dict[str, Any] | None,
     token: str | None,
     timeout: float,
+    *,
+    max_response_bytes: int = MAX_BODY_BYTES,
 ) -> tuple[int, bytes, float]:
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
     if data is not None and len(data) > MAX_BODY_BYTES:
@@ -232,7 +235,7 @@ def http_json(
     started = time.perf_counter()
     try:
         with HTTP_OPENER.open(request, timeout=timeout) as response:
-            response_body = response.read(MAX_BODY_BYTES + 1)
+            response_body = response.read(max_response_bytes + 1)
             return response.status, response_body, time.perf_counter() - started
     except urllib.error.HTTPError as error:
         try:
@@ -469,10 +472,14 @@ def request_with_retry(
     timeout: float,
     counters: Counters,
     retries: int,
+    *,
+    max_response_bytes: int = MAX_BODY_BYTES,
 ) -> tuple[int | None, bytes]:
     for attempt in range(retries + 1):
         try:
-            status, response_body, latency = http_json(url, method, body, token, timeout)
+            status, response_body, latency = http_json(
+                url, method, body, token, timeout, max_response_bytes=max_response_bytes
+            )
         except (TimeoutError, urllib.error.URLError, OSError) as error:
             counters.record(None, None, retry=attempt < retries)
             if attempt == retries:
@@ -559,9 +566,13 @@ def reconcile_outbox(
             args.timeout_seconds,
             counters,
             args.retries,
+            max_response_bytes=MAX_CHANGE_PAGE_BYTES,
         )
         if status != 200:
             add_failure(f"change feed returned HTTP {status}")
+            break
+        if len(body) > MAX_CHANGE_PAGE_BYTES:
+            add_failure("change feed response exceeded the page byte limit")
             break
         try:
             page = json.loads(body)
