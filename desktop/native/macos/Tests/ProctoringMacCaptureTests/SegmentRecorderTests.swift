@@ -373,14 +373,16 @@ final class SegmentRecorderTests: XCTestCase {
                                 continue
                             }
                             let timestamp = origin + timestampOffset
-                            try consume(CIVirtualCaptureInput(
-                                sourceID: sourceID,
-                                timestampNanoseconds: timestamp,
-                                sampleBuffer: try syntheticFrame(
-                                    timestampNs: timestamp,
-                                    frameIndex: window * Int(segmentDurationSeconds) * 30 + frameIndex
-                                ).nativeSampleBuffer
-                            ))
+                            try autoreleasepool {
+                                try consume(CIVirtualCaptureInput(
+                                    sourceID: sourceID,
+                                    timestampNanoseconds: timestamp,
+                                    sampleBuffer: try syntheticFrame(
+                                        timestampNs: timestamp,
+                                        frameIndex: window * Int(segmentDurationSeconds) * 30 + frameIndex
+                                    ).nativeSampleBuffer
+                                ))
+                            }
                         }
                     }
                 }

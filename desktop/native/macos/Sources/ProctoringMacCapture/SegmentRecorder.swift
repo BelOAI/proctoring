@@ -350,8 +350,10 @@ public final class SegmentRecorder {
 
         do {
             if active[sample.sourceID] == nil {
-                active[sample.sourceID] = try makeSegment(for: sample, windowIndex: windowIndex,
-                                                         fixtureVideoEncoderSpecification: fixtureVideoEncoderSpecification)
+                active[sample.sourceID] = try makeSegment(
+                    for: sample, windowIndex: windowIndex,
+                    fixtureVideoEncoderSpecification: fixtureVideoEncoderSpecification
+                )
             }
             guard let segment = active[sample.sourceID] else { return }
             if fixtureVideoEncoderSpecification != nil {
@@ -359,7 +361,7 @@ public final class SegmentRecorder {
                 while !segment.input.isReadyForMoreMediaData {
                     guard segment.writer.status == .writing else {
                         fail(sourceID: sample.sourceID,
-                             reason: segment.writer.error?.localizedDescription ?? "AVAssetWriter stopped before fixture input was ready")
+                             reason: writerFailure(segment.writer.error, stage: "waiting for input", windowIndex: windowIndex))
                         return
                     }
                     guard DispatchTime.now() < readinessDeadline else {
@@ -383,10 +385,12 @@ public final class SegmentRecorder {
             }
             let normalizedSample = try sampleBufferNormalizedToObjectOrigin(
                 sample.nativeSampleBuffer,
-                objectOriginNanoseconds: segment.firstTimestampNs
+                objectOriginNanoseconds: segment.firstTimestampNs,
+                presentationTimeScale: fixtureVideoEncoderSpecification != nil && mediaType(for: sample.source) == .video
+                    ? 30 : nil
             )
             guard segment.input.append(normalizedSample) else {
-                let reason = segment.writer.error?.localizedDescription ?? "AVAssetWriter rejected a sample"
+                let reason = writerFailure(segment.writer.error, stage: "appending a sample", windowIndex: windowIndex)
                 fail(sourceID: sample.sourceID, reason: reason)
                 return
             }
@@ -478,8 +482,9 @@ public final class SegmentRecorder {
         silenceCoverage[sourceID] = coverage
     }
 
-    private func makeSegment(for sample: CaptureSample, windowIndex: UInt64,
-                             fixtureVideoEncoderSpecification: [String: Bool]?) throws -> ActiveSegment {
+    private func makeSegment(
+        for sample: CaptureSample, windowIndex: UInt64, fixtureVideoEncoderSpecification: [String: Bool]?
+    ) throws -> ActiveSegment {
         let sourceID = sample.sourceID
         let originalPresentation = CMSampleBufferGetPresentationTimeStamp(sample.nativeSampleBuffer)
         guard originalPresentation.isValid && originalPresentation.isNumeric else {
@@ -537,6 +542,9 @@ public final class SegmentRecorder {
         let input = AVAssetWriterInput(mediaType: mediaType,
                                        outputSettings: settings,
                                        sourceFormatHint: formatHint)
+        if mediaType == .video, fixtureVideoEncoderSpecification != nil {
+            input.mediaTimeScale = 30
+        }
         input.expectsMediaDataInRealTime = fixtureVideoEncoderSpecification == nil
         guard writer.canAdd(input) else {
             throw SegmentRecorderError.writer("AVAssetWriter cannot add the \(sample.source.rawValue) input")
@@ -549,7 +557,7 @@ public final class SegmentRecorder {
         // mutating the output file.
         try writeRecoverySidecar(recovery, to: recoveryURL)
         guard writer.startWriting() else {
-            throw SegmentRecorderError.writer(writer.error?.localizedDescription ?? "AVAssetWriter failed to start")
+            throw SegmentRecorderError.writer(writerFailure(writer.error, stage: "starting", windowIndex: windowIndex))
         }
         // Every object starts at presentation time zero. Its sidecar keeps the
         // session-relative interval for synchronized playback.
@@ -630,7 +638,7 @@ public final class SegmentRecorder {
               FileManager.default.fileExists(atPath: segment.temporaryURL.path) else {
             eventHandler(.sourceFailure(
                 sourceID: sourceID,
-                reason: segment.writer.error?.localizedDescription ?? "AVAssetWriter did not produce a complete MP4",
+                reason: writerFailure(segment.writer.error, stage: "finishing", windowIndex: segment.windowIndex),
                 preservedTemporaryFile: segment.temporaryURL
             ))
             return
@@ -820,7 +828,9 @@ func unreportedCoverageGapRange(
 
 /// AVAssetWriter receives object-local timestamps. Capture keeps original
 /// monotonic timestamps for coverage and recovery metadata.
-private func sampleBufferNormalizedToObjectOrigin(_ sampleBuffer: CMSampleBuffer, objectOriginNanoseconds: UInt64) throws -> CMSampleBuffer {
+private func sampleBufferNormalizedToObjectOrigin(
+    _ sampleBuffer: CMSampleBuffer, objectOriginNanoseconds: UInt64, presentationTimeScale: CMTimeScale?
+) throws -> CMSampleBuffer {
     var needed: CMItemCount = 0
     var status = CMSampleBufferGetSampleTimingInfoArray(
         sampleBuffer,
@@ -846,7 +856,12 @@ private func sampleBufferNormalizedToObjectOrigin(_ sampleBuffer: CMSampleBuffer
     let origin = CMTime(value: Int64(objectOriginNanoseconds), timescale: 1_000_000_000)
     for index in timings.indices {
         if timings[index].presentationTimeStamp.isValid && timings[index].presentationTimeStamp.isNumeric {
-            timings[index].presentationTimeStamp = CMTimeSubtract(timings[index].presentationTimeStamp, origin)
+            let relativeTime = CMTimeSubtract(timings[index].presentationTimeStamp, origin)
+            // The synthetic 30 fps source is measured in integer nanoseconds.
+            // Snap to exact frame ticks even when an interrupted window starts late.
+            timings[index].presentationTimeStamp = presentationTimeScale.map {
+                CMTimeConvertScale(relativeTime, timescale: $0, method: .roundHalfAwayFromZero)
+            } ?? relativeTime
         }
         if timings[index].decodeTimeStamp.isValid && timings[index].decodeTimeStamp.isNumeric {
             timings[index].decodeTimeStamp = CMTimeSubtract(timings[index].decodeTimeStamp, origin)
@@ -866,6 +881,14 @@ private func sampleBufferNormalizedToObjectOrigin(_ sampleBuffer: CMSampleBuffer
         throw SegmentRecorderError.writer("could not normalize sample timestamps")
     }
     return copy
+}
+
+private func writerFailure(_ error: Error?, stage: String, windowIndex: UInt64) -> String {
+    let context = "AVAssetWriter failed while \(stage) window \(windowIndex)"
+    guard let error = error as NSError? else { return context }
+    let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    let underlying = cause.map { "; underlying \($0.domain) \($0.code)" } ?? ""
+    return "\(context): \(error.localizedDescription) (\(error.domain) \(error.code)\(underlying))"
 }
 
 private func writeRecoverySidecar(_ sidecar: SegmentRecoverySidecar, to destination: URL) throws {
