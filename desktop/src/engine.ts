@@ -1,3 +1,4 @@
+import type { NativeReason } from "./i18n";
 import { invoke } from "@tauri-apps/api/core";
 
 export type CaptureAvailability = {
@@ -21,58 +22,78 @@ export type DesktopStatus = {
   confirmedEvidenceUploads: number;
 };
 
-export type LocalSession = { id: string; status: string; createdAt: number; recordingDeadline: number; uploadDeadline: number; pendingSegments: number; confirmedSegments: number; waitingRetrySegments: number; interruptedSegments: number; lastUploadError: string | null };
+export type LocalSession = { id: string; status: string; createdAt: number; recordingDeadline: number; uploadDeadline: number; pendingSegments: number; confirmedSegments: number; waitingRetrySegments: number; interruptedSegments: number; lastUploadError: string | null; lastUploadReason?: NativeReason | null; submissionRequested: boolean };
 export type AuthorizationStatus = {
   state: "signed_out" | "authorizing" | "processing" | "admitted" | "completed" | "error" | "unavailable";
   message: string;
+  reason?: NativeReason | null;
   sessionId: string | null;
+  expiresAt?: number | null;
+  browserReady?: boolean;
+  retryAdmission?: boolean;
+  savedSessionId?: string;
 };
-export type SessionSyncReport = {
-  acknowledgedEvents: number | null;
-  confirmedSegments: number;
-  failedSegments: number;
+export type UploadStatus = {
+  sessionId: string;
+  pendingBytes: number;
+  confirmedBytes: number;
+  transferredBytes: number;
+  bytesPerSecond: number;
+  activeSegments: number;
+  sendingSegments: number;
+  nextRetryAt: number | null;
+  submissionRequested: boolean;
+  submissionLocked: boolean;
+  submissionError: string | null; submissionErrorReason?: NativeReason | null;
 };
+export type RecordingPreviewFrame =
+  | { kind: "video"; sourceId: string; image: string }
+  | { kind: "audio"; sourceId: string; level: number };
 export type CaptureSource = { id: string; label: string; kind: "display" | "camera" | "microphone" | "systemAudio" };
 export type MacCaptureStatus = {
   state: string; sessionId: string | null; originNanoseconds: number | null;
+  recordingId: string | null; sourceIds: string[];
   lastError: string | null; importedSegments: number; coverageRecords: number;
 };
-export type LinuxAudioDevice = { id: string; label: string };
+export type LinuxAudioDevice = { id: string; label: string; role: "microphone" | "systemAudio" | null; defaultMonitor?: boolean };
 export type LinuxAudioSelection = { deviceId: string; role: "microphone" | "systemAudio" };
 export type LinuxCameraDevice = { id: string; label: string };
 export type LinuxCaptureStatus = {
   state: string; portalConsent: string; displayStreams: Array<{ sourceId: string; nodeId: number; position: [number, number] | null; size: [number, number] | null }>;
-  activeAudio: Array<{ deviceId: string; label: string; role: string; droppedCallbacks: number }>;
-  cameraCapture: string; evidencePipeline: string; recordingReady: boolean; blockers: string[];
+  activeAudio: Array<{ sourceId: string; deviceId: string; label: string; role: string; droppedCallbacks: number }>;
+  cameras: Array<{ id: string; sourceId: string }>;
+  cameraCapture: string; cameraDeviceId: string | null; evidencePipeline: string; recordingReady: boolean; blockers: string[];
 };
-export type LinuxRecorderStatus = { state: string; muxer: string; sessionId: string | null; finalizedSegments: number; coverageRecords: number; lastError: string | null };
-export type LivePublisherStatus = {
-  state: string; sessionId: string | null; leaseId: string | null; expiresAt: number | null;
-  tokenExpiresAt: number | null; livekitUrl: string | null; room: string | null;
-  mediaTransport: string; message: string;
+export type LinuxRecorderStatus = { state: string; recordingId: string | null; muxer: string; sessionId: string | null; finalizedSegments: number; coverageRecords: number; lastError: string | null };
+export type LiveMediaSource = "screen_share" | "camera" | "microphone" | "system_audio";
+export type RecordingPolicy = {
+  sessionId: string;
+  version: number;
+  required: boolean;
+  canPublish: boolean;
+  allowedSources: LiveMediaSource[];
 };
-export type LinuxLivePublisherStatus = {
-  state: string; sessionId: string | null; leaseId: string | null; room: string | null;
-  expiresAt: number | null; transport: string; source: string; message: string;
-  publishedFrames: number; droppedFrames: number; publishedAudioFrames: number; droppedAudioChunks: number;
-  publishedCameraFrames: number; droppedCameraFrames: number;
-  publishedSystemAudioFrames: number; droppedSystemAudioChunks: number;
+export type PolicyStatus = { policy: RecordingPolicy; online: boolean };
+export type ReviewerLiveStatus = {
+  state: "idle" | "disabled" | "waiting" | "starting" | "publishing" | "stopping" | "releasing" | "failed";
+  recordingId: string | null;
+  required: boolean | null;
+  sessionRequired: boolean;
+  canPublish: boolean;
+  message: string;
+  reason?: NativeReason | null;
+  tracks: { id: string; kind: LiveMediaSource; number: number }[];
 };
-export type WindowsLivePublisherStatus = {
-  state: string; sessionId: string | null; leaseId: string | null; room: string | null;
-  expiresAt: number | null; transport: string; source: string; message: string;
-  publishedFrames: number; droppedFrames: number; publishedAudioFrames: number;
-  droppedAudioChunks: number; publishedCameraFrames: number; droppedCameraFrames: number;
-  publishedSystemAudioFrames: number; droppedSystemAudioChunks: number;
-  leaseRelease: string;
-};
-export type MacLivePublisherStatus = LinuxLivePublisherStatus;
 export type WindowsCaptureDevices = {
   displays: Array<{ id: string; width: number; height: number }>;
   cameras: Array<{ id: string; label: string }>;
+  microphones: Array<{ id: string; label: string }>;
 };
 export type WindowsRecordingStatus = {
-  state: string; sessionId: string | null; elapsedMs: number; finalizedSegments: number;
+  state: string; sessionId: string | null; recordingId: string | null; elapsedMs: number; finalizedSegments: number;
+  cameras: Array<{ id: string; label: string; sourceId: string }>;
+  microphones: Array<{ id: string; label: string; sourceId: string }>;
+  displayIds: string[]; cameraDeviceId: string | null; microphoneCaptured: boolean;
   displayFrames: number; cameraFrames: number; audioChunks: number; coverageRecords: number; systemAudioCaptured: boolean;
   unavailableSources: number; droppedPackets: number; lastError: string | null;
 };
@@ -96,46 +117,54 @@ export type EngineEvent = {
 export const engine = {
   status: () => invoke<DesktopStatus>("desktop_status"),
   checkUpdateSafety: () => invoke<void>("check_update_safety"),
+  recordingPreview: (recordingId: string) =>
+    invoke<RecordingPreviewFrame[]>("read_recording_preview", { recordingId }),
+  closeWindow: (allowPending: boolean) => invoke<void>("close_participant_window", { allowPending }),
   sessions: () => invoke<LocalSession[]>("local_sessions"),
   createDraft: () => invoke<LocalSession>("create_local_session"),
   pendingEvents: (limit = 100) => invoke<EngineEvent[]>("pending_events", { limit }),
   authorizationStatus: () => invoke<AuthorizationStatus>("authorization_status"),
-  beginAuthorization: (tourId: string) => invoke<AuthorizationStatus>("begin_authorization", { tourId }),
-  syncSession: (sessionId: string) =>
-    invoke<SessionSyncReport>("sync_session", { sessionId }),
-  finalizeSession: (sessionId: string) =>
-    invoke<SessionCompletionReport>("finalize_session", { sessionId }),
+  beginAuthorization: () => invoke<AuthorizationStatus>("begin_authorization"),
+  cancelAuthorization: () => invoke<AuthorizationStatus>("cancel_authorization"),
+  reopenAuthorization: () => invoke<void>("reopen_authorization"),
+  retryAdmission: () => invoke<AuthorizationStatus>("retry_admission"),
+  restoreSavedAuthorization: (sessionId: string) => invoke<AuthorizationStatus>("restore_saved_authorization", { sessionId }),
+  uploadStatus: (sessionId: string) => invoke<UploadStatus>("upload_status", { sessionId }),
+  retryUploads: (sessionId: string) => invoke<void>("retry_uploads", { sessionId }),
+  setSubmissionRequested: (sessionId: string, requested: boolean) =>
+    invoke<void>("set_submission_requested", { sessionId, requested }),
+  cleanupSessionFiles: (sessionId: string) =>
+    invoke<SessionCompletionReport>("cleanup_session_files", { sessionId }),
   macCaptureDevices: () => invoke<CaptureSource[]>("mac_capture_devices"),
   macCaptureStatus: () => invoke<MacCaptureStatus>("mac_capture_status"),
-  macCaptureStart: (sessionId: string, sourceIds: string[]) =>
-    invoke<MacCaptureStatus>("mac_capture_start", { sessionId, sourceIds }),
-  macCaptureStop: () => invoke<MacCaptureStatus>("mac_capture_stop"),
+  macCaptureStart: (sessionId: string, sourceIds: string[], reviewerLive: boolean, expectedPolicy: RecordingPolicy) =>
+    invoke<MacCaptureStatus>("mac_capture_start", { sessionId, sourceIds, captureAll: true, reviewerLive, expectedPolicy }),
+  macCaptureStop: (recordingId: string) => invoke<MacCaptureStatus>("mac_capture_stop", { recordingId }),
+  demoDevices: () => invoke<CaptureSource[]>("demo_devices"),
+  demoRecordingStatus: () => invoke<MacCaptureStatus>("demo_recording_status"),
+  demoStartRecording: (sessionId: string, sourceIds: string[], reviewerLive: boolean, expectedPolicy: RecordingPolicy) =>
+    invoke<MacCaptureStatus>("demo_start_recording", { sessionId, sourceIds, reviewerLive, expectedPolicy }),
+  demoStopRecording: (recordingId: string) => invoke<MacCaptureStatus>("demo_stop_recording", { recordingId }),
   linuxAudioDevices: () => invoke<LinuxAudioDevice[]>("linux_audio_devices"),
   linuxCameraDevices: () => invoke<LinuxCameraDevice[]>("linux_camera_devices"),
   linuxCaptureStatus: () => invoke<LinuxCaptureStatus>("linux_capture_status"),
   linuxEndRawCapture: () => invoke<LinuxCaptureStatus>("linux_end_raw_capture"),
   linuxRecorderStatus: () => invoke<LinuxRecorderStatus>("linux_recording_status"),
-  linuxStartRecording: (sessionId: string, audioSources: LinuxAudioSelection[], cameraDeviceId: string) =>
-    invoke<LinuxCaptureStatus>("linux_start_recording", { sessionId, audioSources, cameraDeviceId }),
-  linuxStopRecording: () => invoke<LinuxRecorderStatus>("linux_stop_recording"),
-  livePublisherStatus: () => invoke<LivePublisherStatus>("live_publisher_status"),
-  livePublisherStart: (sessionId: string) => invoke<LivePublisherStatus>("live_publisher_start", { sessionId }),
-  livePublisherRenew: () => invoke<LivePublisherStatus>("live_publisher_renew"),
-  livePublisherStop: () => invoke<LivePublisherStatus>("live_publisher_stop"),
-  linuxLivePublisherStatus: () => invoke<LinuxLivePublisherStatus>("linux_live_publisher_status"),
-  linuxLivePublisherStart: (sessionId: string, publishMicrophone = false, publishCamera = false, publishSystemAudio = false) => invoke<LinuxLivePublisherStatus>("linux_live_publisher_start", { sessionId, publishMicrophone, publishCamera, publishSystemAudio }),
-  linuxLivePublisherStop: () => invoke<LinuxLivePublisherStatus>("linux_live_publisher_stop"),
-  windowsLivePublisherStatus: () => invoke<WindowsLivePublisherStatus>("windows_live_publisher_status"),
-  windowsLivePublisherStart: (sessionId: string, sourceId: string, publishMicrophone: boolean, publishCamera = false, publishSystemAudio = false) => invoke<WindowsLivePublisherStatus>("windows_live_publisher_start", { sessionId, sourceId, publishMicrophone, publishCamera, publishSystemAudio }),
-  windowsLivePublisherStop: () => invoke<WindowsLivePublisherStatus>("windows_live_publisher_stop"),
-  macLivePublisherStatus: () => invoke<MacLivePublisherStatus>("mac_live_publisher_status"),
-  macLivePublisherStart: (sessionId: string, publishMicrophone = false, publishCamera = false, publishSystemAudio = false) => invoke<MacLivePublisherStatus>("mac_live_publisher_start", { sessionId, publishMicrophone, publishCamera, publishSystemAudio }),
-  macLivePublisherStop: () => invoke<MacLivePublisherStatus>("mac_live_publisher_stop"),
+  linuxStartRecording: (sessionId: string, audioSources: LinuxAudioSelection[], cameraDeviceIds: string[], reviewerLive: boolean, expectedPolicy: RecordingPolicy) =>
+    invoke<LinuxCaptureStatus>("linux_start_recording", { sessionId, audioSources, cameraDeviceIds, reviewerLive, expectedPolicy }),
+  linuxStopRecording: (recordingId: string) => invoke<LinuxRecorderStatus>("linux_stop_recording", { recordingId }),
+  recordingPolicy: (sessionId: string) => invoke<PolicyStatus>("recording_policy", { sessionId }),
+  reviewerLiveStatus: () => invoke<ReviewerLiveStatus>("reviewer_live_status"),
+  setReviewerLive: (recordingId: string, enabled: boolean) =>
+    invoke<ReviewerLiveStatus>("set_reviewer_live", { recordingId, enabled }),
   windowsCaptureDevices: () => invoke<WindowsCaptureDevices>("windows_capture_devices"),
   windowsRecordingStatus: () => invoke<WindowsRecordingStatus>("windows_recording_status"),
-  windowsRecordingStart: (sessionId: string, displayIds: string[], cameraDeviceId: string, systemAudio: boolean, microphone: boolean) =>
-    invoke<WindowsRecordingStatus>("windows_recording_start", { sessionId, displayIds, cameraDeviceId, systemAudio, microphone }),
-  windowsRecordingStop: () => invoke<WindowsRecordingStatus>("windows_recording_stop"),
+  windowsRecordingStart: (sessionId: string, displayIds: string[], cameraDeviceIds: string[], microphoneDeviceIds: string[], systemAudio: boolean, reviewerLive: boolean, expectedPolicy: RecordingPolicy) =>
+    invoke<WindowsRecordingStatus>("windows_recording_start", {
+      sessionId, displayIds, cameraDeviceIds, microphoneDeviceIds, systemAudio, captureAll: true, reviewerLive, expectedPolicy,
+      cameraDeviceId: cameraDeviceIds[0], microphone: microphoneDeviceIds.length > 0,
+    }),
+  windowsRecordingStop: (recordingId: string) => invoke<WindowsRecordingStatus>("windows_recording_stop", { recordingId }),
   windowsGazeCalibrationStatus: () => invoke<WindowsGazeCalibrationStatus>("windows_gaze_calibration_status"),
   windowsGazeCalibrationStart: (sessionId: string, displayId: string) =>
     invoke<WindowsGazeCalibrationStatus>("windows_gaze_calibration_start", { sessionId, displayId }),

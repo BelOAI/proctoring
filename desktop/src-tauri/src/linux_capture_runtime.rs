@@ -25,7 +25,7 @@ const RECOVERY_CHECKPOINT_INTERVAL_NS: u64 = 1_000_000_000;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECOVERY_MEDIA_BYTES: usize = proctoring_contracts::fmp4::MAX_OBJECT_BYTES;
 const MAX_DIMENSION: u32 = 8_192;
-const MAX_ENCODERS: usize = 8;
+const MAX_ENCODERS: usize = 32;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +33,7 @@ pub struct LinuxRecorderStatus {
     pub state: String,
     pub muxer: String,
     pub session_id: Option<String>,
+    pub recording_id: Option<String>,
     pub finalized_segments: u64,
     pub coverage_records: u64,
     pub last_error: Option<String>,
@@ -44,6 +45,7 @@ impl Default for LinuxRecorderStatus {
             state: "idle".into(),
             muxer: "unavailable".into(),
             session_id: None,
+            recording_id: None,
             finalized_segments: 0,
             coverage_records: 0,
             last_error: None,
@@ -164,6 +166,7 @@ impl LinuxEvidenceRecorder {
             state: "recording".into(),
             muxer: "libavcodec-libavformat-fmp4-v1".into(),
             session_id: Some(session_id.to_string()),
+            recording_id: Some(Uuid::new_v4().to_string()),
             finalized_segments: existing_segments.len() as u64,
             ..LinuxRecorderStatus::default()
         };
@@ -2708,12 +2711,17 @@ fn raw_pixel_format(format: &str, width: u32) -> Option<(&'static str, usize)> {
     }
 }
 
-fn audio_source_id(device_id: &str, role: AudioRole) -> String {
+pub(super) fn audio_source_id(device_id: &str, role: AudioRole) -> String {
     let role = match role {
         AudioRole::Microphone => "microphone",
         AudioRole::SystemAudio => "systemAudio",
     };
-    format!("audio:{role}:{device_id}")
+    let source_id = format!("audio:{role}:{device_id}");
+    if source_id.len() > 128 {
+        crate::capture::device_source_id(&format!("audio:{role}"), device_id)
+    } else {
+        source_id
+    }
 }
 
 fn unix_seconds() -> Result<i64, String> {

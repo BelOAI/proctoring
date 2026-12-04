@@ -4495,6 +4495,7 @@ dependencies = [
  "base64 0.22.1",
  "ffmpeg-next",
  "hex",
+ "image",
  "keyring",
  "livekit",
  "md-5",

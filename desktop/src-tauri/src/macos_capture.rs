@@ -102,6 +102,32 @@ mod ffi {
     // UTF-8, malloc-owned by the shim, and released with
     // `proctoring_macos_capture_free_string`.
     unsafe extern "C" {
+        pub fn proctoring_macos_capture_set_reviewer_feed(
+            handle: *mut c_void,
+            context: *const c_void,
+            subscribed: unsafe extern "C" fn(*const c_void, *const c_char) -> bool,
+            video: unsafe extern "C" fn(
+                *const c_void,
+                *const c_char,
+                u32,
+                u32,
+                u32,
+                *const u8,
+                usize,
+            ),
+            audio: unsafe extern "C" fn(
+                *const c_void,
+                *const c_char,
+                u64,
+                u32,
+                u16,
+                u16,
+                u32,
+                bool,
+                *const u8,
+                usize,
+            ),
+        );
         pub fn proctoring_macos_process_snapshot(
             result_json: *mut *mut c_char,
             error_message: *mut *mut c_char,
@@ -129,6 +155,18 @@ mod ffi {
             timeout_ms: u32,
             event_json: *mut *mut c_char,
             error_message: *mut *mut c_char,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_preview(
+            handle: *mut c_void,
+            source_id: *const c_char,
+            width: *mut u32,
+            height: *mut u32,
+            pixels: *mut *mut u8,
+            pixel_count: *mut usize,
+        ) -> c_int;
+        pub fn proctoring_macos_capture_select_live_display(
+            handle: *mut c_void,
+            source_id: *const c_char,
         ) -> c_int;
         pub fn proctoring_macos_capture_set_live_frames(
             handle: *mut c_void,
@@ -250,6 +288,7 @@ mod ffi {
 #[cfg(target_os = "macos")]
 pub struct MacCaptureEngine {
     handle: NonNull<c_void>,
+    reviewer_feed: Option<Box<ReviewerFeed>>,
     stopped: bool,
 }
 
@@ -384,8 +423,36 @@ impl MacCaptureEngine {
         }
         Ok(Self {
             handle: NonNull::new(handle).ok_or(MacCaptureError::NullHandle)?,
+            reviewer_feed: None,
             stopped: false,
         })
+    }
+
+    pub(crate) fn set_reviewer_feed(
+        &mut self,
+        live: crate::reviewer_live::ReviewerLive,
+        recording_id: String,
+    ) {
+        let feed = Box::new(ReviewerFeed { live, recording_id });
+        let context = (&*feed as *const ReviewerFeed).cast();
+        // Swift stops its consumer before destroy returns, so the boxed context
+        // stays valid through all callbacks.
+        unsafe {
+            ffi::proctoring_macos_capture_set_reviewer_feed(
+                self.handle.as_ptr(),
+                context,
+                reviewer_subscribed,
+                reviewer_video,
+                reviewer_audio,
+            );
+        }
+        self.reviewer_feed = Some(feed);
+    }
+
+    pub(crate) fn stop_reviewer_feed(&self) {
+        if let Some(feed) = self.reviewer_feed.as_ref() {
+            feed.live.stop_capture(&feed.recording_id);
+        }
     }
 
     pub fn start(&mut self, source_ids: &[String]) -> Result<(), MacCaptureError> {
@@ -425,6 +492,70 @@ impl MacCaptureEngine {
             }
             0 => Ok(None),
             _ => Err(native_error(error, "capture event polling failed")),
+        }
+    }
+
+    pub fn preview(
+        &mut self,
+        source_id: &str,
+    ) -> Result<Option<crate::recording_preview::Sample>, MacCaptureError> {
+        let source_id = CString::new(source_id)?;
+        let (mut width, mut height, mut count) = (0, 0, 0);
+        let mut pixels = ptr::null_mut();
+        // The Swift bridge returns a malloc-owned, bounded RGB image.
+        let result = unsafe {
+            ffi::proctoring_macos_capture_preview(
+                self.handle.as_ptr(),
+                source_id.as_ptr(),
+                &mut width,
+                &mut height,
+                &mut pixels,
+                &mut count,
+            )
+        };
+        use crate::recording_preview::{Sample, Thumbnail};
+        if result == 2 && width <= 10_000 {
+            return Ok(Some(Sample::Audio(width as f32 / 10_000.0)));
+        }
+        if result == 0 {
+            return Ok(None);
+        }
+        if result != 1
+            || pixels.is_null()
+            || !(1..=640).contains(&width)
+            || !(1..=640).contains(&height)
+            || count != (width * height * 3) as usize
+        {
+            if !pixels.is_null() {
+                unsafe { ffi::proctoring_macos_capture_free_live_pixels(pixels) };
+            }
+            return Err(MacCaptureError::Native(
+                "Invalid video preview frame.".into(),
+            ));
+        }
+        let rgb = unsafe { std::slice::from_raw_parts(pixels, count) }.to_vec();
+        unsafe { ffi::proctoring_macos_capture_free_live_pixels(pixels) };
+        Ok(Some(Sample::Video(std::sync::Arc::new(Thumbnail {
+            width,
+            height,
+            rgb,
+        }))))
+    }
+
+    pub fn select_live_display(&mut self, source_id: &str) -> Result<(), MacCaptureError> {
+        let source_id = CString::new(source_id)?;
+        let status = unsafe {
+            ffi::proctoring_macos_capture_select_live_display(
+                self.handle.as_ptr(),
+                source_id.as_ptr(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(MacCaptureError::Native(
+                "Could not select the live display.".into(),
+            ))
         }
     }
 
@@ -868,6 +999,92 @@ impl MacCaptureEngine {
         self.stopped = true;
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+struct ReviewerFeed {
+    live: crate::reviewer_live::ReviewerLive,
+    recording_id: String,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn reviewer_subscribed(context: *const c_void, source: *const c_char) -> bool {
+    let feed = unsafe { &*context.cast::<ReviewerFeed>() };
+    let Ok(source) = unsafe { CStr::from_ptr(source) }.to_str() else {
+        return false;
+    };
+    feed.live.subscribed(&feed.recording_id, source)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn reviewer_video(
+    context: *const c_void,
+    source: *const c_char,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: *const u8,
+    size: usize,
+) {
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return;
+    }
+    // Swift supplies live pointers for this synchronous callback.
+    let feed = unsafe { &*context.cast::<ReviewerFeed>() };
+    let Ok(source) = unsafe { CStr::from_ptr(source) }.to_str() else {
+        return;
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, size) };
+    feed.live.video(
+        &feed.recording_id,
+        source,
+        crate::recording_preview::VideoView {
+            width,
+            height,
+            stride: stride as usize,
+            format: "BGRA",
+            pixels,
+        },
+    );
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn reviewer_audio(
+    context: *const c_void,
+    source: *const c_char,
+    timestamp: u64,
+    rate: u32,
+    channels: u16,
+    bits: u16,
+    align: u32,
+    floating: bool,
+    bytes: *const u8,
+    size: usize,
+) {
+    use proctoring_client_core::live_audio::PcmSampleFormat;
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return;
+    }
+    let feed = unsafe { &*context.cast::<ReviewerFeed>() };
+    let Ok(source) = unsafe { CStr::from_ptr(source) }.to_str() else {
+        return;
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, size) };
+    feed.live.audio(
+        &feed.recording_id,
+        source,
+        timestamp,
+        rate,
+        channels,
+        bits,
+        if floating {
+            PcmSampleFormat::Float
+        } else {
+            PcmSampleFormat::Integer
+        },
+        align,
+        bytes,
+    );
 }
 
 #[cfg(target_os = "macos")]

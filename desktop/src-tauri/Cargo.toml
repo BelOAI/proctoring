@@ -41,6 +41,7 @@ required-features = ["ci-virtual-capture"]
 proctoring-client-core = { path = "../../crates/client-core" }
 proctoring-contracts = { path = "../../crates/contracts" }
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 hex = "0.4"
 md-5 = "0.10"
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

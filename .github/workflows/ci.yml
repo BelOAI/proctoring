@@ -175,6 +175,11 @@ jobs:
       - name: Build frontend
         working-directory: desktop
         run: npm run build
+      - name: Test participant workflows in Chromium
+        working-directory: desktop
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:ui
       - name: Check native formatting
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
       - name: Compile native shell

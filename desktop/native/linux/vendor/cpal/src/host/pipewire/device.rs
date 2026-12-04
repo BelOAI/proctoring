@@ -220,6 +220,13 @@ impl DeviceTrait for Device {
             .direction(self.direction)
             .device_type(self.device_type())
             .interface_type(self.interface_type);
+        let input_kind = match (self.class, self.role) {
+            (Class::Node, Role::Source | Role::Duplex) => "PipeWire input: source",
+            (Class::Node, Role::Sink) => "PipeWire input: monitor",
+            (Class::DefaultSink, _) => "PipeWire input: default monitor",
+            _ => "PipeWire input: other",
+        };
+        builder = builder.add_extended_line(input_kind);
         if let Some(address) = self.address.as_ref() {
             builder = builder.address(address);
         }

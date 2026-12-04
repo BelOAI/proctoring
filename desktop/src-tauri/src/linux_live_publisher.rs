@@ -47,7 +47,12 @@ const MAX_WIDTH: u32 = 1280;
 const MAX_HEIGHT: u32 = 720;
 
 #[derive(Default)]
-pub struct LinuxLivePublisherState(Mutex<Option<PublisherTask>>, AtomicBool, AtomicU64);
+pub struct LinuxLivePublisherState(
+    Mutex<Option<PublisherTask>>,
+    AtomicBool,
+    AtomicU64,
+    Mutex<Option<LinuxLivePublisherStatus>>,
+);
 
 struct StartReservation<'a> {
     active: &'a AtomicBool,
@@ -100,6 +105,7 @@ pub struct LinuxLivePublisherStatus {
     pub expires_at: Option<i64>,
     pub transport: &'static str,
     pub source: &'static str,
+    pub display_id: Option<String>,
     pub message: String,
     pub published_frames: u64,
     pub dropped_frames: u64,
@@ -121,6 +127,7 @@ impl LinuxLivePublisherStatus {
             expires_at: None,
             transport: "livekit-rust",
             source: "linux-display-only",
+            display_id: None,
             message: "Live display is off. No camera or audio is published.".into(),
             published_frames: 0,
             dropped_frames: 0,
@@ -146,7 +153,7 @@ pub fn linux_live_publisher_status(
         Some(task) => task
             .status
             .lock()
-            .map(|status| status.clone())
+            .map(|status| visible_status(&status))
             .map_err(|_| "Linux live publisher status is unavailable.".into()),
         None if state.1.load(Ordering::Acquire) => {
             let mut status = LinuxLivePublisherStatus::idle();
@@ -154,7 +161,7 @@ pub fn linux_live_publisher_status(
             status.message = "Acquiring an authorized display publisher lease.".into();
             Ok(status)
         }
-        None => Ok(LinuxLivePublisherStatus::idle()),
+        None => Ok(terminal_status(&state.3)),
     }
 }
 
@@ -162,11 +169,20 @@ pub fn linux_live_publisher_status(
 pub async fn linux_live_publisher_start(
     state: State<'_, LinuxLivePublisherState>,
     capture: State<'_, LinuxCaptureState>,
+    reviewer: State<'_, crate::reviewer_live::ReviewerLive>,
     session_id: String,
+    recording_id: String,
+    source_id: String,
     publish_microphone: Option<bool>,
     publish_camera: Option<bool>,
     publish_system_audio: Option<bool>,
 ) -> Result<LinuxLivePublisherStatus, String> {
+    if reviewer.is_managed(&recording_id) {
+        return Err("Use the current recording’s live viewing control.".into());
+    }
+    if terminal_status(&state.3).state == "release_unconfirmed" {
+        return Err("Wait for the previous sharing lease to end before sharing again.".into());
+    }
     let publish_microphone = publish_microphone.unwrap_or(false);
     let publish_camera = publish_camera.unwrap_or(false);
     let publish_system_audio = publish_system_audio.unwrap_or(false);
@@ -178,6 +194,13 @@ pub async fn linux_live_publisher_start(
             .0
             .lock()
             .map_err(|_| "Linux live publisher state is unavailable.")?;
+        if task_state
+            .as_ref()
+            .and_then(|task| task.status.lock().ok())
+            .is_some_and(|status| visible_status(&status).state == "release_unconfirmed")
+        {
+            return Err("Wait for the previous sharing lease to end before sharing again.".into());
+        }
         let reaped = match reap_finished_task(&mut task_state) {
             Ok(reaped) => reaped,
             Err(error) => {
@@ -280,26 +303,31 @@ pub async fn linux_live_publisher_start(
     }
     // Acquire authorization before consuming the one-use receiver. A failed
     // viewer/entitlement check therefore does not disable a later retry.
-    let frames = match linux_capture::take_live_frame_receiver(&capture, session_id) {
+    let frames = match linux_capture::take_live_frame_receiver(
+        &capture,
+        session_id,
+        &recording_id,
+        &source_id,
+    ) {
         Ok(frames) => frames,
         Err(error) => return Err(error),
     };
     let audio = if publish_microphone {
-        Some(linux_capture::take_live_audio_receiver(&capture, session_id, AudioRole::Microphone).map_err(|error| {
+        Some(linux_capture::take_live_audio_receiver(&capture, session_id, &recording_id, AudioRole::Microphone).map_err(|error| {
             format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
         })?)
     } else {
         None
     };
     let system_audio = if publish_system_audio {
-        Some(linux_capture::take_live_audio_receiver(&capture, session_id, AudioRole::SystemAudio).map_err(|error| {
+        Some(linux_capture::take_live_audio_receiver(&capture, session_id, &recording_id, AudioRole::SystemAudio).map_err(|error| {
             format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
         })?)
     } else {
         None
     };
     let camera = if publish_camera {
-        Some(linux_capture::take_live_camera_receiver(&capture, session_id).map_err(|error| {
+        Some(linux_capture::take_live_camera_receiver(&capture, session_id, &recording_id).map_err(|error| {
             format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
         })?)
     } else {
@@ -313,6 +341,7 @@ pub async fn linux_live_publisher_start(
         expires_at: Some(grant.expires_at),
         transport: "livekit-rust",
         source: linux_source_label(publish_microphone, publish_camera, publish_system_audio),
+        display_id: Some(source_id.clone()),
         message: if publish_microphone || publish_camera || publish_system_audio {
             "Connecting display and explicitly consented live-media tracks."
         } else {
@@ -402,8 +431,13 @@ pub async fn linux_live_publisher_stop(
         guard.take()
     };
     let Some(mut task) = task else {
-        return Ok(LinuxLivePublisherStatus::idle());
+        return Ok(terminal_status(&state.3));
     };
+    if let Ok(mut status) = task.status.lock() {
+        if matches!(status.state, "starting" | "publishing") {
+            status.state = "stopping";
+        }
+    }
     let _ = task.stop.send(());
     let join_result = if let Some(worker) = task.worker.take() {
         match tokio::task::spawn_blocking(move || worker.join()).await {
@@ -418,7 +452,7 @@ pub async fn linux_live_publisher_stop(
     // leave a retry path through the ordinary release command/status surface.
     let _ = task.session_id;
     state.1.store(false, Ordering::Release);
-    join_result.map(|()| LinuxLivePublisherStatus::idle())
+    join_result.and_then(|()| remember_terminal(&state.3, &task.status))
 }
 
 fn reap_finished_task(guard: &mut Option<PublisherTask>) -> Result<bool, String> {
@@ -455,21 +489,21 @@ fn run_publisher(
         Ok(runtime) => runtime,
         Err(_) => {
             set_failed(&status, "Could not initialize the native LiveKit runtime.");
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             return;
         }
     };
     let deadline = Instant::now() + FRAME_WAIT_DEADLINE;
     let first_frame = loop {
         if stop_requested(&stop) {
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             set_stopped(&status);
             return;
         }
         match frames.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => break frame,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 set_stopped(&status);
                 return;
             }
@@ -478,7 +512,7 @@ fn run_publisher(
                     &status,
                     "No bounded Linux display frame arrived before startup deadline.",
                 );
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -489,14 +523,14 @@ fn run_publisher(
             &status,
             "The Linux display backend returned an unsupported frame format.",
         );
-        release_best_effort(session_id, grant.lease_id);
+        release_best_effort(session_id, grant.lease_id, &status);
         return;
     }
     let first_camera_frame = if let Some(receiver) = camera.as_ref() {
         let camera_deadline = Instant::now() + FRAME_WAIT_DEADLINE;
         loop {
             if stop_requested(&stop) {
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 set_stopped(&status);
                 return;
             }
@@ -508,7 +542,7 @@ fn run_publisher(
                         &status,
                         "The bounded Linux camera live tap disconnected during startup.",
                     );
-                    release_best_effort(session_id, grant.lease_id);
+                    release_best_effort(session_id, grant.lease_id, &status);
                     return;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= camera_deadline => {
@@ -516,7 +550,7 @@ fn run_publisher(
                         &status,
                         "No portal-authorized Linux camera frame arrived before startup deadline.",
                     );
-                    release_best_effort(session_id, grant.lease_id);
+                    release_best_effort(session_id, grant.lease_id, &status);
                     return;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -545,7 +579,7 @@ fn run_publisher(
                 &status,
                 "Could not connect the authorized Linux LiveKit publisher.",
             );
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             return;
         }
     };
@@ -830,7 +864,7 @@ fn run_publisher(
         }
     }
     let _ = runtime.block_on(connected.0.close());
-    release_best_effort(session_id, grant.lease_id);
+    release_best_effort(session_id, grant.lease_id, &status);
     set_stopped(&status);
 }
 
@@ -999,7 +1033,7 @@ fn publisher_source_list_matches(
 }
 
 fn valid_camera_frame(frame: &PipeWireFrame) -> bool {
-    frame.source_id == "camera:primary"
+    frame.source_id.starts_with("camera:")
         && is_bgra(&frame.pixel_format)
         && frame.width > 0
         && frame.height > 0
@@ -1141,12 +1175,63 @@ fn is_bgra(pixel_format: &str) -> bool {
     matches!(pixel_format, "Bgra" | "BGRA")
 }
 
-fn release_best_effort(session_id: Uuid, lease_id: Uuid) {
-    if let Ok(runtime) = Builder::new_current_thread().enable_all().build() {
-        let _ = runtime.block_on(live_publisher::release_publisher_lease(
-            session_id, lease_id,
-        ));
+fn release_best_effort(session_id: Uuid, lease_id: Uuid, status: &Mutex<LinuxLivePublisherStatus>) {
+    let released = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .is_some_and(|runtime| {
+            runtime
+                .block_on(live_publisher::release_publisher_lease(
+                    session_id, lease_id,
+                ))
+                .is_ok()
+        });
+    if !released {
+        if let Ok(mut current) = status.lock() {
+            current.state = "release_unconfirmed";
+            current.message =
+                "Live media stopped. Server release is pending until the sharing lease expires."
+                    .into();
+        }
     }
+}
+
+fn visible_status(status: &LinuxLivePublisherStatus) -> LinuxLivePublisherStatus {
+    if status.state == "release_unconfirmed"
+        && status
+            .expires_at
+            .is_some_and(|end| end <= crate::unix_time().unwrap_or_default())
+    {
+        LinuxLivePublisherStatus::idle()
+    } else {
+        status.clone()
+    }
+}
+
+fn terminal_status(terminal: &Mutex<Option<LinuxLivePublisherStatus>>) -> LinuxLivePublisherStatus {
+    terminal
+        .lock()
+        .ok()
+        .and_then(|stored| stored.as_ref().map(visible_status))
+        .unwrap_or_else(LinuxLivePublisherStatus::idle)
+}
+
+fn remember_terminal(
+    terminal: &Mutex<Option<LinuxLivePublisherStatus>>,
+    task: &Mutex<LinuxLivePublisherStatus>,
+) -> Result<LinuxLivePublisherStatus, String> {
+    let status = task.lock().map_err(|_| "Sharing status is unavailable.")?;
+    let next = if status.state == "release_unconfirmed" {
+        visible_status(&status)
+    } else {
+        LinuxLivePublisherStatus::idle()
+    };
+    *terminal
+        .lock()
+        .map_err(|_| "Sharing status is unavailable.")? =
+        (next.state != "idle").then(|| next.clone());
+    Ok(next)
 }
 
 fn set_failed(status: &Arc<Mutex<LinuxLivePublisherStatus>>, message: &str) {
@@ -1158,7 +1243,7 @@ fn set_failed(status: &Arc<Mutex<LinuxLivePublisherStatus>>, message: &str) {
 
 fn set_stopped(status: &Arc<Mutex<LinuxLivePublisherStatus>>) {
     if let Ok(mut current) = status.lock() {
-        if current.state != "failed" {
+        if !matches!(current.state, "failed" | "release_unconfirmed") {
             current.state = "idle";
             current.message = "Live publisher stopped; all published tracks were closed.".into();
         }

@@ -12,6 +12,12 @@ public enum CaptureSource: String, Sendable {
     case systemAudio
 }
 
+struct CaptureDeviceInfo {
+    let id: String
+    let label: String
+    let kind: CaptureSource
+}
+
 public enum CaptureCoverage: Sendable {
     case sourceStarted(sourceID: String, atNanoseconds: UInt64)
     case sourceInterrupted(sourceID: String, atNanoseconds: UInt64, reason: String)
@@ -108,13 +114,12 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
     private var streams: [SCStream] = []
     private var streamDisplayIDs: [ObjectIdentifier: UInt32] = [:]
     private var interruptionObservers: [NSObjectProtocol] = []
-    private var avSession: AVCaptureSession?
-    private var videoOutput: AVCaptureVideoDataOutput?
+    private var avSessions: [UncheckedSessionBox] = []
+    private var outputSourceIDs: [ObjectIdentifier: String] = [:]
     private var started = false
     private var stopped = false
     private var selectedDisplayIDs = Set<UInt32>()
-    private var cameraID: String?
-    private var microphoneID: String?
+    private var recordSystemAudio = true
     private var recoveryAttempts: [UInt32: Int] = [:]
 
     public init(queueCapacity: Int = 64) {
@@ -125,35 +130,55 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
     /// Lists active displays and available camera/microphone devices.
     /// Screen-recording permission is checked separately by `start`.
     public static func enumerateSources() async throws -> [String] {
-        var result: [String] = []
+        try await enumerateDevices().map(\.id)
+    }
+
+    static func enumerateDevices() async throws -> [CaptureDeviceInfo] {
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        result += shareable.displays.map { "display:\($0.displayID)" }
+        let displays = shareable.displays.map { display in
+            let name = CGDisplayIsMain(display.displayID) != 0 ? "Main display" : "Display \(display.displayID)"
+            return CaptureDeviceInfo(
+                id: "display:\(display.displayID)",
+                label: "\(name) · \(display.width) × \(display.height)",
+                kind: .display
+            )
+        }
+        let cameraTypes: [AVCaptureDevice.DeviceType]
+        let audioTypes: [AVCaptureDevice.DeviceType]
+        if #available(macOS 14.0, *) {
+            cameraTypes = [.builtInWideAngleCamera, .external, .continuityCamera]
+            audioTypes = [.microphone, .external]
+        } else {
+            cameraTypes = [.builtInWideAngleCamera, .externalUnknown]
+            audioTypes = [.builtInMicrophone, .externalUnknown]
+        }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
+            deviceTypes: cameraTypes,
             mediaType: .video,
             position: .unspecified
         )
         let audioDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInMicrophone, .externalUnknown],
+            deviceTypes: audioTypes,
             mediaType: .audio,
             position: .unspecified
         )
-        result += discovery.devices.map { "camera:\($0.uniqueID)" }
-        result += audioDiscovery.devices.map { "microphone:\($0.uniqueID)" }
-        return result
+        let cameras = discovery.devices.map {
+            CaptureDeviceInfo(id: "camera:\($0.uniqueID)", label: $0.localizedName, kind: .camera)
+        }
+        let microphones = audioDiscovery.devices.map {
+            CaptureDeviceInfo(id: "microphone:\($0.uniqueID)", label: $0.localizedName, kind: .microphone)
+        }
+        return displays + cameras + microphones
     }
 
-    /// Starts the selected displays plus camera and microphone. ScreenCaptureKit
-    /// system audio is captured with each display stream. A nil camera ID uses
-    /// the system's default camera. Any unavailable requested source fails
-    /// admission instead of silently producing an incomplete recording.
-    public func start(displayIDs: [UInt32], cameraUniqueID: String? = nil, microphoneUniqueID: String? = nil) async throws {
+    /// Starts a separate AVFoundation session for each camera and microphone,
+    /// so data outputs remain bound to their device throughout capture.
+    public func start(displayIDs: [UInt32], cameraUniqueIDs: [String], microphoneUniqueIDs: [String], recordSystemAudio: Bool) async throws {
         let mayStart = withStateLock {
             guard !started, !stopped else { return false }
             started = true
             selectedDisplayIDs = Set(displayIDs)
-            cameraID = cameraUniqueID
-            microphoneID = microphoneUniqueID
+            self.recordSystemAudio = recordSystemAudio
             return true
         }
         guard mayStart else {
@@ -173,8 +198,9 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
             throw CaptureFailure.displayUnavailable(displayID)
         }
 
-        try await startAVCapture(cameraUniqueID: cameraUniqueID, microphoneUniqueID: microphoneUniqueID)
         do {
+            for id in cameraUniqueIDs { try await startAVCapture(deviceID: id, isCamera: true) }
+            for id in microphoneUniqueIDs { try await startAVCapture(deviceID: id, isCamera: false) }
             for display in shareable.displays where selectedDisplayIDs.contains(display.displayID) {
                 try await startDisplay(display)
             }
@@ -205,15 +231,16 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
     }
 
     public func stop() async {
-        let (wasRunning, currentStreams, currentSession) = withStateLock {
-            guard !stopped else { return (false, [SCStream](), Optional<AVCaptureSession>.none) }
+        let (wasRunning, currentStreams, currentSessions) = withStateLock {
+            guard !stopped else { return (false, [SCStream](), [UncheckedSessionBox]()) }
             stopped = true
             let currentStreams = streams
             streams.removeAll()
             streamDisplayIDs.removeAll()
-            let currentSession = avSession
-            avSession = nil
-            return (true, currentStreams, currentSession)
+            let currentSessions = avSessions
+            avSessions.removeAll()
+            outputSourceIDs.removeAll()
+            return (true, currentStreams, currentSessions)
         }
         guard wasRunning else { return }
 
@@ -221,11 +248,10 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
             do { try await stream.stopCapture() }
             catch { enqueueCoverage(.sourceInterrupted(sourceID: "display", atNanoseconds: hostTimeNow(), reason: error.localizedDescription)) }
         }
-        if currentSession != nil {
-            let sessionBox = UncheckedSessionBox(currentSession)
+        if !currentSessions.isEmpty {
             await withCheckedContinuation { continuation in
                 sessionQueue.async {
-                    sessionBox.value?.stopRunning()
+                    currentSessions.forEach { $0.value?.stopRunning() }
                     continuation.resume()
                 }
             }
@@ -246,75 +272,52 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
         }
     }
 
-    private func startAVCapture(cameraUniqueID: String?, microphoneUniqueID: String?) async throws {
-        let camera: AVCaptureDevice
-        if let cameraUniqueID {
-            guard let requestedCamera = AVCaptureDevice(uniqueID: cameraUniqueID) else { throw CaptureFailure.cameraUnavailable }
-            camera = requestedCamera
-        } else if let defaultCamera = AVCaptureDevice.default(for: .video) {
-            camera = defaultCamera
-        } else {
-            throw CaptureFailure.cameraUnavailable
+    private func startAVCapture(deviceID: String, isCamera: Bool) async throws {
+        guard let device = AVCaptureDevice(uniqueID: deviceID), device.hasMediaType(isCamera ? .video : .audio) else {
+            throw CaptureFailure.stream("Capture device is no longer available: \(deviceID)")
         }
-        let microphone: AVCaptureDevice
-        if let microphoneUniqueID {
-            guard let requestedMicrophone = AVCaptureDevice(uniqueID: microphoneUniqueID) else { throw CaptureFailure.microphoneUnavailable }
-            microphone = requestedMicrophone
-        } else if let defaultMicrophone = AVCaptureDevice.default(for: .audio) {
-            microphone = defaultMicrophone
-        } else {
-            throw CaptureFailure.microphoneUnavailable
-        }
-
+        let sourceID = isCamera ? "camera:\(deviceID)" : "microphone:\(deviceID)"
         let session = AVCaptureSession()
         session.beginConfiguration()
-        session.sessionPreset = .hd1920x1080
-        do {
-            let cameraInput = try AVCaptureDeviceInput(device: camera)
-            let microphoneInput = try AVCaptureDeviceInput(device: microphone)
-            guard session.canAddInput(cameraInput), session.canAddInput(microphoneInput) else {
-                throw CaptureFailure.stream("camera or microphone input cannot be added")
-            }
-            session.addInput(cameraInput)
-            session.addInput(microphoneInput)
-
+        let output: AVCaptureOutput
+        if isCamera {
+            if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
             let video = AVCaptureVideoDataOutput()
             video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
             video.alwaysDiscardsLateVideoFrames = true
-            guard session.canAddOutput(video) else { throw CaptureFailure.stream("camera output cannot be added") }
-            session.addOutput(video)
             video.setSampleBufferDelegate(self, queue: callbackQueue)
-
+            output = video
+        } else {
             let audio = AVCaptureAudioDataOutput()
-            guard session.canAddOutput(audio) else { throw CaptureFailure.stream("microphone output cannot be added") }
-            session.addOutput(audio)
             audio.setSampleBufferDelegate(self, queue: callbackQueue)
-
+            output = audio
+        }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else { throw CaptureFailure.stream("Could not open \(device.localizedName)") }
+            session.addInput(input)
+            guard session.canAddOutput(output) else { throw CaptureFailure.stream("Could not configure \(device.localizedName)") }
+            session.addOutput(output)
             session.commitConfiguration()
-            withStateLock {
-                // Keep emitted sample IDs identical to the source IDs reported
-                // in the coverage timeline, including the resolved defaults.
-                cameraID = camera.uniqueID
-                microphoneID = microphone.uniqueID
-                avSession = session
-                videoOutput = video
-            }
         } catch {
             session.commitConfiguration()
             throw error
         }
 
+        let box = UncheckedSessionBox(session)
+        withStateLock {
+            avSessions.append(box)
+            outputSourceIDs[ObjectIdentifier(output)] = sourceID
+        }
+        installSessionObservers(session: session, sourceID: sourceID)
         await withCheckedContinuation { continuation in
-            let sessionBox = UncheckedSessionBox(session)
             sessionQueue.async {
-                sessionBox.value?.startRunning()
+                box.value?.startRunning()
                 continuation.resume()
             }
         }
-        if !session.isRunning { throw CaptureFailure.stream("AVCaptureSession failed to start") }
-        enqueueCoverage(.sourceStarted(sourceID: "camera:\(camera.uniqueID)", atNanoseconds: hostTimeNow()))
-        enqueueCoverage(.sourceStarted(sourceID: "microphone:\(microphone.uniqueID)", atNanoseconds: hostTimeNow()))
-        installSessionObservers()
+        guard session.isRunning else { throw CaptureFailure.stream("Capture could not start on \(device.localizedName)") }
+        enqueueCoverage(.sourceStarted(sourceID: sourceID, atNanoseconds: hostTimeNow()))
     }
 
     private func startDisplay(_ display: SCDisplay, recovered: Bool = false) async throws {
@@ -326,7 +329,7 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         config.queueDepth = 5
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        let capturesSystemAudio = display.displayID == selectedDisplayIDs.min()
+        let capturesSystemAudio = systemAudioIsAttached(to: display.displayID)
         config.capturesAudio = capturesSystemAudio
         config.excludesCurrentProcessAudio = false
         config.sampleRate = 48_000
@@ -336,13 +339,14 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
         if capturesSystemAudio {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: callbackQueue)
         }
+        let key = ObjectIdentifier(stream)
+        withStateLock { streamDisplayIDs[key] = display.displayID }
         do { try await stream.startCapture() }
-        catch { throw CaptureFailure.stream("failed to start display \(display.displayID): \(error.localizedDescription)") }
-
-        withStateLock {
-            streams.append(stream)
-            streamDisplayIDs[ObjectIdentifier(stream)] = display.displayID
+        catch {
+            _ = withStateLock { streamDisplayIDs.removeValue(forKey: key) }
+            throw CaptureFailure.stream("failed to start display \(display.displayID): \(error.localizedDescription)")
         }
+        withStateLock { streams.append(stream) }
         enqueueCoverage(recovered
             ? .sourceRecovered(sourceID: "display:\(display.displayID)", atNanoseconds: hostTimeNow())
             : .sourceStarted(sourceID: "display:\(display.displayID)", atNanoseconds: hostTimeNow()))
@@ -439,16 +443,15 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
 
 extension CaptureCoordinator: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        let cameraSourceID = "camera:\(withStateLock { cameraID } ?? "default")"
-        let microphoneSourceID = "microphone:\(withStateLock { microphoneID } ?? "default")"
+        guard let sourceID = withStateLock({ outputSourceIDs[ObjectIdentifier(output)] }) else { return }
         do {
-            if output is AVCaptureVideoDataOutput {
-                enqueue(.sample(try videoSample(sampleBuffer, source: .camera, sourceID: cameraSourceID)), sourceID: cameraSourceID)
+            let sample = if output is AVCaptureVideoDataOutput {
+                try videoSample(sampleBuffer, source: .camera, sourceID: sourceID)
             } else {
-                enqueue(.sample(try audioSample(sampleBuffer, sourceID: microphoneSourceID)), sourceID: microphoneSourceID)
+                try audioSample(sampleBuffer, sourceID: sourceID)
             }
+            enqueue(.sample(sample), sourceID: sourceID)
         } catch {
-            let sourceID = output is AVCaptureVideoDataOutput ? cameraSourceID : microphoneSourceID
             enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: hostTimeNow(), reason: error.localizedDescription))
         }
     }
@@ -457,7 +460,7 @@ extension CaptureCoordinator: AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
 extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
-        let displayID = withStateLock { streamDisplayIDs[ObjectIdentifier(stream)] } ?? 0
+        guard let displayID = withStateLock({ streamDisplayIDs[ObjectIdentifier(stream)] }) else { return }
         if outputType == .screen {
             let id = "display:\(displayID)"
             do { enqueue(.sample(try videoSample(sampleBuffer, source: .display, sourceID: id)), sourceID: id) }
@@ -487,34 +490,28 @@ extension CaptureCoordinator: SCStreamOutput, SCStreamDelegate {
         Task { await recoverDisplay(displayID) }
     }
 
-    private func installSessionObservers() {
+    private func installSessionObservers(session: AVCaptureSession, sourceID: String) {
         let center = NotificationCenter.default
-        let interrupted = center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: avSession, queue: nil) { [weak self] note in
+        let interrupted = center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) { [weak self] note in
             guard let self else { return }
             let reason = note.userInfo.map { "capture session interrupted (\($0.count) context fields)" } ?? "capture session interrupted"
             let timestamp = self.hostTimeNow()
-            for sourceID in self.currentAVCaptureSourceIDs() {
-                self.enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: timestamp, reason: reason))
-            }
+            self.enqueueCoverage(.sourceInterrupted(sourceID: sourceID, atNanoseconds: timestamp, reason: reason))
         }
-        let recovered = center.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: avSession, queue: nil) { [weak self] _ in
+        let recovered = center.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: session, queue: nil) { [weak self] _ in
             guard let self else { return }
-            let timestamp = self.hostTimeNow()
-            for sourceID in self.currentAVCaptureSourceIDs() {
-                self.enqueueCoverage(.sourceRecovered(sourceID: sourceID, atNanoseconds: timestamp))
-            }
+            self.enqueueCoverage(.sourceRecovered(sourceID: sourceID, atNanoseconds: self.hostTimeNow()))
         }
-        interruptionObservers = [interrupted, recovered]
-    }
-
-    private func currentAVCaptureSourceIDs() -> [String] {
-        withStateLock {
-            captureSourceIDsForAVDevices(cameraID: cameraID, microphoneID: microphoneID)
+        let failed = center.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) { [weak self] note in
+            guard let self else { return }
+            let reason = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription ?? "Capture device stopped"
+            self.enqueueCoverage(.sourceUnavailable(sourceID: sourceID, atNanoseconds: self.hostTimeNow(), reason: reason))
         }
+        interruptionObservers.append(contentsOf: [interrupted, recovered, failed])
     }
 
     private func systemAudioIsAttached(to displayID: UInt32) -> Bool {
-        withStateLock { selectedDisplayIDs.min() == displayID }
+        withStateLock { recordSystemAudio && selectedDisplayIDs.min() == displayID }
     }
 
     private func displaySourceIDs(_ displayID: UInt32) -> [String] {

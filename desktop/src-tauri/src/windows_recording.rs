@@ -1,7 +1,7 @@
 //! Bounded Windows Media Foundation segment recorder.
 //!
 //! Capture packets arrive through the native backend's bounded queue. The
-//! recorder owns no more than eight Media Foundation encoders at once and each
+//! recorder owns a bounded set of Media Foundation encoders and each
 //! encoder has bounded input queues in the vendored windows-capture fork. If
 //! encoding falls behind, native queues report drops and this module persists
 //! explicit coverage gaps.
@@ -26,7 +26,7 @@ use proctoring_client_core::Journal;
 use proctoring_contracts::ProcessRiskPolicySpec;
 use proctoring_contracts::{CoverageState, EvidenceReceipt, EvidenceState};
 use proctoring_windows_capture::{
-    evaluate_process_snapshot, AudioSampleType, Fmp4Encoder, WindowsInputSampler,
+    evaluate_process_snapshot, AudioSampleType, Fmp4Encoder, InputEndpoint, WindowsInputSampler,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,7 +52,7 @@ use windows_ocr::WindowsOcrSampler;
 const SEGMENT_NS: u64 = 30_000_000_000;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 8_192;
-const MAX_ENCODERS: usize = 8;
+const MAX_ENCODERS: usize = 32;
 const MAX_STAGING_METADATA_BYTES: u64 = 64 * 1024;
 const CAMERA_SAMPLE_INTERVAL_NS: u64 = 5_000_000_000;
 const CALIBRATION_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
@@ -673,6 +673,7 @@ fn append_input_activity_event(
 
 impl CameraAnalysisWorker {
     fn start(
+        source_id: String,
         session_id: Uuid,
         journal: Arc<Mutex<Journal>>,
         gaze_calibration: Arc<Mutex<super::WindowsGazeCalibration>>,
@@ -681,10 +682,10 @@ impl CameraAnalysisWorker {
         let worker = thread::Builder::new()
             .name("proctoring-windows-camera-analysis".into())
             .spawn(move || {
-                let mut face_analyzer = FacePresenceAnalyzer::new("camera:primary")
+                let mut face_analyzer = FacePresenceAnalyzer::new(source_id.as_str())
                     .expect("static camera source identifier is valid");
                 let face_backend = YuNetNativeBackend::discover_from_env().ok();
-                let mut gaze_analyzer = GazeAnalyzer::new("camera:primary")
+                let mut gaze_analyzer = GazeAnalyzer::new(source_id.as_str())
                     .expect("static camera source identifier is valid");
                 let gaze_backend = MediaPipeGazeBackend::discover_from_env().ok();
                 while let Ok(sample) = receiver.recv() {
@@ -702,7 +703,7 @@ impl CameraAnalysisWorker {
                     let face_payload = match face_observation {
                         Ok(observation) => observation,
                         Err(error) => FacePresenceObservation {
-                            source_id: "camera:primary".into(),
+                            source_id: source_id.clone(),
                             timeline_offset_ns: sample.timestamp_ns,
                             frame_width: CAMERA_SAMPLE_WIDTH,
                             frame_height: CAMERA_SAMPLE_HEIGHT,
@@ -753,7 +754,7 @@ impl CameraAnalysisWorker {
                     let (gaze_payload, features) = match gaze_analysis {
                         Ok(analysis) => (analysis.observation, analysis.features),
                         Err(error) => (GazeObservation {
-                            source_id: "camera:primary".into(),
+                            source_id: source_id.clone(),
                             timeline_offset_ns: sample.timestamp_ns,
                             state: GazeState::Failed,
                             screen_x: None,
@@ -963,6 +964,7 @@ struct Recorder {
     timeline_offset_ms: i64,
     status: Arc<Mutex<WindowsRecordingStatus>>,
     camera_analysis: CameraAnalysisWorker,
+    primary_camera: String,
     display_ocr: WindowsOcrSampler,
     input_activity: Option<InputActivityWorker>,
     process_risk: Option<ProcessRiskWorker>,
@@ -1025,10 +1027,14 @@ pub(crate) fn unix_time_ms() -> Result<i64, String> {
 
 pub(crate) fn run_recording(
     session_id: Uuid,
+    recording_id: String,
+    preview: crate::recording_preview::PreviewBuffer,
+    reviewer: crate::reviewer_live::ReviewerLive,
     display_ids: Vec<String>,
-    camera_device_id: String,
+    cameras: Vec<InputEndpoint>,
+    microphones: Vec<InputEndpoint>,
     system_audio: bool,
-    microphone: bool,
+    default_microphone: bool,
     admitted: AdmittedRecordingWindow,
     journal: Arc<Mutex<Journal>>,
     evidence_root: PathBuf,
@@ -1066,11 +1072,13 @@ pub(crate) fn run_recording(
             return;
         }
     };
-    let runtime = CaptureRuntime::start_with_camera_and_live_taps(
+    let primary_camera = cameras[0].source_id.clone();
+    let runtime = CaptureRuntime::start_sources(
         &display_ids,
-        Some(&camera_device_id),
+        &cameras,
+        &microphones,
         system_audio,
-        microphone,
+        default_microphone,
         live_tap,
         live_audio_tap,
     );
@@ -1120,13 +1128,30 @@ pub(crate) fn run_recording(
     }
     let mut display_map = HashMap::new();
     for (index, id) in display_ids.iter().enumerate() {
-        display_map.insert(id.clone(), format!("display:{index}"));
+        let source = if default_microphone {
+            format!("display:{index}")
+        } else {
+            crate::capture::device_source_id("display", id)
+        };
+        display_map.insert(id.clone(), source);
     }
+    let canonical_camera = if default_microphone {
+        "camera:primary".into()
+    } else {
+        primary_camera.clone()
+    };
     let mut sources = display_map.values().cloned().collect::<Vec<_>>();
-    sources.push("camera:primary".into());
-    if microphone {
+    if default_microphone {
+        sources.push(canonical_camera.clone());
         sources.push("audio:microphone:default".into());
     }
+    sources.extend(
+        cameras
+            .iter()
+            .filter(|_| !default_microphone)
+            .map(|device| device.source_id.clone()),
+    );
+    sources.extend(microphones.iter().map(|device| device.source_id.clone()));
     if system_audio {
         sources.push("audio:system:default-render".into());
     }
@@ -1167,6 +1192,7 @@ pub(crate) fn run_recording(
     }
 
     let camera_analysis = CameraAnalysisWorker::start(
+        canonical_camera.clone(),
         session_id,
         Arc::clone(&journal),
         Arc::clone(&gaze_calibration),
@@ -1215,6 +1241,7 @@ pub(crate) fn run_recording(
         timeline_offset_ms: recovery.timeline_offset_ms,
         status: Arc::clone(&status),
         camera_analysis,
+        primary_camera: canonical_camera,
         display_ocr,
         input_activity,
         process_risk: Some(process_risk),
@@ -1239,8 +1266,9 @@ pub(crate) fn run_recording(
         }
         match runtime.recv_timeout(Duration::from_millis(40)) {
             Ok(packet) => {
+                submit_preview(&preview, &reviewer, &recording_id, &packet);
                 runtime.publish_live_audio(&packet);
-                publish_live_camera_frame(&live_camera_tap, &packet);
+                publish_live_camera_frame(&live_camera_tap, &packet, &primary_camera);
                 if let Err(error) = recorder.consume(packet) {
                     first_error.get_or_insert(error);
                     terminal_state = "failed";
@@ -1283,10 +1311,12 @@ pub(crate) fn run_recording(
             value.state = "stopping".into();
         }
     }
+    preview.clear(&recording_id);
+    reviewer.stop_capture(&recording_id);
     let mut drain_error = None;
     let capture_stop_ns = runtime.elapsed_ns();
     let (final_drops, stop_result) = runtime.stop_and_drain(|packet| {
-        publish_live_camera_frame(&live_camera_tap, &packet);
+        publish_live_camera_frame(&live_camera_tap, &packet, &primary_camera);
         if let Err(error) = recorder.consume(packet) {
             drain_error.get_or_insert(error);
         }
@@ -1349,9 +1379,124 @@ pub(crate) fn run_recording(
     set_terminal_status(&status, terminal_state, first_error, started.elapsed());
 }
 
+fn submit_preview(
+    preview: &crate::recording_preview::PreviewBuffer,
+    reviewer: &crate::reviewer_live::ReviewerLive,
+    recording_id: &str,
+    packet: &CapturePacket,
+) {
+    use crate::recording_preview::VideoView;
+    let (source_id, width, height, stride, format, pixels) = match packet {
+        CapturePacket::DisplayFrame {
+            source_id,
+            width,
+            height,
+            row_pitch,
+            pixel_format,
+            pixels,
+            ..
+        } => (
+            source_id.as_str(),
+            *width,
+            *height,
+            *row_pitch,
+            pixel_format.as_str(),
+            pixels,
+        ),
+        CapturePacket::CameraFrame {
+            source_id,
+            width,
+            height,
+            row_pitch,
+            pixel_format,
+            pixels,
+            ..
+        } => (
+            source_id.as_str(),
+            *width,
+            *height,
+            *row_pitch,
+            *pixel_format,
+            pixels,
+        ),
+        CapturePacket::AudioChunk {
+            source_id,
+            bits_per_sample,
+            sample_type,
+            samples,
+            timestamp_ns,
+            sample_rate,
+            channels,
+            block_align,
+            ..
+        } => {
+            preview.submit_audio(recording_id, source_id, || {
+                pcm_peak(samples, *bits_per_sample, *sample_type)
+            });
+            use proctoring_client_core::live_audio::PcmSampleFormat;
+            reviewer.audio(
+                recording_id,
+                source_id,
+                *timestamp_ns,
+                *sample_rate,
+                *channels,
+                *bits_per_sample,
+                match sample_type {
+                    AudioSampleType::IeeeFloat => PcmSampleFormat::Float,
+                    AudioSampleType::PcmInteger => PcmSampleFormat::Integer,
+                },
+                *block_align,
+                samples,
+            );
+            return;
+        }
+        _ => return,
+    };
+    let view = || VideoView {
+        width,
+        height,
+        stride: stride as usize,
+        format,
+        pixels,
+    };
+    preview.submit(recording_id, source_id, view());
+    reviewer.video(recording_id, source_id, view());
+}
+
+fn pcm_peak(bytes: &[u8], bits: u16, sample_type: AudioSampleType) -> f32 {
+    match (sample_type, bits) {
+        (AudioSampleType::IeeeFloat, 32) => bytes
+            .chunks_exact(4)
+            .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()).abs())
+            .filter(|sample| sample.is_finite())
+            .fold(0.0, f32::max),
+        (AudioSampleType::PcmInteger, 16) => bytes
+            .chunks_exact(2)
+            .map(|sample| {
+                f32::from(i16::from_le_bytes(sample.try_into().unwrap())).abs() / 32_768.0
+            })
+            .fold(0.0, f32::max),
+        (AudioSampleType::PcmInteger, 24) => bytes
+            .chunks_exact(3)
+            .map(|sample| {
+                (i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) as f32).abs()
+                    / 2_147_483_648.0
+            })
+            .fold(0.0, f32::max),
+        (AudioSampleType::PcmInteger, 32) => bytes
+            .chunks_exact(4)
+            .map(|sample| {
+                (i32::from_le_bytes(sample.try_into().unwrap()) as f32).abs() / 2_147_483_648.0
+            })
+            .fold(0.0, f32::max),
+        _ => 0.0,
+    }
+}
+
 fn publish_live_camera_frame(
     tap: &proctoring_windows_capture::LiveFrameTap,
     packet: &CapturePacket,
+    primary_camera: &str,
 ) {
     if !tap.is_attached() {
         return;
@@ -1369,6 +1514,9 @@ fn publish_live_camera_frame(
     else {
         return;
     };
+    if source_id != primary_camera {
+        return;
+    }
     tap.publish_frame(proctoring_windows_capture::LiveDisplayFrame {
         source_id: source_id.clone(),
         timestamp_ns: *timestamp_ns,
@@ -1397,15 +1545,23 @@ fn bgra_to_face_sample(
     )
 }
 
-fn unavailable_face_observation(timestamp_ns: u64, reason: &str) -> FacePresenceObservation {
-    FacePresenceAnalyzer::new("camera:primary")
+fn unavailable_face_observation(
+    source_id: &str,
+    timestamp_ns: u64,
+    reason: &str,
+) -> FacePresenceObservation {
+    FacePresenceAnalyzer::new(source_id)
         .expect("static camera source identifier is valid")
         .mark_unavailable(timestamp_ns.max(1), reason)
         .expect("positive one-shot analysis timestamp is valid")
 }
 
-fn unavailable_gaze_observation(timestamp_ns: u64, reason: &str) -> GazeObservation {
-    GazeAnalyzer::new("camera:primary")
+fn unavailable_gaze_observation(
+    source_id: &str,
+    timestamp_ns: u64,
+    reason: &str,
+) -> GazeObservation {
+    GazeAnalyzer::new(source_id)
         .expect("static camera source identifier is valid")
         .mark_unavailable(timestamp_ns.max(1), reason)
         .expect("positive one-shot analysis timestamp is valid")
@@ -2966,6 +3122,7 @@ impl Recorder {
             Ok(bgr) => bgr,
             Err(reason) => {
                 let unavailable = unavailable_face_observation(
+                    &self.primary_camera,
                     observation_timestamp_ns,
                     &format!("camera frame unavailable for face analysis: {reason}"),
                 );
@@ -2980,6 +3137,7 @@ impl Recorder {
                     self.session_id,
                     capture_offset_ms,
                     &unavailable_gaze_observation(
+                        &self.primary_camera,
                         observation_timestamp_ns,
                         &format!("camera frame unavailable for gaze analysis: {reason}"),
                     ),
@@ -2993,6 +3151,7 @@ impl Recorder {
         };
         if !self.camera_analysis.is_running() {
             let unavailable = unavailable_face_observation(
+                &self.primary_camera,
                 sample.timestamp_ns,
                 "face analysis worker could not be started",
             );
@@ -3007,12 +3166,14 @@ impl Recorder {
                 self.session_id,
                 sample.capture_offset_ms,
                 &unavailable_gaze_observation(
+                    &self.primary_camera,
                     sample.timestamp_ns,
                     "camera analysis worker could not be started",
                 ),
             )?;
         } else if let Err(sample) = self.camera_analysis.submit(sample) {
             let unavailable = unavailable_face_observation(
+                &self.primary_camera,
                 sample.timestamp_ns,
                 "face analysis helper is busy or unavailable; sample was not queued",
             );
@@ -3027,6 +3188,7 @@ impl Recorder {
                 self.session_id,
                 sample.capture_offset_ms,
                 &unavailable_gaze_observation(
+                    &self.primary_camera,
                     sample.timestamp_ns,
                     "camera analysis queue is full or unavailable; gaze sample was not queued",
                 ),
@@ -3105,14 +3267,16 @@ impl Recorder {
                 dropped_before,
             } => {
                 let source = self.canonical_source(&source_id);
-                self.maybe_sample_camera_analysis(
-                    timestamp_ns,
-                    width,
-                    height,
-                    row_pitch,
-                    pixel_format,
-                    &pixels,
-                )?;
+                if source == self.primary_camera {
+                    self.maybe_sample_camera_analysis(
+                        timestamp_ns,
+                        width,
+                        height,
+                        row_pitch,
+                        pixel_format,
+                        &pixels,
+                    )?;
+                }
                 self.push_video(
                     source.clone(),
                     timestamp_ns,
@@ -3200,6 +3364,9 @@ impl Recorder {
             "windows.camera.selected" => "camera:primary".into(),
             "windows.wasapi.microphone.default-capture" => "audio:microphone:default".into(),
             "windows.wasapi.system-loopback.default-render" => "audio:system:default-render".into(),
+            _ if source.starts_with("camera:") || source.starts_with("audio:microphone:") => {
+                source.to_owned()
+            }
             _ => "source:unknown".into(),
         }
     }
@@ -3706,29 +3873,15 @@ impl Recorder {
             self.unavailable(&source, timestamp_ns, &reason)?;
         }
         let total = drops
-            .camera_frames
-            .saturating_add(
-                drops
-                    .display_sources
-                    .iter()
-                    .map(|(_, count)| *count)
-                    .sum::<u64>(),
-            )
-            .saturating_add(drops.system_audio_chunks)
-            .saturating_add(drops.microphone_chunks);
+            .display_sources
+            .iter()
+            .chain(drops.input_sources.iter())
+            .map(|(_, count)| *count)
+            .sum::<u64>();
         if let Ok(mut status) = self.status.lock() {
             status.dropped_packets = status.dropped_packets.saturating_add(total);
         }
-        for (source, count) in [
-            ("camera:primary", drops.camera_frames),
-            ("audio:system:default-render", drops.system_audio_chunks),
-            ("audio:microphone:default", drops.microphone_chunks),
-        ] {
-            if count > 0 {
-                self.note_drop(source, at_ns, count)?;
-            }
-        }
-        for (native_source, count) in drops.display_sources {
+        for (native_source, count) in drops.display_sources.into_iter().chain(drops.input_sources) {
             if count > 0 {
                 let source = self.canonical_source(&native_source);
                 self.note_drop(&source, at_ns, count)?;

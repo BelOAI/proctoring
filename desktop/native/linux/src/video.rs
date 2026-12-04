@@ -11,12 +11,11 @@ use pw::types::ObjectType;
 use pw::{properties::properties, spa};
 use spa::pod::Pod;
 use std::{
-    collections::HashSet,
     ops::Range,
     os::fd::OwnedFd,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -27,8 +26,8 @@ use thiserror::Error;
 const DEFAULT_FRAME_QUEUE: usize = 3;
 const CAMERA_FRAME_QUEUE: usize = 2;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const PROCESS_STOP_POLL: Duration = Duration::from_millis(100);
 const CAMERA_DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
+const CAMERA_FRAME_DEADLINE: Duration = Duration::from_secs(4);
 const MAX_CAMERA_DEVICES: usize = 16;
 const MAX_CAMERA_ID_BYTES: usize = 256;
 const CAMERA_SOURCE_ID: &str = "camera:primary";
@@ -140,13 +139,14 @@ impl VideoCapture {
         let core = context
             .connect_fd(remote, None)
             .map_err(|error| CaptureError::Backend(error.to_string()))?;
-        let mut devices = collect_camera_globals(&loop_, &core)
+        let devices = collect_camera_globals(&loop_, &core)
             .map_err(|error| CaptureError::Backend(error.to_string()))?;
-        devices.dedup_by(|left, right| left.id == right.id);
         if devices.len() > MAX_CAMERA_DEVICES {
-            devices.truncate(MAX_CAMERA_DEVICES);
+            return Err(CaptureError::Unsupported(format!(
+                "More than {MAX_CAMERA_DEVICES} cameras are available."
+            )));
         }
-        Ok(devices)
+        Ok(devices.into_iter().map(|(_, device)| device).collect())
     }
 
     /// Start one selected camera node from a permission-scoped camera portal
@@ -164,9 +164,33 @@ impl VideoCapture {
         }
         Self::start_target(
             remote,
-            PipeWireTarget::Camera(camera_id),
+            PipeWireTarget::Cameras {
+                sources: vec![(camera_id, CAMERA_SOURCE_ID.to_owned())],
+                require_all: false,
+            },
             clock,
             CAMERA_FRAME_QUEUE,
+        )
+    }
+
+    pub fn start_all_cameras(
+        remote: OwnedFd,
+        sources: Vec<(String, String)>,
+        clock: SessionClock,
+    ) -> Result<Self, CaptureError> {
+        if sources.is_empty() || sources.len() > MAX_CAMERA_DEVICES {
+            return Err(CaptureError::Unsupported(format!(
+                "Capture requires between 1 and {MAX_CAMERA_DEVICES} portal cameras."
+            )));
+        }
+        Self::start_target(
+            remote,
+            PipeWireTarget::Cameras {
+                sources,
+                require_all: true,
+            },
+            clock,
+            CAMERA_FRAME_QUEUE.max(MAX_CAMERA_DEVICES),
         )
     }
 
@@ -207,7 +231,9 @@ impl VideoCapture {
                 CaptureError::Backend(format!("could not start PipeWire worker: {error}"))
             })?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        match ready_rx.recv_timeout(
+            CAMERA_DISCOVERY_DEADLINE + CAMERA_FRAME_DEADLINE + Duration::from_secs(1),
+        ) {
             Ok(Ok(())) => Ok(Self {
                 receiver,
                 stop: Some(stop),
@@ -221,7 +247,7 @@ impl VideoCapture {
                 let _ = stop.send(());
                 let _ = worker.join();
                 Err(CaptureError::Backend(
-                    "PipeWire stream setup did not finish within five seconds".into(),
+                    "PipeWire stream setup timed out".into(),
                 ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -289,6 +315,8 @@ enum WorkerError {
     DiscoveryTimeout,
     #[error("selected camera is not present in the permission-scoped portal")]
     CameraUnavailable,
+    #[error("The available cameras changed. Refresh devices and try again.")]
+    CameraRosterChanged,
     #[error("PipeWire stream {source_id} failed: {reason}")]
     Stream { source_id: String, reason: String },
 }
@@ -299,6 +327,7 @@ struct CallbackState {
     clock: SessionClock,
     sender: Sender<VideoEvent>,
     dropped: Arc<AtomicU64>,
+    received_frame: Arc<AtomicBool>,
     width: u32,
     height: u32,
     pixel_format: String,
@@ -308,12 +337,15 @@ struct CallbackState {
 #[derive(Clone)]
 enum PipeWireTarget {
     Displays(Vec<PortalStream>),
-    Camera(String),
+    Cameras {
+        sources: Vec<(String, String)>,
+        require_all: bool,
+    },
 }
 
 fn record_camera_global(
     global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>,
-    cameras: &Mutex<Vec<CameraDevice>>,
+    cameras: &Mutex<Vec<(u32, CameraDevice)>>,
 ) {
     let Some(props) = global.props else { return };
     let device = camera_device_from_properties(
@@ -324,7 +356,7 @@ fn record_camera_global(
     );
     let Some(device) = device else { return };
     if let Ok(mut devices) = cameras.lock() {
-        insert_camera_device(&mut devices, device);
+        insert_camera_device(&mut devices, global.id, device);
     }
 }
 
@@ -351,16 +383,21 @@ fn camera_device_from_properties(
     })
 }
 
-fn insert_camera_device(devices: &mut Vec<CameraDevice>, device: CameraDevice) {
-    if devices.len() < MAX_CAMERA_DEVICES && !devices.iter().any(|item| item.id == device.id) {
-        devices.push(device);
+fn insert_camera_device(
+    devices: &mut Vec<(u32, CameraDevice)>,
+    node_id: u32,
+    device: CameraDevice,
+) {
+    if devices.len() <= MAX_CAMERA_DEVICES && !devices.iter().any(|(_, item)| item.id == device.id)
+    {
+        devices.push((node_id, device));
     }
 }
 
 fn collect_camera_globals(
     loop_: &pw::thread_loop::ThreadLoopBox,
     core: &pw::core::CoreBox,
-) -> Result<Vec<CameraDevice>, WorkerError> {
+) -> Result<Vec<(u32, CameraDevice)>, WorkerError> {
     let registry = core.get_registry().map_err(|_| WorkerError::Registry)?;
     let cameras = Arc::new(Mutex::new(Vec::new()));
     let callback_cameras = Arc::clone(&cameras);
@@ -385,55 +422,9 @@ fn collect_camera_globals(
         return Err(WorkerError::DiscoveryTimeout);
     }
     let mut devices = cameras.lock().map_err(|_| WorkerError::Registry)?.clone();
-    devices.sort_by(|left, right| left.label.cmp(&right.label).then(left.id.cmp(&right.id)));
+    devices
+        .sort_by(|(_, left), (_, right)| left.label.cmp(&right.label).then(left.id.cmp(&right.id)));
     Ok(devices)
-}
-
-fn find_camera_node_id(
-    loop_: &pw::thread_loop::ThreadLoopBox,
-    core: &pw::core::CoreBox,
-    camera_name: &str,
-) -> Result<u32, WorkerError> {
-    let registry = core.get_registry().map_err(|_| WorkerError::Registry)?;
-    let camera_name = camera_name.to_owned();
-    let selected = Arc::new(Mutex::new(None));
-    let selected_callback = Arc::clone(&selected);
-    let _registry_listener = registry
-        .add_listener_local()
-        .global(move |global| {
-            if global.type_ != ObjectType::Node {
-                return;
-            }
-            let Some(props) = global.props else { return };
-            if props.get("media.class") == Some("Video/Source")
-                && props.get("node.name") == Some(camera_name.as_str())
-            {
-                if let Ok(mut id) = selected_callback.lock() {
-                    *id = Some(global.id);
-                }
-            }
-        })
-        .register();
-    let sequence = core.sync(0).map_err(|_| WorkerError::Registry)?;
-    let (done_tx, done_rx) = mpsc::sync_channel(1);
-    let _core_listener = core
-        .add_listener_local()
-        .done(move |_, seq| {
-            if seq == sequence {
-                let _ = done_tx.try_send(());
-            }
-        })
-        .register();
-    loop_.start();
-    let complete = done_rx.recv_timeout(CAMERA_DISCOVERY_DEADLINE).is_ok();
-    loop_.stop();
-    if !complete {
-        return Err(WorkerError::DiscoveryTimeout);
-    }
-    selected
-        .lock()
-        .map_err(|_| WorkerError::Registry)?
-        .ok_or(WorkerError::CameraUnavailable)
 }
 
 fn run_pipewire(
@@ -453,54 +444,85 @@ fn run_pipewire(
     let core = context
         .connect_fd(remote, None)
         .map_err(|_| WorkerError::Core)?;
-    let camera_node = match &target {
-        PipeWireTarget::Displays(_) => None,
-        PipeWireTarget::Camera(name) => {
-            let cameras = collect_camera_globals(&loop_, &core)?;
-            if !cameras.iter().any(|camera| camera.id == *name) {
-                return Err(WorkerError::CameraUnavailable);
-            }
-            Some(find_camera_node_id(&loop_, &core, name)?)
+    let is_camera = matches!(&target, PipeWireTarget::Cameras { .. });
+    let wait_for_cameras = matches!(
+        &target,
+        PipeWireTarget::Cameras {
+            require_all: true,
+            ..
         }
-    };
-    let streams = match target {
-        PipeWireTarget::Displays(streams) => streams,
-        PipeWireTarget::Camera(_) => vec![PortalStream {
-            pipewire_serial: None,
-            node_id: camera_node.expect("selected camera node was resolved"),
-            position: None,
-            size: None,
-        }],
+    );
+    let streams: Vec<(PortalStream, String, Option<CameraDevice>)> = match target {
+        PipeWireTarget::Displays(streams) => streams
+            .into_iter()
+            .map(|stream| {
+                let id = display_source_id(&stream);
+                (stream, id, None)
+            })
+            .collect(),
+        PipeWireTarget::Cameras {
+            sources,
+            require_all,
+        } => {
+            let cameras = collect_camera_globals(&loop_, &core)?;
+            if require_all && cameras.len() != sources.len() {
+                return Err(WorkerError::CameraRosterChanged);
+            }
+            let mut streams = Vec::new();
+            for (name, source_id) in sources {
+                let (node_id, camera) = cameras
+                    .iter()
+                    .find(|(_, camera)| camera.id == name)
+                    .ok_or(WorkerError::CameraUnavailable)?;
+                streams.push((
+                    PortalStream {
+                        pipewire_serial: None,
+                        node_id: *node_id,
+                        position: None,
+                        size: None,
+                    },
+                    source_id,
+                    Some(camera.clone()),
+                ));
+            }
+            streams
+        }
     };
     let mut pipewire_streams = Vec::with_capacity(streams.len());
     let mut listeners = Vec::with_capacity(streams.len());
 
     // Register all stream listeners before starting the graph thread.
-    for source in &streams {
+    let mut camera_frames = Vec::new();
+    for (source, source_id, camera) in &streams {
+        let target = camera
+            .as_ref()
+            .map(|camera| camera.id.clone())
+            .unwrap_or_else(|| source.node_id.to_string());
         let props = properties! {
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => if camera_node.is_some() { "Camera" } else { "Screen" },
-            *pw::keys::TARGET_OBJECT => source.node_id.to_string(),
+            *pw::keys::MEDIA_ROLE => if is_camera { "Camera" } else { "Screen" },
+            *pw::keys::TARGET_OBJECT => target,
         };
         let stream = pw::stream::StreamBox::new(
             &core,
-            if camera_node.is_some() {
+            if is_camera {
                 "proctoring-portal-camera"
             } else {
                 "proctoring-portal-screen"
             },
             props,
         )?;
+        let received_frame = Arc::new(AtomicBool::new(false));
+        if let Some(camera) = camera {
+            camera_frames.push((&camera.label, received_frame.clone()));
+        }
         let callback_state = CallbackState {
-            source_id: if camera_node.is_some() {
-                CAMERA_SOURCE_ID.to_owned()
-            } else {
-                display_source_id(source)
-            },
+            source_id: source_id.clone(),
             clock: clock.clone(),
             sender: sender.clone(),
             dropped: Arc::new(AtomicU64::new(0)),
+            received_frame,
             width: source.size.map_or(0, |(width, _)| width.max(0) as u32),
             height: source.size.map_or(0, |(_, height)| height.max(0) as u32),
             pixel_format: String::new(),
@@ -586,6 +608,7 @@ fn run_pipewire(
                     state.dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
+                state.received_frame.store(true, Ordering::Release);
                 let pixels = payload[range].to_vec();
                 let frame = VideoFrame {
                     source_id: state.source_id.clone(),
@@ -605,22 +628,48 @@ fn run_pipewire(
         let mut params =
             [Pod::from_bytes(&params_storage)
                 .expect("serialized SPA format pod must remain valid")];
+        let mut flags = pw::stream::StreamFlags::MAP_BUFFERS;
+        if is_camera {
+            flags |= pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::DONT_RECONNECT;
+        }
         stream.connect(
             spa::utils::Direction::Input,
             Some(source.node_id),
-            pw::stream::StreamFlags::MAP_BUFFERS,
+            flags,
             &mut params,
         )?;
         pipewire_streams.push(stream);
         listeners.push(listener);
     }
 
-    if camera_node.is_none() {
+    if !is_camera {
         let _ = sender.try_send(VideoEvent::Topology {
-            streams: streams.clone(),
+            streams: streams
+                .iter()
+                .map(|(stream, _, _)| stream.clone())
+                .collect(),
         });
     }
     loop_.start();
+    if wait_for_cameras {
+        let deadline = Instant::now() + CAMERA_FRAME_DEADLINE;
+        while let Some((label, _)) = camera_frames
+            .iter()
+            .find(|(_, received)| !received.load(Ordering::Acquire))
+        {
+            if Instant::now() >= deadline {
+                loop_.stop();
+                return Err(WorkerError::Stream { source_id: label.to_string(), reason: "Camera did not produce video. Check permissions and close any other app using it.".into() });
+            }
+            if !matches!(
+                stop.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                loop_.stop();
+                return Ok(());
+            }
+        }
+    }
     let _ = ready.send(Ok(()));
     let _ = stop.recv();
     loop_.stop();
@@ -747,25 +796,27 @@ mod tests {
     }
 
     #[test]
-    fn camera_registry_results_are_unique_and_capped() {
+    fn camera_registry_retains_overflow_to_report_it() {
         let mut devices = Vec::new();
         let first = CameraDevice {
             id: "camera-0".into(),
             label: "Camera 0".into(),
         };
-        insert_camera_device(&mut devices, first.clone());
-        insert_camera_device(&mut devices, first);
+        insert_camera_device(&mut devices, 1, first.clone());
+        insert_camera_device(&mut devices, 2, first);
         for index in 1..=MAX_CAMERA_DEVICES {
             insert_camera_device(
                 &mut devices,
+                index as u32 + 2,
                 CameraDevice {
                     id: format!("camera-{index}"),
                     label: format!("Camera {index}"),
                 },
             );
         }
-        assert_eq!(devices.len(), MAX_CAMERA_DEVICES);
-        assert_eq!(devices[0].id, "camera-0");
+        assert_eq!(devices.len(), MAX_CAMERA_DEVICES + 1);
+        assert_eq!(devices[0].0, 1);
+        assert_eq!(devices[0].1.id, "camera-0");
     }
 
     #[test]

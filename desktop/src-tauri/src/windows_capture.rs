@@ -1,15 +1,16 @@
 //! Bounded Windows acquisition and recording lifecycle for the Tauri shell.
 
+use crate::participant_error::ParticipantError;
 use crate::DesktopState;
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeBackendAvailability, GazeCalibration, GazeCalibrationCollector,
     GazeCalibrationProgress, MediaPipeGazeBackend,
 };
-use proctoring_client_core::Journal;
+use proctoring_client_core::{FailureReason, Journal};
 use proctoring_contracts::ProcessRiskPolicySpec;
 use proctoring_windows_capture::{
-    enumerate_cameras, enumerate_displays, CapturePacket, CaptureRuntime, LiveAudioTap,
-    LiveFrameTap,
+    enumerate_cameras, enumerate_displays, enumerate_microphones, CapturePacket, CaptureRuntime,
+    InputEndpoint, LiveAudioTap, LiveFrameTap,
 };
 use serde::Serialize;
 use std::{
@@ -40,6 +41,7 @@ const MAX_PROBE_SECONDS: u8 = 60;
 pub struct WindowsCaptureDevices {
     pub displays: Vec<DisplaySource>,
     pub cameras: Vec<CameraSource>,
+    pub microphones: Vec<CameraSource>,
 }
 
 #[derive(Clone, Serialize)]
@@ -50,11 +52,19 @@ pub struct DisplaySource {
     pub height: u32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraSource {
     pub id: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedInput {
+    pub id: String,
+    pub label: String,
+    pub source_id: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -174,6 +184,11 @@ struct RecordingControl {
 pub struct WindowsRecordingStatus {
     pub state: String,
     pub session_id: Option<String>,
+    pub recording_id: Option<String>,
+    pub display_ids: Vec<String>,
+    pub camera_device_id: Option<String>,
+    pub cameras: Vec<RecordedInput>,
+    pub microphones: Vec<RecordedInput>,
     pub elapsed_ms: u64,
     pub finalized_segments: u64,
     pub display_frames: u64,
@@ -192,6 +207,11 @@ impl Default for WindowsRecordingStatus {
         Self {
             state: "idle".into(),
             session_id: None,
+            recording_id: None,
+            display_ids: Vec::new(),
+            camera_device_id: None,
+            cameras: Vec::new(),
+            microphones: Vec::new(),
             elapsed_ms: 0,
             finalized_segments: 0,
             display_frames: 0,
@@ -233,7 +253,19 @@ pub fn windows_capture_devices() -> Result<WindowsCaptureDevices, String> {
             label: device.label,
         })
         .collect();
-    Ok(WindowsCaptureDevices { displays, cameras })
+    let microphones = enumerate_microphones()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|device| CameraSource {
+            id: device.id,
+            label: device.label,
+        })
+        .collect();
+    Ok(WindowsCaptureDevices {
+        displays,
+        cameras,
+        microphones,
+    })
 }
 
 #[tauri::command]
@@ -255,6 +287,8 @@ pub fn windows_recording_status(
 pub(crate) fn take_live_frame_receiver(
     state: &WindowsCaptureState,
     session_id: uuid::Uuid,
+    recording_id: &str,
+    source_id: &str,
 ) -> Result<proctoring_windows_capture::LiveFrameReceiver, String> {
     let recording = state
         .recording
@@ -267,6 +301,8 @@ pub(crate) fn take_live_frame_receiver(
     let expected_session_id = session_id.to_string();
     if status.state != "recording"
         || status.session_id.as_deref() != Some(expected_session_id.as_str())
+        || status.recording_id.as_deref() != Some(recording_id)
+        || !status.display_ids.iter().any(|id| id == source_id)
     {
         return Err("Live display requires the matching active Windows recording.".into());
     }
@@ -277,6 +313,7 @@ pub(crate) fn take_live_frame_receiver(
 pub(crate) fn take_live_audio_receiver(
     state: &WindowsCaptureState,
     session_id: uuid::Uuid,
+    recording_id: &str,
     publish_microphone: bool,
     publish_system_audio: bool,
 ) -> Result<proctoring_windows_capture::LiveAudioReceiver, String> {
@@ -291,6 +328,7 @@ pub(crate) fn take_live_audio_receiver(
     let expected_session_id = session_id.to_string();
     if status.state != "recording"
         || status.session_id.as_deref() != Some(expected_session_id.as_str())
+        || status.recording_id.as_deref() != Some(recording_id)
     {
         return Err("Live audio requires the matching active Windows recording.".into());
     }
@@ -313,6 +351,7 @@ pub(crate) fn take_live_audio_receiver(
 pub(crate) fn take_live_camera_receiver(
     state: &WindowsCaptureState,
     session_id: uuid::Uuid,
+    recording_id: &str,
 ) -> Result<proctoring_windows_capture::LiveFrameReceiver, String> {
     let recording = state
         .recording
@@ -325,6 +364,7 @@ pub(crate) fn take_live_camera_receiver(
     let expected_session_id = session_id.to_string();
     if status.state != "recording"
         || status.session_id.as_deref() != Some(expected_session_id.as_str())
+        || status.recording_id.as_deref() != Some(recording_id)
     {
         return Err("Live camera requires the matching active Windows recording.".into());
     }
@@ -342,16 +382,101 @@ pub async fn windows_recording_start(
     camera_device_id: String,
     system_audio: bool,
     microphone: bool,
-) -> Result<WindowsRecordingStatus, String> {
-    validate_displays(&display_ids)?;
-    if camera_device_id.trim().is_empty() || !microphone {
-        return Err("Select a camera and microphone before starting Windows recording.".into());
-    }
-    if system_audio && !microphone {
-        return Err("System audio capture requires the microphone selection.".into());
-    }
+    capture_all: Option<bool>,
+    camera_device_ids: Option<Vec<String>>,
+    microphone_device_ids: Option<Vec<String>>,
+    reviewer_live: Option<bool>,
+    expected_policy: Option<crate::live_policy::RecordingPolicy>,
+) -> Result<WindowsRecordingStatus, ParticipantError> {
+    let capture_all = capture_all.unwrap_or(false);
     let session_uuid = uuid::Uuid::parse_str(&session_id)
         .map_err(|_| "Session identifier is invalid.".to_owned())?;
+    let _transition = crate::recording_start_guard(&app, session_uuid)?;
+    let live_settings = crate::live_policy::check_start(
+        session_uuid,
+        capture_all,
+        reviewer_live == Some(true),
+        expected_policy.as_ref(),
+    )
+    .await?;
+    validate_displays(&display_ids, if capture_all { 32 } else { 4 })?;
+    if camera_device_id.trim().is_empty() || !microphone {
+        return Err("A camera and microphone must be available to start recording.".into());
+    }
+    let (cameras, microphones) = if capture_all {
+        let inventory = tauri::async_runtime::spawn_blocking(windows_capture_devices)
+            .await
+            .map_err(|error| format!("Windows device discovery stopped: {error}"))??;
+        if inventory
+            .displays
+            .iter()
+            .map(|display| display.id.as_str())
+            .collect::<HashSet<_>>()
+            != display_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<HashSet<_>>()
+        {
+            return Err(ParticipantError::new(
+                FailureReason::DevicesChanged,
+                "The available displays changed. Refresh devices and try again.",
+            ));
+        }
+        for (discovered, requested) in [
+            (&inventory.cameras, camera_device_ids.as_deref()),
+            (&inventory.microphones, microphone_device_ids.as_deref()),
+        ] {
+            let expected = discovered
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<HashSet<_>>();
+            if requested.map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>())
+                != Some(expected)
+            {
+                return Err(ParticipantError::new(
+                    FailureReason::DevicesChanged,
+                    "The available cameras or microphones changed. Refresh devices and try again.",
+                ));
+            }
+        }
+        let to_recorded = |kind, device: CameraSource| RecordedInput {
+            source_id: crate::capture::device_source_id(kind, &device.id),
+            id: device.id,
+            label: device.label,
+        };
+        let mut cameras = inventory
+            .cameras
+            .into_iter()
+            .map(|device| to_recorded("camera", device))
+            .collect::<Vec<_>>();
+        let mut microphones = inventory
+            .microphones
+            .into_iter()
+            .map(|device| to_recorded("audio:microphone", device))
+            .collect::<Vec<_>>();
+        cameras.sort_by(|a, b| a.id.cmp(&b.id));
+        microphones.sort_by(|a, b| a.id.cmp(&b.id));
+        if cameras.is_empty() || microphones.is_empty() {
+            return Err("A camera and microphone must be available to start recording.".into());
+        }
+        if display_ids.len() + cameras.len() + microphones.len() + usize::from(system_audio) > 32 {
+            return Err("Recording supports up to 32 simultaneous sources.".into());
+        }
+        (cameras, microphones)
+    } else {
+        (
+            vec![RecordedInput {
+                id: camera_device_id,
+                source_id: "windows.camera.selected".into(),
+                label: "Recording camera".into(),
+            }],
+            vec![RecordedInput {
+                id: "default".into(),
+                source_id: "windows.wasapi.microphone.default-capture".into(),
+                label: "Default Windows microphone".into(),
+            }],
+        )
+    };
     let local_session = desktop
         .journal
         .lock()
@@ -376,7 +501,10 @@ pub async fn windows_recording_start(
     if started_at_unix_ms >= recording_deadline_unix_ms
         || upload_deadline_unix_ms < recording_deadline_unix_ms
     {
-        return Err("The admitted recording window has expired or is invalid.".into());
+        return Err(ParticipantError::new(
+            FailureReason::RecordingWindowExpired,
+            "The admitted recording window has expired or is invalid.",
+        ));
     }
     let process_risk_policy = match crate::auth::cached_session_process_risk_policy(session_uuid) {
         Ok(Some(policy)) => Some(policy),
@@ -440,9 +568,32 @@ pub async fn windows_recording_start(
     let live_camera_tap = state.live_camera_tap.clone();
     let live_audio_tap = state.live_audio_tap.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    let recording_id = uuid::Uuid::new_v4().to_string();
+    let preview = desktop.preview.clone();
+    let endpoints = |devices: &[RecordedInput]| {
+        devices
+            .iter()
+            .map(|device| InputEndpoint {
+                device_id: device.id.clone(),
+                label: device.label.clone(),
+                source_id: device.source_id.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let worker_cameras = endpoints(&cameras);
+    let worker_microphones = if capture_all {
+        endpoints(&microphones)
+    } else {
+        Vec::new()
+    };
     let status = Arc::new(Mutex::new(WindowsRecordingStatus {
         state: "starting".into(),
         session_id: Some(session_id),
+        recording_id: Some(recording_id.clone()),
+        display_ids: display_ids.clone(),
+        camera_device_id: cameras.first().map(|device| device.id.clone()),
+        cameras,
+        microphones,
         microphone_captured: microphone,
         system_audio_captured: system_audio,
         ..WindowsRecordingStatus::default()
@@ -450,7 +601,6 @@ pub async fn windows_recording_start(
     let worker_status = Arc::clone(&status);
     let worker_stop = Arc::clone(&stop);
     let worker_displays = display_ids.clone();
-    let worker_camera = camera_device_id.clone();
     let gaze_calibration = Arc::clone(&state.gaze_calibration);
     {
         let mut gaze = gaze_calibration
@@ -498,15 +648,25 @@ pub async fn windows_recording_start(
     if let Some(existing) = recording.worker.take() {
         let _ = existing.join();
     }
+    let reviewer = app
+        .state::<crate::reviewer_live::ReviewerLive>()
+        .inner()
+        .clone();
+    let reviewer_feed = reviewer.clone();
+    let reviewer_id = recording_id.clone();
     let worker = thread::Builder::new()
         .name("proctoring-windows-recorder".into())
         .spawn(move || {
             recording::run_recording(
                 session_uuid,
+                recording_id,
+                preview,
+                reviewer_feed,
                 worker_displays,
-                worker_camera,
+                worker_cameras,
+                worker_microphones,
                 system_audio,
-                microphone,
+                !capture_all,
                 AdmittedRecordingWindow {
                     session_id: session_uuid,
                     started_at_unix_ms,
@@ -530,10 +690,38 @@ pub async fn windows_recording_start(
     recording.status = Arc::clone(&status);
     drop(recording);
     drop(probe);
-    status
+    let snapshot = status
         .lock()
-        .map(|value| value.clone())
-        .map_err(|_| "Windows recording status lock unavailable".to_owned())
+        .map_err(|_| "Windows recording status lock unavailable")?
+        .clone();
+    if capture_all {
+        use crate::reviewer_live::Source;
+        use proctoring_contracts::LiveMediaSource as Kind;
+        let mut sources = snapshot
+            .display_ids
+            .iter()
+            .map(|id| Source {
+                id: id.clone(),
+                kind: Kind::ScreenShare,
+            })
+            .chain(snapshot.cameras.iter().map(|device| Source {
+                id: device.source_id.clone(),
+                kind: Kind::Camera,
+            }))
+            .chain(snapshot.microphones.iter().map(|device| Source {
+                id: device.source_id.clone(),
+                kind: Kind::Microphone,
+            }))
+            .collect::<Vec<_>>();
+        if system_audio {
+            sources.push(Source {
+                id: "windows.wasapi.system-loopback.default-render".into(),
+                kind: Kind::SystemAudio,
+            });
+        }
+        reviewer.arm(app, session_uuid, reviewer_id, sources, live_settings);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -702,19 +890,27 @@ pub async fn windows_recording_stop(
     window: Window,
     state: State<'_, WindowsCaptureState>,
     live_publisher: State<'_, crate::windows_live_publisher::WindowsLivePublisherState>,
-) -> Result<WindowsRecordingStatus, String> {
+    recording_id: String,
+) -> Result<WindowsRecordingStatus, ParticipantError> {
     let (stop, worker, status) = {
         let mut recording = state
             .recording
             .lock()
             .map_err(|_| "Windows recording control lock unavailable")?;
-        if let Some(stop) = &recording.stop {
-            stop.store(true, Ordering::Relaxed);
-        }
-        if let Ok(mut status) = recording.status.lock() {
-            if matches!(status.state.as_str(), "starting" | "recording") {
-                status.state = "stopping".into();
+        {
+            let mut status = recording
+                .status
+                .lock()
+                .map_err(|_| "Windows recording status unavailable.")?;
+            if status.recording_id.as_deref() != Some(recording_id.as_str())
+                || status.state != "recording"
+            {
+                return Err(ParticipantError::new(
+                    FailureReason::RecordingChanged,
+                    "The recording changed before it could be stopped.",
+                ));
             }
+            status.state = "stopping".into();
         }
         (
             recording.stop.take(),
@@ -722,6 +918,9 @@ pub async fn windows_recording_stop(
             Arc::clone(&recording.status),
         )
     };
+    window
+        .state::<crate::reviewer_live::ReviewerLive>()
+        .stop_capture(&recording_id);
     if let Some(stop) = stop {
         stop.store(true, Ordering::Relaxed);
     }
@@ -766,10 +965,11 @@ pub async fn windows_recording_stop(
         }
     }
     worker_result?;
-    status
+    let snapshot = status
         .lock()
-        .map(|value| value.clone())
-        .map_err(|_| "Windows recording status lock unavailable".to_owned())
+        .map_err(|_| "Windows recording status lock unavailable")?
+        .clone();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -798,7 +998,7 @@ pub fn windows_capture_probe_start(
     microphone: bool,
     duration_seconds: Option<u8>,
 ) -> Result<WindowsCaptureProbeStatus, String> {
-    validate_displays(&display_ids)?;
+    validate_displays(&display_ids, 4)?;
     let duration_seconds = duration_seconds.unwrap_or(10).clamp(1, MAX_PROBE_SECONDS);
     let mut control = state
         .control
@@ -918,9 +1118,9 @@ pub fn windows_capture_probe_stop(
     Ok(status)
 }
 
-fn validate_displays(display_ids: &[String]) -> Result<(), String> {
-    if display_ids.is_empty() || display_ids.len() > 4 {
-        return Err("select between one and four displays for the diagnostic probe".into());
+fn validate_displays(display_ids: &[String], limit: usize) -> Result<(), String> {
+    if display_ids.is_empty() || display_ids.len() > limit {
+        return Err(format!("Capture requires between 1 and {limit} displays."));
     }
     let unique: HashSet<&str> = display_ids.iter().map(String::as_str).collect();
     if unique.len() != display_ids.len() || display_ids.iter().any(|id| id.trim().is_empty()) {

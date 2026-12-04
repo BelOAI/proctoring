@@ -26,6 +26,8 @@ pub enum AudioRole {
 pub struct AudioDevice {
     pub id: String,
     pub label: String,
+    pub role: Option<AudioRole>,
+    pub default_monitor: bool,
 }
 
 #[derive(Debug)]
@@ -51,8 +53,15 @@ pub fn enumerate_audio_devices() -> Result<Vec<AudioDevice>, CaptureError> {
         .map_err(CaptureError::from_cpal)?
         .filter_map(|device| {
             let id = device.id().ok()?.to_string();
-            let label = device.to_string();
-            Some(AudioDevice { id, label })
+            let description = device.description().ok()?;
+            let default_monitor = description.extended().any(|line| line == "PipeWire input: default monitor");
+            let role = description.extended().find_map(|line| match line {
+                "PipeWire input: source" => Some(AudioRole::Microphone),
+                "PipeWire input: monitor" | "PipeWire input: default monitor" => Some(AudioRole::SystemAudio),
+                _ => None,
+            });
+            let label = if default_monitor { "Default system audio".to_owned() } else { description.name().to_owned() };
+            Some(AudioDevice { id, label, role, default_monitor })
         })
         .collect();
     Ok(devices)

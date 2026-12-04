@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import CoreMedia
+import CoreVideo
 import CoreGraphics
 import AppKit
 import AudioToolbox
@@ -206,6 +207,7 @@ private final class LiveVideoFrameQueue: @unchecked Sendable {
         displaySourceID = sourceID
         frames.removeAll(keepingCapacity: false)
         queuedBytes = 0
+        droppedSinceLastFrame = 0
         condition.unlock()
     }
 
@@ -227,7 +229,7 @@ private final class LiveVideoFrameQueue: @unchecked Sendable {
         guard pixels.count == sample.payloadByteCount else { return }
         condition.lock()
         defer { condition.unlock() }
-        guard enabled else { return }
+        guard enabled, displaySourceID == sample.sourceID else { return }
         while !frames.isEmpty && (frames.count >= capacity || queuedBytes + pixels.count > maximumQueuedBytes) {
             queuedBytes -= frames.removeFirst().pixels.count
             if droppedSinceLastFrame < UInt64.max { droppedSinceLastFrame += 1 }
@@ -537,6 +539,125 @@ private final class OperationCompletion: @unchecked Sendable {
     }
 }
 
+// The Rust context belongs to the capture handle's owner and stays alive
+// until stop joins the consumer queue. The receiver borrows each sample
+// only for the duration of these synchronous calls.
+public typealias ReviewerSubscriptionCallback = @convention(c) (UnsafeRawPointer, UnsafePointer<CChar>) -> Bool
+public typealias ReviewerVideoCallback = @convention(c) (UnsafeRawPointer, UnsafePointer<CChar>, UInt32, UInt32, UInt32, UnsafeRawPointer, Int) -> Void
+public typealias ReviewerAudioCallback = @convention(c) (UnsafeRawPointer, UnsafePointer<CChar>, UInt64, UInt32, UInt16, UInt16, UInt32, Bool, UnsafeRawPointer, Int) -> Void
+
+private struct ReviewerMediaFeed {
+    let context: UnsafeRawPointer
+    let subscribed: ReviewerSubscriptionCallback
+    let video: ReviewerVideoCallback
+    let audio: ReviewerAudioCallback
+
+    func offer(_ sample: CaptureSample) {
+        guard sample.sourceID.withCString({ subscribed(context, $0) }) else { return }
+        switch sample.source {
+        case .display, .camera:
+            guard let buffer = CMSampleBufferGetImageBuffer(sample.nativeSampleBuffer),
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let bytes = CVPixelBufferGetBaseAddress(buffer) else { return }
+            sample.sourceID.withCString { source in
+                video(context, source, UInt32(CVPixelBufferGetWidth(buffer)), UInt32(CVPixelBufferGetHeight(buffer)),
+                      UInt32(CVPixelBufferGetBytesPerRow(buffer)), bytes, CVPixelBufferGetDataSize(buffer))
+            }
+        case .microphone, .systemAudio:
+            offerAudio(sample)
+        }
+    }
+
+    private func offerAudio(_ sample: CaptureSample) {
+        guard let description = CMSampleBufferGetFormatDescription(sample.nativeSampleBuffer),
+              let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+              format.mFormatID == kAudioFormatLinearPCM,
+              format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              (1...8).contains(format.mChannelsPerFrame), [16, 24, 32, 64].contains(format.mBitsPerChannel),
+              (8_000...192_000).contains(format.mSampleRate) else { return }
+        let floating = format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let sampleBytes = Int(format.mBitsPerChannel / 8)
+        let channels = Int(format.mChannelsPerFrame)
+        let alignment = channels * sampleBytes
+        let frames = CMSampleBufferGetNumSamples(sample.nativeSampleBuffer)
+        guard frames > 0, frames <= Int(format.mSampleRate) / 4 else { return }
+
+        func send(_ bytes: UnsafeRawPointer, _ count: Int) {
+            sample.sourceID.withCString { source in
+                audio(context, source, sample.timestampNanoseconds, UInt32(format.mSampleRate),
+                      UInt16(channels), UInt16(format.mBitsPerChannel), UInt32(alignment), floating, bytes, count)
+            }
+        }
+
+        if format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0 {
+            guard format.mBytesPerFrame == UInt32(alignment) else { return }
+            if let block = CMSampleBufferGetDataBuffer(sample.nativeSampleBuffer) {
+                var available = 0
+                var total = 0
+                var pointer: UnsafeMutablePointer<Int8>?
+                if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &available,
+                                               totalLengthOut: &total, dataPointerOut: &pointer) == noErr,
+                   let pointer, available >= frames * alignment {
+                    send(pointer, frames * alignment)
+                    return
+                }
+            }
+            sample.payload.withUnsafeBytes { bytes in
+                if let address = bytes.baseAddress, bytes.count >= frames * alignment {
+                    send(address, frames * alignment)
+                }
+            }
+            return
+        }
+
+        guard format.mBytesPerFrame == UInt32(sampleBytes) else { return }
+        let sampleBuffer = sample.nativeSampleBuffer
+        var listSize = 0
+        _ = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &listSize, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil
+        )
+        guard listSize > 0, listSize <= 4096 else { return }
+        let listStorage = UnsafeMutableRawPointer.allocate(byteCount: listSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { listStorage.deallocate() }
+        let list = listStorage.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var backing: CMBlockBuffer?
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: list, bufferListSize: listSize,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &backing
+        ) == noErr else { return }
+        withExtendedLifetime(backing) {
+            let planes = UnsafeMutableAudioBufferListPointer(list)
+            guard planes.count == channels,
+                  planes.allSatisfy({ $0.mNumberChannels == 1 && $0.mData != nil && Int($0.mDataByteSize) >= frames * sampleBytes })
+            else { return }
+            var packed = Data(count: frames * alignment)
+            packed.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+                guard let output = output.baseAddress else { return }
+                for (channel, plane) in planes.enumerated() {
+                    guard let input = plane.mData else { return }
+                    for frame in 0..<frames {
+                        output.advanced(by: frame * alignment + channel * sampleBytes)
+                            .copyMemory(from: input.advanced(by: frame * sampleBytes), byteCount: sampleBytes)
+                    }
+                }
+                send(output, frames * alignment)
+            }
+        }
+    }
+}
+
+@_cdecl("proctoring_macos_capture_set_reviewer_feed")
+public func proctoring_macos_capture_set_reviewer_feed(
+    _ handle: UnsafeMutableRawPointer, _ context: UnsafeRawPointer,
+    _ subscribed: ReviewerSubscriptionCallback, _ video: ReviewerVideoCallback, _ audio: ReviewerAudioCallback
+) {
+    Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+        .reviewerFeed = ReviewerMediaFeed(context: context, subscribed: subscribed, video: video, audio: audio)
+}
+
 private final class MacCaptureHandle: @unchecked Sendable {
     let coordinator: CaptureCoordinator
     let recorder: SegmentRecorder
@@ -547,8 +668,12 @@ private final class MacCaptureHandle: @unchecked Sendable {
     let liveSystemAudioQueue: LiveMicrophoneQueue
     let gazeFrameQueue: GazeVideoFrameQueue
     let ocrFrameQueue: OCRVideoFrameQueue
+    let recordingPreview = RecordingPreview()
+    fileprivate var reviewerFeed: ReviewerMediaFeed?
     private let originNanoseconds: UInt64
     private var inputActivityMonitor: InputActivityMonitor?
+    private var primaryCameraID = ""
+    private var primaryMicrophoneID = ""
 
     private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
@@ -592,14 +717,17 @@ private final class MacCaptureHandle: @unchecked Sendable {
         let completion = OperationCompletion()
         let coordinator = self.coordinator
         liveFrameQueue.selectDisplay(sourceID: "display:\(selection.displayIDs[0])")
-        liveCameraFrameQueue.selectCamera(sourceID: "camera:\(selection.cameraUniqueID)")
+        primaryCameraID = "camera:\(selection.cameraUniqueIDs[0])"
+        primaryMicrophoneID = "microphone:\(selection.microphoneUniqueIDs[0])"
+        liveCameraFrameQueue.selectCamera(sourceID: primaryCameraID)
         liveSystemAudioQueue.setEnabled(false)
         Task.detached {
             do {
                 try await coordinator.start(
                     displayIDs: selection.displayIDs,
-                    cameraUniqueID: selection.cameraUniqueID,
-                    microphoneUniqueID: selection.microphoneUniqueID
+                    cameraUniqueIDs: selection.cameraUniqueIDs,
+                    microphoneUniqueIDs: selection.microphoneUniqueIDs,
+                    recordSystemAudio: selection.recordSystemAudio
                 )
                 completion.finish()
             } catch {
@@ -670,12 +798,14 @@ private final class MacCaptureHandle: @unchecked Sendable {
                 if case .sample(let sample) = event {
                     liveFrameQueue.push(sample)
                     liveCameraFrameQueue.push(sample)
-                    liveMicrophoneQueue.push(sample)
+                    if sample.sourceID == primaryMicrophoneID { liveMicrophoneQueue.push(sample) }
                     liveSystemAudioQueue.push(sample)
-                    gazeFrameQueue.push(sample)
+                    if sample.sourceID == primaryCameraID { gazeFrameQueue.push(sample) }
                     ocrFrameQueue.push(sample)
+                    reviewerFeed?.offer(sample)
                 }
                 recorder.consume(event)
+                if case .sample(let sample) = event { recordingPreview.offer(sample) }
                 continue
             }
             let hostTime = CMTimeConvertScale(
@@ -697,14 +827,16 @@ private final class MacCaptureHandle: @unchecked Sendable {
 
 private struct CaptureSelection {
     let displayIDs: [UInt32]
-    let cameraUniqueID: String
-    let microphoneUniqueID: String
+    let cameraUniqueIDs: [String]
+    let microphoneUniqueIDs: [String]
+    let recordSystemAudio: Bool
 
     init(sourceIDs: [String]) throws {
         var displays: [UInt32] = []
         var cameras: [String] = []
         var microphones: [String] = []
-        for sourceID in Set(sourceIDs) {
+        var seen = Set<String>()
+        for sourceID in sourceIDs where seen.insert(sourceID).inserted {
             if sourceID.hasPrefix("display:"),
                let displayID = UInt32(sourceID.dropFirst("display:".count)) {
                 displays.append(displayID)
@@ -720,11 +852,12 @@ private struct CaptureSelection {
             }
         }
         guard !displays.isEmpty else { throw CaptureFFIError.selection("at least one display source is required") }
-        guard cameras.count == 1 else { throw CaptureFFIError.selection("select exactly one camera source") }
-        guard microphones.count == 1 else { throw CaptureFFIError.selection("select exactly one microphone source") }
+        guard !cameras.isEmpty else { throw CaptureFFIError.selection("at least one camera is required") }
+        guard !microphones.isEmpty else { throw CaptureFFIError.selection("at least one microphone is required") }
         displayIDs = displays.sorted()
-        cameraUniqueID = cameras[0]
-        microphoneUniqueID = microphones[0]
+        cameraUniqueIDs = cameras
+        microphoneUniqueIDs = microphones
+        recordSystemAudio = seen.contains("systemAudio:auto")
     }
 }
 
@@ -812,14 +945,9 @@ public func proctoring_macos_capture_enumerate(
     let result = NativeResultBox()
     Task.detached {
         do {
-            let identifiers = try await CaptureCoordinator.enumerateSources()
-            let sources: [[String: String]] = identifiers.compactMap { identifier in
-                let kind: String
-                if identifier.hasPrefix("display:") { kind = "display" }
-                else if identifier.hasPrefix("camera:") { kind = "camera" }
-                else if identifier.hasPrefix("microphone:") { kind = "microphone" }
-                else { return nil }
-                return ["id": identifier, "label": identifier, "kind": kind]
+            let devices = try await CaptureCoordinator.enumerateDevices()
+            let sources = devices.map { device in
+                ["id": device.id, "label": device.label, "kind": device.kind.rawValue]
             }
             let includesDisplay = sources.contains { $0["kind"] == "display" }
             var completeSources = sources
@@ -933,6 +1061,46 @@ public func proctoring_macos_capture_next_event(
     }
     eventJSON.pointee = duplicated
     return 1
+}
+
+@_cdecl("proctoring_macos_capture_preview")
+public func proctoring_macos_capture_preview(
+    _ handle: UnsafeMutableRawPointer?,
+    _ sourceID: UnsafePointer<CChar>?,
+    _ width: UnsafeMutablePointer<UInt32>,
+    _ height: UnsafeMutablePointer<UInt32>,
+    _ pixels: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ pixelCount: UnsafeMutablePointer<Int>
+) -> Int32 {
+    pixels.pointee = nil
+    pixelCount.pointee = 0
+    guard let handle, let sourceID else { return -1 }
+    let capture = Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+    guard let value = capture.recordingPreview.request(String(cString: sourceID)) else { return 0 }
+    switch value {
+    case .audio(let level):
+        width.pointee = UInt32(level * 10_000)
+        return 2
+    case .video(let frame):
+        guard let storage = malloc(frame.rgb.count)?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+        frame.rgb.copyBytes(to: storage, count: frame.rgb.count)
+        width.pointee = UInt32(frame.width)
+        height.pointee = UInt32(frame.height)
+        pixels.pointee = storage
+        pixelCount.pointee = frame.rgb.count
+        return 1
+    }
+}
+
+@_cdecl("proctoring_macos_capture_select_live_display")
+public func proctoring_macos_capture_select_live_display(
+    _ handle: UnsafeMutableRawPointer?,
+    _ sourceID: UnsafePointer<CChar>?
+) -> Int32 {
+    guard let handle, let sourceID else { return -1 }
+    Unmanaged<MacCaptureHandle>.fromOpaque(handle).takeUnretainedValue()
+        .liveFrameQueue.selectDisplay(sourceID: String(cString: sourceID))
+    return 0
 }
 
 @_cdecl("proctoring_macos_capture_set_live_frames")

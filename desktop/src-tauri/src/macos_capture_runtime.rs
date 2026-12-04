@@ -10,13 +10,14 @@ use crate::macos_capture::{
 };
 #[path = "macos_ocr.rs"]
 mod macos_ocr;
+use crate::participant_error::ParticipantError;
 use macos_ocr::MacOcrSampler;
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeAnalyzer, GazeBackend, GazeBackendAvailability, GazeCalibration,
     GazeCalibrationCollector, GazeFeatures, GazeObservation, GazeProvenance, GazeState,
     MediaPipeGazeBackend,
 };
-use proctoring_client_core::Journal;
+use proctoring_client_core::{FailureReason, Journal};
 use proctoring_contracts::{
     fmp4::{self, TrackKind},
     CoverageRange, CoverageState, ProcessRiskPolicySpec,
@@ -35,7 +36,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::State;
+use tauri::{Manager, State};
 use uuid::Uuid;
 
 const NATIVE_EVENT_POLL_MS: u32 = 100;
@@ -49,6 +50,8 @@ pub struct MacCaptureStatus {
     pub state: String,
     pub session_id: Option<String>,
     pub origin_nanoseconds: Option<u64>,
+    pub recording_id: Option<String>,
+    pub source_ids: Vec<String>,
     pub last_error: Option<String>,
     pub imported_segments: u64,
     pub coverage_records: u64,
@@ -60,6 +63,8 @@ impl Default for MacCaptureStatus {
             state: "idle".into(),
             session_id: None,
             origin_nanoseconds: None,
+            recording_id: None,
+            source_ids: Vec::new(),
             last_error: None,
             imported_segments: 0,
             coverage_records: 0,
@@ -69,6 +74,7 @@ impl Default for MacCaptureStatus {
 
 pub struct MacCaptureState {
     commands: Sender<WorkerCommand>,
+    preview_requested: Arc<AtomicBool>,
     status: Arc<Mutex<MacCaptureStatus>>,
     journal: Arc<Mutex<Journal>>,
     evidence_root: PathBuf,
@@ -166,6 +172,7 @@ impl MacCaptureState {
             .map_err(|error| format!("could not start macOS capture worker: {error}"))?;
         Ok(Self {
             commands,
+            preview_requested: Arc::new(AtomicBool::new(false)),
             status,
             journal,
             evidence_root,
@@ -173,6 +180,36 @@ impl MacCaptureState {
             gaze_calibration,
             active_source_ids,
         })
+    }
+
+    pub(crate) async fn preview(
+        &self,
+        recording_id: String,
+        source_ids: Vec<String>,
+    ) -> Result<Vec<(String, crate::recording_preview::Sample)>, String> {
+        if self.preview_requested.swap(true, Ordering::AcqRel) {
+            return Ok(Vec::new());
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        if self
+            .commands
+            .send(WorkerCommand::Preview {
+                recording_id,
+                source_ids,
+                response,
+                pending: self.preview_requested.clone(),
+            })
+            .is_err()
+        {
+            self.preview_requested.store(false, Ordering::Release);
+            return Err("macOS capture worker has stopped.".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            receiver.recv_timeout(Duration::from_millis(500))
+        })
+        .await
+        .map_err(|_| "macOS preview worker is unavailable.".to_owned())?
+        .unwrap_or(Ok(Vec::new()))
     }
 
     pub fn status(&self) -> Result<MacCaptureStatus, String> {
@@ -199,6 +236,8 @@ impl MacCaptureState {
     pub async fn start_live_frame_feed(
         &self,
         session_id: Uuid,
+        recording_id: String,
+        source_id: String,
         include_microphone: bool,
         include_camera: bool,
         include_system_audio: bool,
@@ -231,6 +270,8 @@ impl MacCaptureState {
         self.commands
             .send(WorkerCommand::StartLiveFrameFeed {
                 session_id,
+                recording_id,
+                source_id,
                 sender,
                 enabled: Arc::clone(&enabled),
                 submit_gate: Arc::clone(&submit_gate),
@@ -359,6 +400,7 @@ impl Drop for MacCaptureState {
 
 enum WorkerCommand {
     Start {
+        reviewer_feed: crate::reviewer_live::ReviewerLive,
         session_id: String,
         source_ids: Vec<String>,
         process_risk_policy: Option<ProcessRiskPolicySpec>,
@@ -366,10 +408,19 @@ enum WorkerCommand {
         response: SyncSender<Result<MacCaptureStatus, String>>,
     },
     Stop {
+        recording_id: String,
         response: SyncSender<Result<MacCaptureStatus, String>>,
+    },
+    Preview {
+        recording_id: String,
+        source_ids: Vec<String>,
+        response: SyncSender<Result<Vec<(String, crate::recording_preview::Sample)>, String>>,
+        pending: Arc<AtomicBool>,
     },
     StartLiveFrameFeed {
         session_id: Uuid,
+        recording_id: String,
+        source_id: String,
         sender: SyncSender<MacLiveFrame>,
         enabled: Arc<AtomicBool>,
         submit_gate: Arc<Mutex<()>>,
@@ -391,6 +442,8 @@ enum WorkerCommand {
 
 struct ActiveCapture {
     session_id: Uuid,
+    recording_id: String,
+    source_ids: Vec<String>,
     origin_nanoseconds: u64,
     recording_deadline: i64,
     staging_directory: PathBuf,
@@ -790,12 +843,43 @@ pub fn mac_capture_status(state: State<'_, MacCaptureState>) -> Result<MacCaptur
 
 #[tauri::command]
 pub async fn mac_capture_start(
+    app: tauri::AppHandle,
     state: State<'_, MacCaptureState>,
     session_id: String,
     source_ids: Vec<String>,
-) -> Result<MacCaptureStatus, String> {
+    capture_all: Option<bool>,
+    reviewer_live: Option<bool>,
+    expected_policy: Option<crate::live_policy::RecordingPolicy>,
+) -> Result<MacCaptureStatus, ParticipantError> {
     let session_uuid =
         Uuid::parse_str(&session_id).map_err(|error| format!("invalid session ID: {error}"))?;
+    let _transition = crate::recording_start_guard(&app, session_uuid)?;
+    let live_settings = crate::live_policy::check_start(
+        session_uuid,
+        capture_all == Some(true),
+        reviewer_live == Some(true),
+        expected_policy.as_ref(),
+    )
+    .await?;
+    if capture_all == Some(true) {
+        let inventory = mac_capture_devices().await?;
+        let expected = inventory
+            .iter()
+            .filter(|source| source.id != "systemAudio:auto")
+            .map(|source| source.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let requested = source_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != "systemAudio:auto")
+            .collect::<std::collections::HashSet<_>>();
+        if expected != requested {
+            return Err(ParticipantError::new(
+                FailureReason::DevicesChanged,
+                "The available recording devices changed. Refresh devices and try again.",
+            ));
+        }
+    }
     let (process_risk_policy, process_risk_unavailable_reason) =
         match crate::auth::cached_session_process_risk_policy(session_uuid) {
             Ok(Some(policy)) => (Some(policy), None),
@@ -824,8 +908,14 @@ pub async fn mac_capture_start(
             ),
         };
     let command_source_ids = source_ids.clone();
+    let reviewer = app
+        .state::<crate::reviewer_live::ReviewerLive>()
+        .inner()
+        .clone();
+    let reviewer_feed = reviewer.clone();
     let capture_status = request_worker(state.commands.clone(), move |response| {
         WorkerCommand::Start {
+            reviewer_feed,
             session_id,
             source_ids: command_source_ids,
             process_risk_policy,
@@ -835,6 +925,36 @@ pub async fn mac_capture_start(
     })
     .await?;
     if capture_status.state == "recording" {
+        if capture_all == Some(true) {
+            if let Some(id) = capture_status.recording_id.clone() {
+                use proctoring_contracts::LiveMediaSource as Kind;
+                let system_display = source_ids
+                    .iter()
+                    .filter_map(|source| source.strip_prefix("display:")?.parse::<u32>().ok())
+                    .min();
+                let inputs = source_ids
+                    .iter()
+                    .filter_map(|source| {
+                        let (id, kind) = if source.starts_with("display:") {
+                            (source.clone(), Kind::ScreenShare)
+                        } else if source.starts_with("camera:") {
+                            (source.clone(), Kind::Camera)
+                        } else if source.starts_with("microphone:") {
+                            (source.clone(), Kind::Microphone)
+                        } else if source == "systemAudio:auto" {
+                            (
+                                format!("systemAudio:{}", system_display?),
+                                Kind::SystemAudio,
+                            )
+                        } else {
+                            return None;
+                        };
+                        Some(crate::reviewer_live::Source { id, kind })
+                    })
+                    .collect();
+                reviewer.arm(app, session_uuid, id, inputs, live_settings);
+            }
+        }
         *state
             .active_source_ids
             .lock()
@@ -848,10 +968,23 @@ pub async fn mac_capture_stop(
     window: tauri::Window,
     state: State<'_, MacCaptureState>,
     publisher: State<'_, crate::macos_live_publisher::MacLivePublisherState>,
-) -> Result<MacCaptureStatus, String> {
+    recording_id: String,
+) -> Result<MacCaptureStatus, ParticipantError> {
+    if state.status()?.recording_id.as_deref() != Some(recording_id.as_str()) {
+        return Err(ParticipantError::new(
+            FailureReason::RecordingChanged,
+            "The recording changed before it could be stopped.",
+        ));
+    }
+    window
+        .state::<crate::reviewer_live::ReviewerLive>()
+        .stop_capture(&recording_id);
     let publisher_result = crate::macos_live_publisher::stop_for_capture(&publisher).await;
-    let mut capture_status = request_worker(state.commands.clone(), |response| {
-        WorkerCommand::Stop { response }
+    let mut capture_status = request_worker(state.commands.clone(), move |response| {
+        WorkerCommand::Stop {
+            recording_id,
+            response,
+        }
     })
     .await?;
     if capture_status.state == "idle" || capture_status.state == "failed" {
@@ -1257,6 +1390,7 @@ fn handle_command(
 ) -> bool {
     match command {
         WorkerCommand::Start {
+            reviewer_feed,
             session_id,
             source_ids,
             process_risk_policy,
@@ -1264,6 +1398,7 @@ fn handle_command(
             response,
         } => {
             let result = start_capture(
+                reviewer_feed,
                 &session_id,
                 &source_ids,
                 process_risk_policy,
@@ -1277,8 +1412,18 @@ fn handle_command(
             let _ = response.send(result);
             false
         }
-        WorkerCommand::Stop { response } => {
-            let result = stop_capture(active, journal, status, "user");
+        WorkerCommand::Stop {
+            recording_id,
+            response,
+        } => {
+            let result = if active
+                .as_ref()
+                .is_some_and(|capture| capture.recording_id == recording_id)
+            {
+                stop_capture(active, journal, status, "user")
+            } else {
+                Err("The recording changed before it could be stopped.".into())
+            };
             let _ = response.send(result);
             false
         }
@@ -1306,8 +1451,38 @@ fn handle_command(
             let _ = response.send(result);
             false
         }
+        WorkerCommand::Preview {
+            recording_id,
+            source_ids,
+            response,
+            pending,
+        } => {
+            let result = (|| {
+                let mut samples = Vec::new();
+                if let Some(capture) = active
+                    .as_mut()
+                    .filter(|capture| capture.recording_id == recording_id)
+                {
+                    for source_id in source_ids {
+                        if let Some(sample) = capture
+                            .engine
+                            .preview(&source_id)
+                            .map_err(|error| error.to_string())?
+                        {
+                            samples.push((source_id, sample));
+                        }
+                    }
+                }
+                Ok(samples)
+            })();
+            pending.store(false, Ordering::Release);
+            let _ = response.send(result);
+            false
+        }
         WorkerCommand::StartLiveFrameFeed {
             session_id,
+            recording_id,
+            source_id,
             sender,
             enabled,
             submit_gate,
@@ -1320,7 +1495,16 @@ fn handle_command(
             response,
         } => {
             let result = match active.as_mut() {
-                Some(capture) if capture.session_id == session_id => {
+                Some(capture)
+                    if capture.session_id == session_id && capture.recording_id == recording_id =>
+                {
+                    if !source_id.starts_with("display:")
+                        || !capture.source_ids.contains(&source_id)
+                    {
+                        let _ = response
+                            .send(Err("Choose a display from the active recording.".into()));
+                        return false;
+                    }
                     if capture.live_frame_tap.is_some()
                         || capture.live_audio_tap.is_some()
                         || capture.live_camera_tap.is_some()
@@ -1330,7 +1514,8 @@ fn handle_command(
                     } else {
                         capture
                             .engine
-                            .set_live_frames_enabled(true)
+                            .select_live_display(&source_id)
+                            .and_then(|()| capture.engine.set_live_frames_enabled(true))
                             .map_err(|error| error.to_string())
                             .and_then(|()| {
                                 if audio_sender.is_some() {
@@ -1402,6 +1587,7 @@ fn handle_command(
 }
 
 fn start_capture(
+    reviewer_feed: crate::reviewer_live::ReviewerLive,
     session_text: &str,
     source_ids: &[String],
     process_risk_policy: Option<ProcessRiskPolicySpec>,
@@ -1605,6 +1791,8 @@ fn start_capture(
             return Err(message);
         }
     };
+    let recording_id = Uuid::new_v4().to_string();
+    engine.set_reviewer_feed(reviewer_feed, recording_id.clone());
     if let Err(error) = engine.start(source_ids) {
         let message = format!("native capture failed to start: {error}");
         let _ = engine.stop();
@@ -1684,6 +1872,8 @@ fn start_capture(
     let ocr_analysis = MacOcrSampler::start(session_id, origin_nanoseconds, Arc::clone(journal));
     *active = Some(ActiveCapture {
         session_id,
+        recording_id: recording_id.clone(),
+        source_ids: source_ids.to_vec(),
         origin_nanoseconds,
         recording_deadline,
         staging_directory,
@@ -1760,13 +1950,14 @@ fn start_capture(
             process_risk_unavailable_reason,
         ));
     }
-    set_status(
-        status,
-        "recording",
-        Some(session_id),
-        Some(origin_nanoseconds),
-        None,
-    );
+    if let Ok(mut state) = status.lock() {
+        state.state = "recording".into();
+        state.session_id = Some(session_id.to_string());
+        state.origin_nanoseconds = Some(origin_nanoseconds);
+        state.recording_id = Some(recording_id);
+        state.source_ids = source_ids.to_vec();
+        state.last_error = None;
+    }
     snapshot_status(status)
 }
 
@@ -1779,6 +1970,7 @@ fn stop_capture(
     let Some(capture) = active.as_mut() else {
         return snapshot_status(status);
     };
+    capture.engine.stop_reviewer_feed();
     // Stop sampling before the final capture marker so analysis cannot append
     // an observation after the recording has durably stopped.
     drop(capture.process_risk.take());
@@ -4271,6 +4463,10 @@ fn set_status(
         status.state = state_name.into();
         status.session_id = session_id.map(|id| id.to_string());
         status.origin_nanoseconds = origin_nanoseconds;
+        if !matches!(state_name, "recording" | "stopping") {
+            status.recording_id = None;
+            status.source_ids.clear();
+        }
         status.last_error = last_error;
     }
 }

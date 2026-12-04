@@ -122,12 +122,11 @@ pub struct LiveAudioReceiver {
 }
 
 impl LiveAudioTap {
-    pub fn take_receiver(
-        &self,
-        sources: &[LiveAudioSource],
-    ) -> Result<LiveAudioReceiver, String> {
+    pub fn take_receiver(&self, sources: &[LiveAudioSource]) -> Result<LiveAudioReceiver, String> {
         if sources.is_empty()
-            || sources.iter().any(|source| sources.iter().filter(|item| *item == source).count() > 1)
+            || sources
+                .iter()
+                .any(|source| sources.iter().filter(|item| *item == source).count() > 1)
         {
             return Err("Select one or more unique Windows live audio sources.".into());
         }
@@ -158,7 +157,12 @@ impl LiveAudioTap {
         }
     }
 
+    #[cfg(test)]
     fn publish(&self, chunk: &CapturePacket) {
+        self.publish_selected(chunk, Some(LiveAudioSource::Microphone.capture_source_id()));
+    }
+
+    fn publish_selected(&self, chunk: &CapturePacket, microphone: Option<&str>) {
         if !self.0.attached.load(Ordering::Acquire) {
             return;
         }
@@ -176,10 +180,11 @@ impl LiveAudioTap {
         else {
             return;
         };
-        let Some(source) = [LiveAudioSource::Microphone, LiveAudioSource::SystemAudio]
-            .into_iter()
-            .find(|source| source.capture_source_id() == source_id)
-        else {
+        let source = if Some(source_id.as_str()) == microphone {
+            LiveAudioSource::Microphone
+        } else if source_id == LiveAudioSource::SystemAudio.capture_source_id() {
+            LiveAudioSource::SystemAudio
+        } else {
             return;
         };
         if samples.len() > MAX_LIVE_AUDIO_PACKET_BYTES {
@@ -300,6 +305,34 @@ mod live_audio_tap_tests {
     }
 
     #[test]
+    fn microphone_consent_publishes_only_the_named_recording_input() {
+        let tap = LiveAudioTap::default();
+        let receiver = tap.take_receiver(&[LiveAudioSource::Microphone]).unwrap();
+        let selected = "audio:microphone:participant";
+        for (source, stamp) in [("audio:microphone:background", 1), (selected, 2)] {
+            tap.publish_selected(
+                &CapturePacket::AudioChunk {
+                    source_id: source.into(),
+                    timestamp_ns: stamp,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    bits_per_sample: 16,
+                    sample_type: AudioSampleType::PcmInteger,
+                    block_align: 2,
+                    samples: vec![0; 960],
+                    dropped_before: 0,
+                },
+                Some(selected),
+            );
+        }
+        assert_eq!(receiver.try_recv().unwrap().timestamp_ns, 2);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
     fn system_audio_is_published_only_when_that_recorded_source_is_selected() {
         let tap = LiveAudioTap::default();
         let receiver = tap.take_receiver(&[LiveAudioSource::SystemAudio]).unwrap();
@@ -314,7 +347,10 @@ mod live_audio_tap_tests {
             samples: vec![0; 1_920],
             dropped_before: 0,
         });
-        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         tap.publish(&CapturePacket::AudioChunk {
             source_id: "windows.wasapi.system-loopback.default-render".into(),
             timestamp_ns: 2,
@@ -504,11 +540,60 @@ mod live_frame_tap_tests {
             tap.publish_frame(frame(timestamp));
         }
         assert_eq!(receiver.take_dropped(), 1);
-        assert_eq!(receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns, 2);
-        assert_eq!(receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns, 3);
+        assert_eq!(
+            receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns,
+            2
+        );
+        assert_eq!(
+            receiver.recv_timeout(Duration::ZERO).unwrap().timestamp_ns,
+            3
+        );
         tap.close();
         assert!(!receiver.is_active());
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct MicrophoneDevice {
+    pub id: String,
+    pub label: String,
+}
+
+pub fn enumerate_microphones() -> Result<Vec<MicrophoneDevice>, CaptureError> {
+    let enumerate = || {
+        initialize_mta().ok().map_err(|error| error.to_string())?;
+        let _apartment = ComApartment;
+        let collection = wasapi::DeviceEnumerator::new()
+            .and_then(|enumerator| enumerator.get_device_collection(Direction::Capture))
+            .map_err(|error| error.to_string())?;
+        (0..collection
+            .get_nbr_devices()
+            .map_err(|error| error.to_string())?)
+            .map(|index| {
+                let device = collection
+                    .get_device_at_index(index)
+                    .map_err(|error| error.to_string())?;
+                Ok(MicrophoneDevice {
+                    id: device.get_id().map_err(|error| error.to_string())?,
+                    label: device
+                        .get_friendlyname()
+                        .map_err(|error| error.to_string())?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    // Tauri's main thread may already be using a different COM apartment.
+    thread::spawn(enumerate)
+        .join()
+        .map_err(|_| CaptureError::Wasapi("microphone discovery worker stopped".into()))?
+        .map_err(|error| CaptureError::Wasapi(error.to_string()))
+}
+
+#[derive(Clone, Debug)]
+pub struct InputEndpoint {
+    pub device_id: String,
+    pub label: String,
+    pub source_id: String,
 }
 
 #[derive(Debug, Error)]
@@ -622,6 +707,7 @@ pub struct DropCounts {
     pub camera_frames: u64,
     pub display_frames: u64,
     pub display_sources: Vec<(String, u64)>,
+    pub input_sources: Vec<(String, u64)>,
     pub system_audio_chunks: u64,
     pub microphone_chunks: u64,
     pub source_failures: Vec<(String, u64, String)>,
@@ -629,10 +715,7 @@ pub struct DropCounts {
 
 #[derive(Default)]
 struct DropCounters {
-    camera: Arc<AtomicU64>,
     display: AtomicU64,
-    system_audio: AtomicU64,
-    microphone: AtomicU64,
     source_failures: Mutex<HashMap<String, (u64, String)>>,
 }
 
@@ -740,6 +823,8 @@ pub struct CaptureRuntime {
     stop: Arc<AtomicBool>,
     drops: Arc<DropCounters>,
     display_drops: Vec<(String, Arc<AtomicU64>)>,
+    input_drops: Vec<(String, Arc<AtomicU64>)>,
+    live_microphone: Option<String>,
     live_tap: LiveFrameTap,
     live_audio_tap: LiveAudioTap,
     clock_origin: Instant,
@@ -805,6 +890,34 @@ impl CaptureRuntime {
         live_tap: LiveFrameTap,
         live_audio_tap: LiveAudioTap,
     ) -> Result<Self, CaptureError> {
+        let cameras = camera_device_id
+            .into_iter()
+            .map(|id| InputEndpoint {
+                device_id: id.to_owned(),
+                label: "Camera".to_owned(),
+                source_id: camera::CAMERA_SOURCE_ID.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        Self::start_sources(
+            display_device_names,
+            &cameras,
+            &[],
+            system_audio,
+            microphone,
+            live_tap,
+            live_audio_tap,
+        )
+    }
+
+    pub fn start_sources(
+        display_device_names: &[String],
+        cameras: &[InputEndpoint],
+        microphones: &[InputEndpoint],
+        system_audio: bool,
+        default_microphone: bool,
+        live_tap: LiveFrameTap,
+        live_audio_tap: LiveAudioTap,
+    ) -> Result<Self, CaptureError> {
         if display_device_names.is_empty() {
             return Err(CaptureError::NoDisplaysSelected);
         }
@@ -840,18 +953,36 @@ impl CaptureRuntime {
         let clock_origin = Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
         let drops = Arc::new(DropCounters::default());
-        let mut display_controls = Vec::new();
-        let mut display_drops = Vec::new();
+        let mut runtime = Self {
+            receiver,
+            display_controls: Vec::new(),
+            audio_workers: Vec::new(),
+            camera_workers: Vec::new(),
+            stop,
+            drops,
+            display_drops: Vec::new(),
+            input_drops: Vec::new(),
+            live_tap,
+            live_audio_tap,
+            live_microphone: microphones
+                .first()
+                .map(|source| source.source_id.clone())
+                .or_else(|| {
+                    default_microphone
+                        .then(|| LiveAudioSource::Microphone.capture_source_id().to_owned())
+                }),
+            clock_origin,
+        };
 
         for (source_id, monitor) in selected_monitors {
             let source_drops = Arc::new(AtomicU64::new(0));
             let flags = HandlerFlags {
                 source_id: source_id.clone(),
                 display_drops: Arc::clone(&source_drops),
-                live_tap: live_tap.clone(),
+                live_tap: runtime.live_tap.clone(),
                 clock_origin,
                 sender: sender.clone(),
-                drops: drops.clone(),
+                drops: runtime.drops.clone(),
             };
             let settings = Settings::new(
                 monitor,
@@ -865,48 +996,67 @@ impl CaptureRuntime {
             );
             let control = DisplayHandler::start_free_threaded(settings)
                 .map_err(|error| CaptureError::WindowsCapture(error.to_string()))?;
-            display_controls.push(control);
-            display_drops.push((source_id, source_drops));
+            runtime.display_controls.push(control);
+            runtime.display_drops.push((source_id, source_drops));
         }
 
-        let mut audio_workers = Vec::new();
-        let mut camera_workers = Vec::new();
-        if let Some(device_id) = camera_device_id {
-            camera_workers.push(camera::spawn_camera_worker(
-                device_id.to_owned(),
+        let mut pending = Vec::new();
+        let startup_deadline = Instant::now() + Duration::from_secs(12);
+        for endpoint in cameras {
+            let counter = Arc::new(AtomicU64::new(0));
+            let (worker, ready) = camera::spawn_camera_worker(
+                endpoint.clone(),
                 sender.clone(),
                 clock_origin,
-                drops.clone(),
-                stop.clone(),
-            )?);
+                runtime.drops.clone(),
+                counter.clone(),
+                runtime.stop.clone(),
+            )?;
+            runtime.camera_workers.push(worker);
+            runtime
+                .input_drops
+                .push((endpoint.source_id.clone(), counter));
+            pending.push((endpoint.label.clone(), ready));
         }
-        for (enabled, kind) in [
-            (system_audio, AudioKind::SystemLoopback),
-            (microphone, AudioKind::DefaultMicrophone),
-        ] {
-            if enabled {
-                audio_workers.push(spawn_audio_worker(
-                    kind,
-                    sender.clone(),
-                    clock_origin,
-                    drops.clone(),
-                    stop.clone(),
-                )?);
-            }
+        let mut audio = microphones
+            .iter()
+            .cloned()
+            .map(AudioKind::Microphone)
+            .collect::<Vec<_>>();
+        if default_microphone {
+            audio.push(AudioKind::DefaultMicrophone);
+        }
+        if system_audio {
+            audio.push(AudioKind::SystemLoopback);
+        }
+        for kind in audio {
+            let source_id = kind.source_id().to_owned();
+            let label = match &kind {
+                AudioKind::Microphone(endpoint) => endpoint.label.clone(),
+                AudioKind::DefaultMicrophone => "Default microphone".to_owned(),
+                AudioKind::SystemLoopback => "System audio".to_owned(),
+            };
+            let counter = Arc::new(AtomicU64::new(0));
+            let (worker, ready) = spawn_audio_worker(
+                kind,
+                sender.clone(),
+                clock_origin,
+                runtime.drops.clone(),
+                counter.clone(),
+                runtime.stop.clone(),
+            )?;
+            runtime.audio_workers.push(worker);
+            runtime.input_drops.push((source_id.clone(), counter));
+            pending.push((label, ready));
         }
 
-        Ok(Self {
-            receiver,
-            display_controls,
-            audio_workers,
-            camera_workers,
-            stop,
-            drops,
-            display_drops,
-            live_tap,
-            live_audio_tap,
-            clock_origin,
-        })
+        for (label, ready) in pending {
+            ready
+                .recv_timeout(startup_deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| Err("device did not finish starting".into()))
+                .map_err(|reason| CaptureError::WindowsCapture(format!("{label}: {reason}")))?;
+        }
+        Ok(runtime)
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<CapturePacket, mpsc::RecvTimeoutError> {
@@ -918,7 +1068,8 @@ impl CaptureRuntime {
     }
 
     pub fn publish_live_audio(&self, packet: &CapturePacket) {
-        self.live_audio_tap.publish(packet);
+        self.live_audio_tap
+            .publish_selected(packet, self.live_microphone.as_deref());
     }
 
     /// Read accumulated queue-overflow counts. The caller should turn nonzero
@@ -935,8 +1086,21 @@ impl CaptureRuntime {
                     .collect()
             })
             .unwrap_or_default();
+        let input_sources = self
+            .input_drops
+            .iter()
+            .map(|(source, counter)| (source.clone(), counter.swap(0, Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect::<Vec<_>>();
+        let count = |prefix: &str, legacy: &str| {
+            input_sources
+                .iter()
+                .filter(|(source, _)| source.starts_with(prefix) || source == legacy)
+                .map(|(_, count)| *count)
+                .sum()
+        };
         DropCounts {
-            camera_frames: self.drops.camera.swap(0, Ordering::Relaxed),
+            camera_frames: count("camera:", camera::CAMERA_SOURCE_ID),
             display_frames: self.drops.display.swap(0, Ordering::Relaxed),
             display_sources: self
                 .display_drops
@@ -944,8 +1108,15 @@ impl CaptureRuntime {
                 .map(|(source, counter)| (source.clone(), counter.swap(0, Ordering::Relaxed)))
                 .filter(|(_, count)| *count > 0)
                 .collect(),
-            system_audio_chunks: self.drops.system_audio.swap(0, Ordering::Relaxed),
-            microphone_chunks: self.drops.microphone.swap(0, Ordering::Relaxed),
+            system_audio_chunks: count(
+                "audio:system:",
+                LiveAudioSource::SystemAudio.capture_source_id(),
+            ),
+            microphone_chunks: count(
+                "audio:microphone:",
+                LiveAudioSource::Microphone.capture_source_id(),
+            ),
+            input_sources,
             source_failures,
         }
     }
@@ -998,6 +1169,7 @@ impl CaptureRuntime {
 impl Drop for CaptureRuntime {
     fn drop(&mut self) {
         self.live_tap.close();
+        self.live_audio_tap.close();
         self.stop.store(true, Ordering::Relaxed);
         for control in self.display_controls.drain(..) {
             let _ = control.stop();
@@ -1011,24 +1183,18 @@ impl Drop for CaptureRuntime {
     }
 }
 
-#[derive(Clone, Copy)]
 enum AudioKind {
     SystemLoopback,
     DefaultMicrophone,
+    Microphone(InputEndpoint),
 }
 
 impl AudioKind {
-    fn source_id(self) -> &'static str {
+    fn source_id(&self) -> &str {
         match self {
-            Self::SystemLoopback => "windows.wasapi.system-loopback.default-render",
-            Self::DefaultMicrophone => "windows.wasapi.microphone.default-capture",
-        }
-    }
-
-    fn drop_counter(self, drops: &DropCounters) -> &AtomicU64 {
-        match self {
-            Self::SystemLoopback => &drops.system_audio,
-            Self::DefaultMicrophone => &drops.microphone,
+            Self::SystemLoopback => LiveAudioSource::SystemAudio.capture_source_id(),
+            Self::DefaultMicrophone => LiveAudioSource::Microphone.capture_source_id(),
+            Self::Microphone(endpoint) => &endpoint.source_id,
         }
     }
 }
@@ -1038,24 +1204,31 @@ fn spawn_audio_worker(
     sender: SyncSender<CapturePacket>,
     clock_origin: Instant,
     drops: Arc<DropCounters>,
+    counter: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>, CaptureError> {
-    thread::Builder::new()
-        .name(format!("proctoring-wasapi-{}", kind.source_id()))
+) -> Result<(JoinHandle<()>, Receiver<Result<(), String>>), CaptureError> {
+    let (ready, started) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("proctoring-wasapi-input".into())
         .spawn(move || {
-            if let Err(error) = run_audio_capture(kind, &sender, clock_origin, &drops, &stop) {
+            if let Err(error) =
+                run_audio_capture(&kind, &sender, clock_origin, &counter, &stop, &ready)
+            {
+                let _ = ready.try_send(Err(error.clone()));
                 drops.record_source_failure(kind.source_id(), elapsed_ns(clock_origin), error);
             }
         })
-        .map_err(|error| CaptureError::Wasapi(format!("could not start audio worker: {error}")))
+        .map_err(|error| CaptureError::Wasapi(format!("could not start audio worker: {error}")))?;
+    Ok((worker, started))
 }
 
 fn run_audio_capture(
-    kind: AudioKind,
+    kind: &AudioKind,
     sender: &SyncSender<CapturePacket>,
     clock_origin: Instant,
-    drops: &DropCounters,
+    drop_counter: &AtomicU64,
     stop: &AtomicBool,
+    ready: &SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     initialize_mta()
         .ok()
@@ -1068,10 +1241,13 @@ fn run_audio_capture(
                 .map_err(|error| format!("default render endpoint unavailable: {error}"))?,
             Direction::Capture,
         ),
-        AudioKind::DefaultMicrophone => {
+        AudioKind::DefaultMicrophone | AudioKind::Microphone(_) => {
             let device = wasapi::DeviceEnumerator::new()
-                .and_then(|enumerator| enumerator.get_default_device(Direction::Capture))
-                .map_err(|error| format!("default microphone unavailable: {error}"))?;
+                .and_then(|enumerator| match kind {
+                    AudioKind::Microphone(endpoint) => enumerator.get_device(&endpoint.device_id),
+                    _ => enumerator.get_default_device(Direction::Capture),
+                })
+                .map_err(|error| format!("microphone unavailable: {error}"))?;
             (
                 device
                     .get_iaudioclient()
@@ -1107,6 +1283,7 @@ fn run_audio_capture(
     client
         .start_stream()
         .map_err(|error| format!("WASAPI could not start capture: {error}"))?;
+    let _ = ready.try_send(Ok(()));
 
     while !stop.load(Ordering::Relaxed) {
         match capture.get_next_packet_size() {
@@ -1122,7 +1299,6 @@ fn run_audio_capture(
                     .read_from_device(&mut samples)
                     .map_err(|error| format!("WASAPI packet read failed: {error}"))?;
                 samples.truncate((frames_read as usize).saturating_mul(block_align));
-                let drop_counter = kind.drop_counter(drops);
                 let dropped_before = drop_counter.swap(0, Ordering::Relaxed);
                 let packet = CapturePacket::AudioChunk {
                     source_id: kind.source_id().into(),

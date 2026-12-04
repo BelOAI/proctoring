@@ -129,6 +129,35 @@ fn api_base() -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+pub(crate) async fn reviewer_requested(session_id: Uuid) -> Result<bool, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| "Could not initialize the live-view client.")?;
+    let credential = auth::read_session_credential(session_id)?;
+    let base = api_base()?;
+    let response = client
+        .get(format!("{base}/sessions/{session_id}/live-view/publisher"))
+        .bearer_auth(credential.as_str())
+        .send()
+        .await
+        .map_err(|_| "Could not check for reviewer requests.")?;
+    if !response.status().is_success() {
+        return Err("The server could not authorize reviewer requests for this session.".into());
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "The server returned an invalid reviewer request.".into())
+}
+
 async fn publisher_request(
     session_id: Uuid,
     lease_id: Uuid,
@@ -216,7 +245,7 @@ pub(crate) async fn revoke_system_audio_consent(session_id: Uuid) -> Result<(), 
     consent_request(session_id, "system_audio", None).await
 }
 
-async fn consent_request(
+pub(crate) async fn consent_request(
     session_id: Uuid,
     source: &'static str,
     policy_version: Option<u32>,

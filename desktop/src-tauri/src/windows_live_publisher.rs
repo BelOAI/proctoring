@@ -133,6 +133,7 @@ pub struct WindowsLivePublisherStatus {
     pub expires_at: Option<i64>,
     pub transport: &'static str,
     pub source: &'static str,
+    pub display_id: Option<String>,
     pub message: String,
     pub published_frames: u64,
     pub dropped_frames: u64,
@@ -155,6 +156,7 @@ impl WindowsLivePublisherStatus {
             expires_at: None,
             transport: "livekit-rust",
             source: "windows-graphics-capture-display-only",
+            display_id: None,
             message: "Live display is off. Camera and audio are not published.".into(),
             published_frames: 0,
             dropped_frames: 0,
@@ -205,12 +207,17 @@ pub fn windows_live_publisher_status(
 pub async fn windows_live_publisher_start(
     state: State<'_, WindowsLivePublisherState>,
     capture: State<'_, WindowsCaptureState>,
+    reviewer: State<'_, crate::reviewer_live::ReviewerLive>,
     session_id: String,
+    recording_id: String,
     source_id: String,
     publish_microphone: bool,
     publish_camera: Option<bool>,
     publish_system_audio: Option<bool>,
 ) -> Result<WindowsLivePublisherStatus, String> {
+    if reviewer.is_managed(&recording_id) {
+        return Err("Use the current recording’s live viewing control.".into());
+    }
     let publish_camera = publish_camera.unwrap_or(false);
     let publish_system_audio = publish_system_audio.unwrap_or(false);
     let _lifecycle = state.3.lock().await;
@@ -243,6 +250,7 @@ pub async fn windows_live_publisher_start(
             expires_at: None,
             transport: "livekit-rust",
             source: windows_source_label(publish_microphone, publish_camera, publish_system_audio),
+            display_id: Some(source_id.clone()),
             message: if publish_camera || publish_microphone || publish_system_audio {
                 "Checking the host policy and recording your selected live-media consent before publisher start.".into()
             } else {
@@ -375,20 +383,21 @@ pub async fn windows_live_publisher_start(
         );
     }
     let frames =
-        windows_capture::take_live_frame_receiver(&capture, session_id).map_err(|error| {
-            format!(
+        windows_capture::take_live_frame_receiver(&capture, session_id, &recording_id, &source_id)
+            .map_err(|error| {
+                format!(
                 "{error} The publisher lease is released best-effort; lease expiry is the fallback."
             )
-        })?;
+            })?;
     let audio = if publish_microphone || publish_system_audio {
-        Some(windows_capture::take_live_audio_receiver(&capture, session_id, publish_microphone, publish_system_audio).map_err(|error| {
+        Some(windows_capture::take_live_audio_receiver(&capture, session_id, &recording_id, publish_microphone, publish_system_audio).map_err(|error| {
             format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
         })?)
     } else {
         None
     };
     let camera = if publish_camera {
-        Some(windows_capture::take_live_camera_receiver(&capture, session_id).map_err(|error| {
+        Some(windows_capture::take_live_camera_receiver(&capture, session_id, &recording_id).map_err(|error| {
             format!("{error} The publisher lease is released best-effort; lease expiry is the fallback.")
         })?)
     } else {
@@ -402,6 +411,7 @@ pub async fn windows_live_publisher_start(
         expires_at: Some(grant.expires_at),
         transport: "livekit-rust",
         source: windows_source_label(publish_microphone, publish_camera, publish_system_audio),
+        display_id: Some(source_id.clone()),
         message: "Connecting the selected display and explicitly consented live-media tracks."
             .into(),
         published_frames: 0,

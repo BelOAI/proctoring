@@ -2,7 +2,9 @@ fn main() {
     for name in [
         "PROCTORING_OIDC_ISSUER",
         "PROCTORING_OIDC_CLIENT_ID",
+        "PROCTORING_OIDC_AUDIENCE",
         "PROCTORING_API_BASE",
+        "PROCTORING_KEYRING_SERVICE",
         "PROCTORING_UPDATE_CHANNEL",
     ] {
         println!("cargo:rerun-if-env-changed={name}");

@@ -45,6 +45,7 @@ pub struct MacLivePublisherState {
     task: Mutex<Option<PublisherTask>>,
     starting: AtomicBool,
     generation: AtomicU64,
+    terminal: Mutex<Option<MacLivePublisherStatus>>,
 }
 
 struct StartReservation<'a> {
@@ -97,6 +98,7 @@ pub struct MacLivePublisherStatus {
     pub expires_at: Option<i64>,
     pub transport: &'static str,
     pub source: &'static str,
+    pub display_id: Option<String>,
     pub message: String,
     pub published_frames: u64,
     pub dropped_frames: u64,
@@ -118,6 +120,7 @@ impl MacLivePublisherStatus {
             expires_at: None,
             transport: "livekit-rust",
             source: "screencapturekit-display-only",
+            display_id: None,
             message: "Live display is off. Camera and audio are not published.".into(),
             published_frames: 0,
             dropped_frames: 0,
@@ -143,7 +146,7 @@ pub fn mac_live_publisher_status(
         Some(task) => task
             .status
             .lock()
-            .map(|status| status.clone())
+            .map(|status| visible_status(&status))
             .map_err(|_| "macOS live publisher status is unavailable.".into()),
         None if state.starting.load(Ordering::Acquire) => {
             let mut status = MacLivePublisherStatus::idle();
@@ -151,7 +154,7 @@ pub fn mac_live_publisher_status(
             status.message = "Acquiring an authorized display publisher lease.".into();
             Ok(status)
         }
-        None => Ok(MacLivePublisherStatus::idle()),
+        None => Ok(terminal_status(&state.terminal)),
     }
 }
 
@@ -159,11 +162,20 @@ pub fn mac_live_publisher_status(
 pub async fn mac_live_publisher_start(
     state: State<'_, MacLivePublisherState>,
     capture: State<'_, MacCaptureState>,
+    reviewer: State<'_, crate::reviewer_live::ReviewerLive>,
     session_id: String,
+    recording_id: String,
+    source_id: String,
     publish_microphone: Option<bool>,
     publish_camera: Option<bool>,
     publish_system_audio: Option<bool>,
 ) -> Result<MacLivePublisherStatus, String> {
+    if reviewer.is_managed(&recording_id) {
+        return Err("Use the current recording’s live viewing control.".into());
+    }
+    if terminal_status(&state.terminal).state == "release_unconfirmed" {
+        return Err("Wait for the previous sharing lease to end before sharing again.".into());
+    }
     let publish_microphone = publish_microphone.unwrap_or(false);
     let publish_camera = publish_camera.unwrap_or(false);
     let publish_system_audio = publish_system_audio.unwrap_or(false);
@@ -191,6 +203,13 @@ pub async fn mac_live_publisher_start(
             .task
             .lock()
             .map_err(|_| "macOS live publisher state is unavailable.")?;
+        if current
+            .as_ref()
+            .and_then(|task| task.status.lock().ok())
+            .is_some_and(|status| visible_status(&status).state == "release_unconfirmed")
+        {
+            return Err("Wait for the previous sharing lease to end before sharing again.".into());
+        }
         reap_finished(&mut current)?;
         if current.is_some() {
             return Err("A macOS live publisher is already active.".into());
@@ -277,6 +296,8 @@ pub async fn mac_live_publisher_start(
     let feed = match capture
         .start_live_frame_feed(
             session_id,
+            recording_id,
+            source_id.clone(),
             publish_microphone,
             publish_camera,
             publish_system_audio,
@@ -298,6 +319,7 @@ pub async fn mac_live_publisher_start(
         expires_at: Some(grant.expires_at),
         transport: "livekit-rust",
         source: mac_live_source_name(publish_microphone, publish_camera, publish_system_audio),
+        display_id: Some(source_id.clone()),
         message: format!(
             "Connecting display{}{}{}.",
             if publish_microphone {
@@ -417,8 +439,13 @@ async fn stop_publisher(state: &MacLivePublisherState) -> Result<MacLivePublishe
         current.take()
     };
     let Some(mut task) = task else {
-        return Ok(MacLivePublisherStatus::idle());
+        return Ok(terminal_status(&state.terminal));
     };
+    if let Ok(mut status) = task.status.lock() {
+        if matches!(status.state, "starting" | "publishing") {
+            status.state = "stopping";
+        }
+    }
     let _ = task.stop.send(());
     if let Some(worker) = task.worker.take() {
         tokio::task::spawn_blocking(move || worker.join())
@@ -426,7 +453,7 @@ async fn stop_publisher(state: &MacLivePublisherState) -> Result<MacLivePublishe
             .map_err(|_| "macOS live publisher stop worker failed.")?
             .map_err(|_| "macOS live publisher worker panicked.")?;
     }
-    Ok(MacLivePublisherStatus::idle())
+    remember_terminal(&state.terminal, &task.status)
 }
 
 fn reap_finished(current: &mut Option<PublisherTask>) -> Result<(), String> {
@@ -460,7 +487,7 @@ fn run_publisher(
         Err(_) => {
             set_failed(&status, "Could not initialize the native LiveKit runtime.");
             finish_feed(&feed);
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             return;
         }
     };
@@ -468,7 +495,7 @@ fn run_publisher(
     let first_frame = loop {
         if stop_requested(&stop) {
             finish_feed(&feed);
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             set_stopped(&status);
             return;
         }
@@ -476,7 +503,7 @@ fn run_publisher(
             Ok(frame) => break frame,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 finish_feed(&feed);
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 set_stopped(&status);
                 return;
             }
@@ -486,7 +513,7 @@ fn run_publisher(
                     "No bounded ScreenCaptureKit display frame arrived before startup deadline.",
                 );
                 finish_feed(&feed);
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -498,7 +525,7 @@ fn run_publisher(
             "Native macOS live feed returned an invalid BGRA display frame.",
         );
         finish_feed(&feed);
-        release_best_effort(session_id, grant.lease_id);
+        release_best_effort(session_id, grant.lease_id, &status);
         return;
     }
     let first_camera_frame = if publish_camera {
@@ -506,13 +533,13 @@ fn run_publisher(
         let Some(receiver) = feed.camera_receiver.as_ref() else {
             set_failed(&status, "The bounded macOS camera feed was not installed.");
             finish_feed(&feed);
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             return;
         };
         loop {
             if stop_requested(&stop) {
                 finish_feed(&feed);
-                release_best_effort(session_id, grant.lease_id);
+                release_best_effort(session_id, grant.lease_id, &status);
                 set_stopped(&status);
                 return;
             }
@@ -525,7 +552,7 @@ fn run_publisher(
                         "The bounded macOS camera feed disconnected during startup.",
                     );
                     finish_feed(&feed);
-                    release_best_effort(session_id, grant.lease_id);
+                    release_best_effort(session_id, grant.lease_id, &status);
                     return;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
@@ -534,7 +561,7 @@ fn run_publisher(
                         "No bounded AVFoundation camera frame arrived before startup deadline.",
                     );
                     finish_feed(&feed);
-                    release_best_effort(session_id, grant.lease_id);
+                    release_best_effort(session_id, grant.lease_id, &status);
                     return;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -566,7 +593,7 @@ fn run_publisher(
                 "Could not connect the authorized macOS LiveKit publisher.",
             );
             finish_feed(&feed);
-            release_best_effort(session_id, grant.lease_id);
+            release_best_effort(session_id, grant.lease_id, &status);
             return;
         }
     };
@@ -869,7 +896,7 @@ fn run_publisher(
     }
     let _ = runtime.block_on(connected.0.close());
     finish_feed(&feed);
-    release_best_effort(session_id, grant.lease_id);
+    release_best_effort(session_id, grant.lease_id, &status);
     set_stopped(&status);
 }
 
@@ -1200,12 +1227,63 @@ fn unix_time() -> Option<i64> {
         .map(|duration| duration.as_secs() as i64)
 }
 
-fn release_best_effort(session_id: Uuid, lease_id: Uuid) {
-    if let Ok(runtime) = Builder::new_current_thread().enable_all().build() {
-        let _ = runtime.block_on(live_publisher::release_publisher_lease(
-            session_id, lease_id,
-        ));
+fn release_best_effort(session_id: Uuid, lease_id: Uuid, status: &Mutex<MacLivePublisherStatus>) {
+    let released = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .is_some_and(|runtime| {
+            runtime
+                .block_on(live_publisher::release_publisher_lease(
+                    session_id, lease_id,
+                ))
+                .is_ok()
+        });
+    if !released {
+        if let Ok(mut current) = status.lock() {
+            current.state = "release_unconfirmed";
+            current.message =
+                "Live media stopped. Server release is pending until the sharing lease expires."
+                    .into();
+        }
     }
+}
+
+fn visible_status(status: &MacLivePublisherStatus) -> MacLivePublisherStatus {
+    if status.state == "release_unconfirmed"
+        && status
+            .expires_at
+            .is_some_and(|end| end <= crate::unix_time().unwrap_or_default())
+    {
+        MacLivePublisherStatus::idle()
+    } else {
+        status.clone()
+    }
+}
+
+fn terminal_status(terminal: &Mutex<Option<MacLivePublisherStatus>>) -> MacLivePublisherStatus {
+    terminal
+        .lock()
+        .ok()
+        .and_then(|stored| stored.as_ref().map(visible_status))
+        .unwrap_or_else(MacLivePublisherStatus::idle)
+}
+
+fn remember_terminal(
+    terminal: &Mutex<Option<MacLivePublisherStatus>>,
+    task: &Mutex<MacLivePublisherStatus>,
+) -> Result<MacLivePublisherStatus, String> {
+    let status = task.lock().map_err(|_| "Sharing status is unavailable.")?;
+    let next = if status.state == "release_unconfirmed" {
+        visible_status(&status)
+    } else {
+        MacLivePublisherStatus::idle()
+    };
+    *terminal
+        .lock()
+        .map_err(|_| "Sharing status is unavailable.")? =
+        (next.state != "idle").then(|| next.clone());
+    Ok(next)
 }
 
 fn set_failed(status: &Arc<Mutex<MacLivePublisherStatus>>, message: &str) {
@@ -1217,7 +1295,7 @@ fn set_failed(status: &Arc<Mutex<MacLivePublisherStatus>>, message: &str) {
 
 fn set_stopped(status: &Arc<Mutex<MacLivePublisherStatus>>) {
     if let Ok(mut current) = status.lock() {
-        if current.state != "failed" {
+        if !matches!(current.state, "failed" | "release_unconfirmed") {
             current.state = "idle";
             current.message = "Live publisher stopped.".into();
         }

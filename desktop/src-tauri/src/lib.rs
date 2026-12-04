@@ -1,5 +1,7 @@
 mod auth;
 mod capture;
+#[cfg(feature = "ci-installed-qualification")]
+mod demo_bench;
 #[cfg(all(feature = "ci-virtual-capture", target_os = "linux"))]
 mod linux_virtual_fmp4;
 #[cfg(feature = "ci-virtual-capture")]
@@ -23,6 +25,8 @@ mod linux_fmp4;
 mod linux_live_publisher;
 #[cfg(target_os = "linux")]
 mod linux_ocr;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod live_policy;
 mod live_publisher;
 #[cfg(target_os = "macos")]
 mod macos_capture;
@@ -32,6 +36,10 @@ mod macos_capture_runtime;
 mod macos_live_publisher;
 #[cfg(target_os = "macos")]
 mod macos_process_risk;
+mod participant_error;
+mod recording_preview;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod reviewer_live;
 #[cfg(target_os = "windows")]
 mod windows_capture;
 #[cfg(target_os = "windows")]
@@ -44,13 +52,14 @@ mod windows_live_publisher;
 #[path = "windows_ocr.rs"]
 mod windows_ocr_host_tests;
 
-use proctoring_client_core::{Journal, LocalSession, QueuedEvent};
+use participant_error::ParticipantError;
+use proctoring_client_core::{FailureReason, Journal, LocalSession, QueuedEvent};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
 use uuid::Uuid;
 
@@ -97,6 +106,10 @@ pub(crate) struct DesktopState {
     pub(crate) journal: Arc<Mutex<Journal>>,
     pub(crate) upload_wakeup: Arc<tokio::sync::Notify>,
     pub(crate) upload_gate: Arc<tokio::sync::Semaphore>,
+    pub(crate) upload_progress: proctoring_client_core::upload::UploadProgress,
+    pub(crate) recording_transition: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) preview: recording_preview::PreviewBuffer,
 }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,7 +147,7 @@ impl IntegrationAvailability {
             },
             blockers: if !configured {
                 vec![
-                    "Set PROCTORING_OIDC_ISSUER, PROCTORING_OIDC_CLIENT_ID, and PROCTORING_API_BASE in the branded build.",
+                    "Set PROCTORING_OIDC_ISSUER, PROCTORING_OIDC_CLIENT_ID, and PROCTORING_API_BASE for the organizer’s server.",
                     "The host identity provider must register proctoring://oauth/callback.",
                 ]
             } else if !admitted {
@@ -154,6 +167,10 @@ fn unix_time() -> Result<i64, String> {
 }
 
 fn app_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    #[cfg(feature = "ci-installed-qualification")]
+    if let Some(path) = demo_bench::database_path() {
+        return Ok(path);
+    }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("proctoring.sqlite3"))
@@ -183,7 +200,16 @@ fn desktop_status(
     Ok(DesktopStatus {
         version: env!("CARGO_PKG_VERSION"),
         update_channel: option_env!("PROCTORING_UPDATE_CHANNEL").unwrap_or("unconfigured"),
-        capture: capture::availability(),
+        capture: {
+            #[cfg(feature = "ci-installed-qualification")]
+            if demo_bench::enabled() {
+                demo_bench::availability()
+            } else {
+                capture::availability()
+            }
+            #[cfg(not(feature = "ci-installed-qualification"))]
+            capture::availability()
+        },
         integration: IntegrationAvailability::current(&authorization),
         authorization,
         queued_events,
@@ -234,6 +260,10 @@ fn is_active_capture_state(state: &str) -> bool {
 }
 
 fn recording_active(app: &tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(feature = "ci-installed-qualification")]
+    if demo_bench::enabled() {
+        return app.state::<demo_bench::Bench>().active();
+    }
     #[cfg(target_os = "macos")]
     {
         let status = app
@@ -260,11 +290,62 @@ fn recording_active(app: &tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn check_update_safety(app: tauri::AppHandle) -> Result<(), String> {
+fn close_participant_window(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    allow_pending: bool,
+) -> Result<(), String> {
     if recording_active(&app)? {
-        return Err(
-            "Stop recording and wait for local recovery before installing the update.".into(),
-        );
+        return Err("Stop recording and wait for recovery before closing.".into());
+    }
+    if !allow_pending {
+        let state = app.state::<DesktopState>();
+        let journal = state
+            .journal
+            .lock()
+            .map_err(|_| "Local evidence is unavailable.")?;
+        let (pending, _) = journal.upload_totals().map_err(|error| error.to_string())?;
+        if pending > 0
+            || journal
+                .has_queued_submissions()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("Evidence is waiting to upload or submit. Confirm before closing.".into());
+        }
+    }
+    window.destroy().map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn recording_start_guard(
+    app: &tauri::AppHandle,
+    session_id: Uuid,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let state = app.state::<DesktopState>();
+    let guard = state
+        .recording_transition
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "A recording or submission is already starting. Try again in a moment.")?;
+    let queue = state
+        .journal
+        .lock()
+        .map_err(|_| "Local evidence is unavailable.")?
+        .evidence_queue(session_id)
+        .map_err(|_| "Could not read this session’s local evidence.")?;
+    if queue.submission_requested || queue.submission_locked {
+        return Err("This session is queued for submission. Check its upload status before recording again.".into());
+    }
+    Ok(guard)
+}
+
+#[tauri::command]
+fn check_update_safety(app: tauri::AppHandle) -> Result<(), ParticipantError> {
+    if recording_active(&app)? {
+        return Err(ParticipantError::new(
+            FailureReason::UpdateBlocked,
+            "Stop recording and wait for local recovery before installing the update.",
+        ));
     }
     Ok(())
 }
@@ -273,11 +354,33 @@ fn check_update_safety(app: tauri::AppHandle) -> Result<(), String> {
 async fn finalize_session(
     app: tauri::AppHandle,
     session_id: String,
-) -> Result<auth::SessionCompletionReport, String> {
+) -> Result<auth::SessionCompletionReport, ParticipantError> {
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
+    let state = app.state::<DesktopState>();
+    let _transition = state
+        .recording_transition
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "A recording or submission is already starting.")?;
+    finalize_idle_session(app, session_id).await
+}
+
+async fn finalize_idle_session(
+    app: tauri::AppHandle,
+    session_id: Uuid,
+) -> Result<auth::SessionCompletionReport, ParticipantError> {
     if recording_active(&app)? {
-        return Err("Stop native capture before finalizing this session.".into());
+        return Err(ParticipantError::new(
+            FailureReason::CaptureActive,
+            "Stop native capture before finalizing this session.",
+        ));
+    }
+    #[cfg(feature = "ci-installed-qualification")]
+    if demo_bench::enabled() {
+        // The fixture writes directly to the journal and has no native staging files.
+        demo_bench::verify_stopped(&app, session_id)?;
+        return auth::complete_session_work(app, session_id, false).await;
     }
     #[cfg(target_os = "macos")]
     app.state::<macos_capture_runtime::MacCaptureState>()
@@ -285,7 +388,23 @@ async fn finalize_session(
         .await?;
     #[cfg(target_os = "windows")]
     windows_live_publisher::stop_for_capture(&app.state()).await?;
-    auth::complete_session_work(app, session_id).await
+    auth::complete_session_work(app, session_id, false).await
+}
+
+#[tauri::command]
+async fn cleanup_session_files(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<auth::SessionCompletionReport, ParticipantError> {
+    let session_id =
+        Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
+    if recording_active(&app)? {
+        return Err(ParticipantError::new(
+            FailureReason::CaptureActive,
+            "Stop native capture before removing local files.",
+        ));
+    }
+    auth::complete_session_work(app, session_id, true).await
 }
 
 fn process_deep_link(app: &tauri::AppHandle, value: &url::Url) {
@@ -300,12 +419,22 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build());
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.emit("participant:close-requested", ());
+                }
+            }
+        });
     #[cfg(feature = "ci-installed-qualification")]
     let builder = builder
         .plugin(tauri_plugin_wdio::init())
         .plugin(tauri_plugin_wdio_webdriver::init());
     let builder = builder.setup(|app| {
+        #[cfg(feature = "ci-installed-qualification")]
+        app.manage(demo_bench::Bench::default());
         let mut db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
             .map_err(std::io::Error::other)?;
         let upload_wakeup = Arc::new(tokio::sync::Notify::new());
@@ -318,9 +447,15 @@ pub fn run() {
             journal: Arc::new(Mutex::new(db)),
             upload_wakeup,
             upload_gate: Arc::new(tokio::sync::Semaphore::new(2)),
+            upload_progress: Default::default(),
+            recording_transition: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            preview: recording_preview::PreviewBuffer::default(),
         });
         app.manage(auth::AuthorizationState::default());
         app.manage(live_publisher::LivePublisherState::default());
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        app.manage(reviewer_live::ReviewerLive::default());
         auth::start_background_sync(app.handle().clone());
         #[cfg(target_os = "macos")]
         {
@@ -361,14 +496,30 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        recording_preview::read_recording_preview,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        live_policy::recording_policy,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::reviewer_live_status,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::set_reviewer_live,
         check_update_safety,
+        close_participant_window,
         local_sessions,
         create_local_session,
         pending_events,
         auth::authorization_status,
         auth::begin_authorization,
+        auth::reopen_authorization,
+        auth::retry_admission,
+        auth::restore_saved_authorization,
+        auth::cancel_authorization,
         auth::sync_session,
+        auth::upload_status,
+        auth::retry_uploads,
+        auth::set_submission_requested,
         finalize_session,
+        cleanup_session_files,
         live_publisher::live_publisher_status,
         live_publisher::live_publisher_start,
         live_publisher::live_publisher_renew,
@@ -388,19 +539,43 @@ pub fn run() {
         windows_live_publisher::windows_live_publisher_start,
         windows_live_publisher::windows_live_publisher_stop,
         #[cfg(feature = "ci-installed-qualification")]
-        ci_run_virtual_qualification
+        ci_run_virtual_qualification,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_devices,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_recording_status,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_start_recording,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_stop_recording
     ]);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        recording_preview::read_recording_preview,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        live_policy::recording_policy,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::reviewer_live_status,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::set_reviewer_live,
         check_update_safety,
+        close_participant_window,
         local_sessions,
         create_local_session,
         pending_events,
         auth::authorization_status,
         auth::begin_authorization,
+        auth::reopen_authorization,
+        auth::retry_admission,
+        auth::restore_saved_authorization,
+        auth::cancel_authorization,
         auth::sync_session,
+        auth::upload_status,
+        auth::retry_uploads,
+        auth::set_submission_requested,
         finalize_session,
+        cleanup_session_files,
         live_publisher::live_publisher_status,
         live_publisher::live_publisher_start,
         live_publisher::live_publisher_renew,
@@ -409,14 +584,30 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        recording_preview::read_recording_preview,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        live_policy::recording_policy,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::reviewer_live_status,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::set_reviewer_live,
         check_update_safety,
+        close_participant_window,
         local_sessions,
         create_local_session,
         pending_events,
         auth::authorization_status,
         auth::begin_authorization,
+        auth::reopen_authorization,
+        auth::retry_admission,
+        auth::restore_saved_authorization,
+        auth::cancel_authorization,
         auth::sync_session,
+        auth::upload_status,
+        auth::retry_uploads,
+        auth::set_submission_requested,
         finalize_session,
+        cleanup_session_files,
         live_publisher::live_publisher_status,
         live_publisher::live_publisher_start,
         live_publisher::live_publisher_renew,
@@ -439,19 +630,43 @@ pub fn run() {
         linux_live_publisher::linux_live_publisher_start,
         linux_live_publisher::linux_live_publisher_stop,
         #[cfg(feature = "ci-installed-qualification")]
-        ci_run_virtual_qualification
+        ci_run_virtual_qualification,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_devices,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_recording_status,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_start_recording,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_stop_recording
     ]);
     #[cfg(target_os = "macos")]
     let app = builder.invoke_handler(tauri::generate_handler![
         desktop_status,
+        recording_preview::read_recording_preview,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        live_policy::recording_policy,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::reviewer_live_status,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        reviewer_live::set_reviewer_live,
         check_update_safety,
+        close_participant_window,
         local_sessions,
         create_local_session,
         pending_events,
         auth::authorization_status,
         auth::begin_authorization,
+        auth::reopen_authorization,
+        auth::retry_admission,
+        auth::restore_saved_authorization,
+        auth::cancel_authorization,
         auth::sync_session,
+        auth::upload_status,
+        auth::retry_uploads,
+        auth::set_submission_requested,
         finalize_session,
+        cleanup_session_files,
         live_publisher::live_publisher_status,
         live_publisher::live_publisher_start,
         live_publisher::live_publisher_renew,
@@ -468,7 +683,15 @@ pub fn run() {
         macos_live_publisher::mac_live_publisher_start,
         macos_live_publisher::mac_live_publisher_stop,
         #[cfg(feature = "ci-installed-qualification")]
-        ci_run_virtual_qualification
+        ci_run_virtual_qualification,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_devices,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_recording_status,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_start_recording,
+        #[cfg(feature = "ci-installed-qualification")]
+        demo_bench::demo_stop_recording
     ]);
     app.run(tauri::generate_context!())
         .expect("run proctoring desktop");

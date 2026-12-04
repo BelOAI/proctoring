@@ -37,7 +37,7 @@ use windows::{
 };
 
 const MAX_CAMERA_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const CAMERA_SOURCE_ID: &str = "windows.camera.selected";
+pub(super) const CAMERA_SOURCE_ID: &str = "windows.camera.selected";
 const WORKER_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,45 +104,53 @@ fn enumerate_cameras_mta() -> Result<Vec<CameraDevice>, CameraError> {
 }
 
 pub(super) fn spawn_camera_worker(
-    device_id: String,
+    endpoint: super::InputEndpoint,
     sender: SyncSender<CapturePacket>,
     clock_origin: Instant,
     drops: Arc<DropCounters>,
+    counter: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-) -> Result<thread::JoinHandle<()>, CaptureError> {
-    thread::Builder::new()
+) -> Result<
+    (
+        thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Result<(), String>>,
+    ),
+    CaptureError,
+> {
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
         .name("proctoring-winrt-camera".into())
         .spawn(move || {
-            if let Err(error) =
-                run_camera_capture(&device_id, &sender, clock_origin, drops.clone(), &stop)
-            {
-                let packet = match error {
-                    CameraError::PermissionDenied => CapturePacket::PermissionDenied {
-                        source_id: CAMERA_SOURCE_ID.into(),
-                        timestamp_ns: elapsed_ns(clock_origin),
-                        reason: "Windows camera permission was denied".into(),
-                    },
-                    other => CapturePacket::SourceUnavailable {
-                        source_id: CAMERA_SOURCE_ID.into(),
-                        timestamp_ns: elapsed_ns(clock_origin),
-                        reason: other.to_string(),
-                    },
-                };
-                let _ = sender.try_send(packet);
+            if let Err(error) = run_camera_capture(
+                &endpoint,
+                &sender,
+                clock_origin,
+                drops.clone(),
+                counter,
+                &stop,
+                &ready,
+            ) {
+                let reason = error.to_string();
+                let _ = ready.try_send(Err(reason.clone()));
+                drops.record_source_failure(&endpoint.source_id, elapsed_ns(clock_origin), reason);
             }
         })
         .map_err(|error| {
             CaptureError::CameraCapture(format!("could not start camera worker: {error}"))
-        })
+        })?;
+    Ok((worker, started))
 }
 
 fn run_camera_capture(
-    device_id: &str,
+    endpoint: &super::InputEndpoint,
     sender: &SyncSender<CapturePacket>,
     clock_origin: Instant,
     drops: Arc<DropCounters>,
+    counter: Arc<AtomicU64>,
     stop: &AtomicBool,
+    ready: &SyncSender<Result<(), String>>,
 ) -> Result<(), CameraError> {
+    let device_id = endpoint.device_id.as_str();
     initialize_mta()
         .ok()
         .map_err(|error| CameraError::Initialization(error.to_string()))?;
@@ -195,6 +203,7 @@ fn run_camera_capture(
     let callback_sender = sender.clone();
     let callback_clock = clock_origin;
     let callback_drop_ref = drops.clone();
+    let callback_source = endpoint.source_id.clone();
     let callback_failed = Arc::new(AtomicBool::new(false));
     let callback_failed_ref = callback_failed.clone();
     let callback =
@@ -207,13 +216,14 @@ fn run_camera_capture(
                 reader,
                 callback_clock,
                 &callback_sender,
-                &callback_drop_ref.camera,
+                &counter,
+                &callback_source,
             ) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     callback_failed_ref.store(true, Ordering::Relaxed);
                     callback_drop_ref.record_source_failure(
-                        CAMERA_SOURCE_ID,
+                        &callback_source,
                         elapsed_ns(callback_clock),
                         error,
                     );
@@ -238,9 +248,10 @@ fn run_camera_capture(
         )));
     }
     let _ = sender.try_send(CapturePacket::SourceStarted {
-        source_id: CAMERA_SOURCE_ID.into(),
+        source_id: endpoint.source_id.clone(),
         timestamp_ns: elapsed_ns(clock_origin),
     });
+    let _ = ready.try_send(Ok(()));
     while !stop.load(Ordering::Relaxed) && !callback_failed.load(Ordering::Relaxed) {
         thread::sleep(WORKER_POLL);
     }
@@ -298,6 +309,7 @@ fn acquire_frame(
     clock_origin: Instant,
     sender: &SyncSender<CapturePacket>,
     drops: &AtomicU64,
+    source_id: &str,
 ) -> Result<(), String> {
     let reference = reader
         .TryAcquireLatestFrame()
@@ -337,7 +349,7 @@ fn acquire_frame(
         .map_err(|error| error.to_string())?;
     let dropped_before = drops.swap(0, Ordering::Relaxed);
     let packet = CapturePacket::CameraFrame {
-        source_id: CAMERA_SOURCE_ID.into(),
+        source_id: source_id.to_owned(),
         timestamp_ns: elapsed_ns(clock_origin),
         width,
         height,

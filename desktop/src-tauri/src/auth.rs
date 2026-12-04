@@ -5,7 +5,7 @@
 //! credential store; authorization state and PKCE verifier are stored there
 //! too so the callback survives an app restart.
 
-use crate::DesktopState;
+use crate::{participant_error::ParticipantError, DesktopState};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use keyring::Entry;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -13,9 +13,9 @@ use proctoring_analysis_runtime::gaze::GazeCalibration;
 use proctoring_client_core::{
     upload::{
         seal_received_session, sync_pending_events, upload_next_ready, upload_pending_batch,
-        UploadConfig, UploadError,
+        UploadConfig,
     },
-    Journal, LocalSession,
+    FailureReason, Journal, LocalSession,
 };
 use proctoring_contracts::{AdmissionRequest, AdmissionResponse, SessionManifestReceipt};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -117,7 +117,14 @@ pub(crate) fn cached_gaze_calibration(
 pub struct AuthorizationStatus {
     pub state: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FailureReason>,
     pub session_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub browser_ready: bool,
+    pub retry_admission: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_session_id: Option<String>,
 }
 
 impl Default for AuthorizationStatus {
@@ -125,13 +132,78 @@ impl Default for AuthorizationStatus {
         Self {
             state: "signed_out".into(),
             message: "No participant session has been admitted.".into(),
+            reason: None,
             session_id: None,
+            expires_at: None,
+            browser_ready: false,
+            retry_admission: false,
+            saved_session_id: None,
         }
     }
 }
 
 #[derive(Default)]
-pub struct AuthorizationState(Mutex<AuthorizationStatus>);
+pub struct AuthorizationState(Mutex<AuthorizationFlow>);
+
+#[derive(Default)]
+struct AuthorizationFlow {
+    status: AuthorizationStatus,
+    attempt: Option<Uuid>,
+    browser_url: Option<Url>,
+    browser_sign_in_requested: bool,
+}
+
+impl AuthorizationFlow {
+    fn can_restore_on_startup(&self) -> bool {
+        self.status.state == "signed_out" && !self.browser_sign_in_requested
+    }
+
+    fn begin(&mut self) -> Result<Uuid, String> {
+        self.expire(unix_time()?);
+        if matches!(self.status.state.as_str(), "authorizing" | "processing") {
+            return Err("An authorization request is already in progress.".into());
+        }
+        let attempt = Uuid::new_v4();
+        self.browser_sign_in_requested = true;
+        self.attempt = Some(attempt);
+        self.browser_url = None;
+        self.status = AuthorizationStatus {
+            state: "authorizing".into(),
+            message: "Opening sign-in in your browser.".into(),
+            ..AuthorizationStatus::default()
+        };
+        Ok(attempt)
+    }
+
+    fn expire(&mut self, now: i64) {
+        if self.status.state == "authorizing"
+            && self.status.expires_at.is_some_and(|end| now >= end)
+        {
+            self.attempt = None;
+            self.browser_url = None;
+            self.status.browser_ready = false;
+            self.status.state = "error".into();
+            self.status.message = "Browser sign-in expired. Start sign-in again.".into();
+            self.status.reason = Some(FailureReason::AuthorizationExpired);
+            self.status.expires_at = None;
+        }
+    }
+
+    fn cancel(&mut self) -> Result<(), String> {
+        if self.status.state != "authorizing" {
+            return Err("There is no browser sign-in to cancel.".into());
+        }
+        self.browser_sign_in_requested = true;
+        self.attempt = None;
+        self.browser_url = None;
+        self.status.browser_ready = false;
+        self.status.state = "signed_out".into();
+        self.status.message = "Sign-in canceled. You can try again.".into();
+        self.status.reason = Some(FailureReason::AuthorizationCanceled);
+        self.status.expires_at = None;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,18 +223,10 @@ pub struct SessionCompletionReport {
 pub async fn complete_session_work(
     app: AppHandle,
     session_id: Uuid,
-) -> Result<SessionCompletionReport, String> {
-    let api_base = option_env!("PROCTORING_API_BASE")
-        .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
-        .to_owned();
+    cleanup: bool,
+) -> Result<SessionCompletionReport, ParticipantError> {
     let state = app.state::<DesktopState>();
     let journal = state.journal.clone();
-    let upload_permit = state
-        .upload_gate
-        .clone()
-        .acquire_many_owned(2)
-        .await
-        .map_err(|_| "Transfer worker is unavailable.".to_owned())?;
     #[cfg(target_os = "windows")]
     let windows_evidence_root = app
         .path()
@@ -170,80 +234,90 @@ pub async fn complete_session_work(
         .map_err(|error| error.to_string())?
         .join("evidence")
         .join("windows");
-    let report = tauri::async_runtime::spawn_blocking(move || -> Result<SessionCompletionReport, String> {
-        let _upload_permit = upload_permit;
-        let local_status = journal
-            .lock()
-            .map_err(|_| "Local session journal is unavailable.".to_owned())?
-            .local_sessions()
-            .map_err(|_| "Could not read the admitted session.".to_owned())?
-            .into_iter()
-            .find(|session| session.id == session_id.to_string())
-            .map(|session| session.status)
-            .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
-        if local_status == "completed" {
-            let manifest = journal
+    let report = tauri::async_runtime::spawn_blocking(
+        move || -> Result<SessionCompletionReport, ParticipantError> {
+            let local_status = journal
                 .lock()
                 .map_err(|_| "Local session journal is unavailable.".to_owned())?
-                .confirmed_manifest_receipt(session_id)
-                .map_err(|_| "Confirmed local manifest is unavailable.".to_owned())?
-                .ok_or_else(|| "Completed local session has no confirmed manifest.".to_owned())?;
-            let cleaned_segments = journal
-                .lock()
-                .map_err(|_| "Local session journal is unavailable.".to_owned())?
-                .cleanup_confirmed_segments(session_id)
-                .map_err(|_| "Local cleanup could not be retried.".to_owned())?;
+                .session_sync_state(session_id)
+                .map_err(|_| "Could not read the admitted session.".to_owned())?
+                .map(|(status, _)| status)
+                .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
+            if local_status == "completed" {
+                let manifest = journal
+                    .lock()
+                    .map_err(|_| "Local session journal is unavailable.".to_owned())?
+                    .confirmed_manifest_receipt(session_id)
+                    .map_err(|_| "Confirmed local manifest is unavailable.".to_owned())?
+                    .ok_or_else(|| {
+                        "Completed local session has no confirmed manifest.".to_owned()
+                    })?;
+                let cleaned_segments = if cleanup {
+                    let removed = journal
+                        .lock()
+                        .map_err(|_| "Local session journal is unavailable.".to_owned())?
+                        .cleanup_confirmed_segments(session_id)
+                        .map_err(|_| "Could not remove confirmed local evidence.".to_owned())?;
+                    #[cfg(target_os = "windows")]
+                    crate::windows_capture::cleanup_confirmed_staging(
+                        session_id,
+                        &windows_evidence_root,
+                        &journal,
+                    )?;
+                    removed
+                } else {
+                    0
+                };
+                cleanup_session_keyring(session_id);
+                return Ok(SessionCompletionReport {
+                    manifest,
+                    cleaned_segments,
+                });
+            }
+            if cleanup {
+                return Err(ParticipantError::new(
+                    FailureReason::ReceiptRequired,
+                    "A completed session receipt is required before removing local files.",
+                ));
+            }
+            let api_base = option_env!("PROCTORING_API_BASE")
+                .ok_or_else(|| "No proctoring API is configured.".to_owned())?
+                .to_owned();
+            ensure_upload_window(&journal, session_id)?;
+            let credential = Zeroizing::new(
+                read_keyring_entry(&format!("session:{session_id}"))?.ok_or_else(|| {
+                    ParticipantError::new(
+                        FailureReason::SavedCredentialMissing,
+                        "No admitted credential exists for this session.",
+                    )
+                })?,
+            );
+            let config = interactive_upload_config(api_base);
+            let manifest =
+                seal_received_session(&journal, session_id, credential.as_str(), &config).map_err(
+                    |error| {
+                        ParticipantError::new(
+                            error.reason(FailureReason::SubmissionFailed),
+                            error.diagnostic(),
+                        )
+                    },
+                )?;
             cleanup_session_keyring(session_id);
-            #[cfg(target_os = "windows")]
-            crate::windows_capture::cleanup_confirmed_staging(
-                session_id,
-                &windows_evidence_root,
-                &journal,
-            )?;
-            return Ok(SessionCompletionReport {
+            Ok(SessionCompletionReport {
                 manifest,
-                cleaned_segments,
-            });
-        }
-        ensure_upload_window(&journal, session_id)?;
-        let credential = Zeroizing::new(
-            read_keyring_entry(&format!("session:{session_id}"))?
-                .ok_or_else(|| "No admitted credential exists for this session.".to_owned())?,
-        );
-        let config = interactive_upload_config(api_base);
-        let manifest = seal_received_session(&journal, session_id, credential.as_str(), &config)
-            .map_err(|error| match error {
-                UploadError::PendingEvidence => "Evidence is still queued. Leave the app open and finalize after the pending count reaches zero.".to_owned(),
-                _ => "Session completion failed; local evidence remains available.".to_owned(),
-            })?;
-        let cleaned_segments = journal
-            .lock()
-            .map_err(|_| "Local session journal is unavailable.".to_owned())?
-            .cleanup_confirmed_segments(session_id)
-            .map_err(|_| {
-                "The server confirmed completion, but local cleanup must be retried.".to_owned()
-            })?;
-        cleanup_session_keyring(session_id);
-        #[cfg(target_os = "windows")]
-        crate::windows_capture::cleanup_confirmed_staging(
-            session_id,
-            &windows_evidence_root,
-            &journal,
-        )?;
-        Ok(SessionCompletionReport {
-            manifest,
-            cleaned_segments,
-        })
-    })
+                cleaned_segments: 0,
+            })
+        },
+    )
     .await
     .map_err(|_| "Completion worker stopped; local evidence remains available.".to_owned())??;
     let completed_session_id = session_id.to_string();
     if let Ok(mut authorization) = app.state::<AuthorizationState>().0.lock() {
-        if authorization.session_id.as_deref() == Some(completed_session_id.as_str()) {
-            authorization.state = "completed".into();
-            authorization.message =
+        if authorization.status.session_id.as_deref() == Some(completed_session_id.as_str()) {
+            authorization.status.state = "completed".into();
+            authorization.status.message =
                 "Session finalized. Sign in again to admit another recording.".into();
-            authorization.session_id = None;
+            authorization.status.session_id = None;
         }
     }
     Ok(report)
@@ -273,11 +347,45 @@ pub fn start_background_sync(app: AppHandle) {
         ));
     }
     tauri::async_runtime::spawn(run_background_sync(
-        app,
+        app.clone(),
         api_base,
         Arc::new(AtomicUsize::new(0)),
         true,
     ));
+    tauri::async_runtime::spawn(run_background_submission(app));
+}
+
+async fn run_background_submission(app: AppHandle) {
+    let state = app.state::<DesktopState>();
+    let next = || {
+        state
+            .journal
+            .lock()
+            .ok()?
+            .next_ready_submission()
+            .ok()
+            .flatten()
+    };
+    let mut cadence = tokio::time::interval(Duration::from_secs(2));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        cadence.tick().await;
+        let Some(session_id) = next() else {
+            continue;
+        };
+        let Ok(_transition) = state.recording_transition.try_lock() else {
+            continue;
+        };
+        if crate::recording_active(&app) != Ok(false) || next() != Some(session_id) {
+            continue;
+        }
+        if let Err(error) = crate::finalize_idle_session(app.clone(), session_id).await {
+            if let Ok(journal) = state.journal.lock() {
+                let _ =
+                    journal.defer_submission_with_reason(session_id, &error.detail, error.reason);
+            }
+        }
+    }
 }
 
 async fn run_background_sync(
@@ -312,9 +420,11 @@ async fn run_background_sync(
                 let start = next_session.fetch_add(1, Ordering::Relaxed) % candidates.len();
                 candidates.rotate_left(start);
                 let mut config = UploadConfig::new(api_base);
-                config.operation_timeout = Duration::from_secs(if events_only { 5 } else { 45 });
-                config.request_timeout = Duration::from_secs(if events_only { 5 } else { 15 });
+                config.operation_timeout =
+                    Duration::from_secs(if events_only { 5 } else { 12 * 60 });
+                config.request_timeout = Duration::from_secs(if events_only { 5 } else { 120 });
                 config.max_attempts = 1;
+                config.progress = Some(state.upload_progress.clone());
                 for session in candidates {
                     let Ok(session_id) = Uuid::parse_str(&session.id) else {
                         continue;
@@ -325,6 +435,7 @@ async fn run_background_sync(
                             let _ =
                                 delete_keyring_entry(&format!("process-risk-policy:{session_id}"));
                             let _ = delete_keyring_entry(&format!("gaze-calibration:{session_id}"));
+                            let _ = delete_keyring_entry(&format!("live-policy:{session_id}"));
                         }
                         continue;
                     }
@@ -383,6 +494,7 @@ async fn resume_pending_admission(app: &AppHandle) {
                     "error",
                     "The saved sign-in expired before admission completed. Start sign-in again; recovery state is preserved.",
                     None,
+                    Some(FailureReason::AuthorizationExpired),
                 );
             }
             return;
@@ -391,24 +503,10 @@ async fn resume_pending_admission(app: &AppHandle) {
             return;
         }
         let access_token = Zeroizing::new(access_token.clone());
-        match admit_with_token(app, pending, access_token.as_str()).await {
-            Ok((session_id, cleanup_warning)) => set_status(
-                app,
-                "admitted",
-                if cleanup_warning {
-                    "Participant session admitted, but recovery or host policy data could not be stored or cleared in the OS credential store. Some analysis may report unavailable."
-                } else {
-                    "Participant session admitted. Session credential is protected by the OS credential store."
-                },
-                Some(session_id.to_string()),
-            ),
-            Err(_) => set_status(
-                app,
-                "error",
-                "Could not resume participant session admission. Retry sign-in; local recovery data is preserved.",
-                None,
-            ),
-        }
+        publish_authorization_result(
+            app,
+            admit_with_token(app, pending, access_token.as_str()).await,
+        );
         return;
     }
 
@@ -416,31 +514,38 @@ async fn resume_pending_admission(app: &AppHandle) {
         if !claim_processing(app, "Resuming browser sign-in.") {
             return;
         }
-        match finish_authorization_inner(app, pending, code.as_str()).await {
-            Ok((session_id, cleanup_warning)) => set_status(
-                app,
-                "admitted",
-                if cleanup_warning {
-                    "Participant session admitted, but recovery or host policy data could not be stored or cleared in the OS credential store. Some analysis may report unavailable."
-                } else {
-                    "Participant session admitted. Session credential is protected by the OS credential store."
-                },
-                Some(session_id.to_string()),
-            ),
-            Err(_) => set_status(
-                app,
-                "error",
-                "Could not resume sign-in from the saved browser code. The provider may already have consumed its one-use code; start sign-in again. Recovery data is preserved.",
-                None,
-            ),
-        }
+        publish_authorization_result(
+            app,
+            finish_authorization_inner(app, pending, code.as_str()).await,
+        );
+        return;
     } else if pending.code.is_some() && claim_processing(app, "Checking saved browser sign-in.") {
         set_status(
             app,
             "error",
             "The saved browser sign-in expired before it could be resumed. Start sign-in again; recovery data is preserved.",
             None,
+            Some(FailureReason::AuthorizationExpired),
         );
+    }
+    if pending.code.is_none() && pending.access_token.is_none() {
+        if let Some(auth) = app.try_state::<AuthorizationState>() {
+            if let Ok(mut flow) = auth.0.lock() {
+                if flow.status.state == "signed_out"
+                    && flow.attempt.is_none()
+                    && read_pending()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|saved| saved.state == pending.state)
+                {
+                    flow.status.state = "authorizing".into();
+                    flow.status.message =
+                        "Complete sign-in in the system browser or cancel to try again.".into();
+                    flow.status.expires_at = Some(pending.created_at + AUTHORIZATION_TTL_SECS);
+                    flow.expire(now);
+                }
+            }
+        }
     }
 }
 
@@ -459,8 +564,12 @@ struct PendingAuthorization {
     client_id: String,
     api_base: String,
     #[serde(default)]
-    tour_id: Option<String>,
-    entitlement_id: String,
+    requested_entitlement: Option<String>,
+    // Compatibility for authorizations already persisted by an older desktop.
+    #[serde(default, rename = "tourId", skip_serializing_if = "Option::is_none")]
+    previous_collection: Option<Uuid>,
+    #[serde(default)]
+    entitlement_id: Option<String>,
     idempotency_key: Uuid,
     created_at: i64,
 }
@@ -501,18 +610,20 @@ pub fn status(state: &AuthorizationState) -> AuthorizationStatus {
     state
         .0
         .lock()
-        .map(|value| value.clone())
+        .map(|mut flow| {
+            if let Ok(now) = unix_time() {
+                flow.expire(now);
+            }
+            flow.status.clone()
+        })
         .unwrap_or_else(|_| AuthorizationStatus {
             state: "unavailable".into(),
             message: "Authorization state is unavailable.".into(),
-            session_id: None,
+            ..AuthorizationStatus::default()
         })
 }
 
-/// Restore the UI's admitted-session state from the immutable local admission
-/// record and its OS-keyring credential. OIDC is only needed to obtain a new
-/// admission; an already admitted session remains usable until its server-
-/// issued recording deadline.
+/// Restore an existing admission for recording or evidence recovery.
 pub fn restore_local_admission(desktop: &crate::DesktopState, state: &AuthorizationState) {
     let completed_sessions = desktop
         .journal
@@ -525,7 +636,11 @@ pub fn restore_local_admission(desktop: &crate::DesktopState, state: &Authorizat
             cleanup_session_keyring(session_id);
         }
     }
-    if status(state).state != "signed_out" {
+    if !state
+        .0
+        .lock()
+        .is_ok_and(|flow| flow.can_restore_on_startup())
+    {
         return;
     }
     let now = unix_time().unwrap_or(i64::MAX);
@@ -536,70 +651,144 @@ pub fn restore_local_admission(desktop: &crate::DesktopState, state: &Authorizat
         .and_then(|journal| journal.local_sessions().ok())
         .unwrap_or_default();
 
-    for session in sessions
-        .iter()
-        .filter(|session| restorable_admission(session, now))
-    {
-        let Ok(Some(credential)) = read_keyring_entry(&format!("session:{}", session.id)) else {
-            continue;
-        };
-        let credential = Zeroizing::new(credential);
-        if credential.is_empty() {
-            continue;
-        }
-        drop(credential);
-        if let Ok(mut current) = state.0.lock() {
-            if current.state != "signed_out" {
-                return;
-            }
-            *current = AuthorizationStatus {
-                state: "admitted".into(),
-                message:
-                    "Admitted session restored from the local journal and OS credential store."
-                        .into(),
-                session_id: Some(session.id.clone()),
-            };
-        }
+    let Some(restored) = saved_admission_status(&sessions, now, check_saved_credential) else {
         return;
+    };
+    if let Ok(mut current) = state.0.lock() {
+        if current.can_restore_on_startup() {
+            current.status = restored;
+        }
     }
 }
 
 fn restorable_admission(session: &LocalSession, now: i64) -> bool {
     session.status == "admitted"
-        && session.recording_deadline > now
         && session.upload_deadline > now
+        && (session.recording_deadline > now
+            || session.pending_segments > 0
+            || session.confirmed_segments > 0
+            || session.interrupted_segments > 0
+            || session.submission_requested)
 }
 
-fn set_status(app: &AppHandle, state: &str, message: &str, session_id: Option<String>) {
+fn saved_admission_status(
+    sessions: &[LocalSession],
+    now: i64,
+    check_credential: impl Fn(Uuid) -> Result<(), ParticipantError>,
+) -> Option<AuthorizationStatus> {
+    let mut unavailable = None;
+    for session in sessions
+        .iter()
+        .filter(|session| restorable_admission(session, now))
+    {
+        let Ok(id) = Uuid::parse_str(&session.id) else {
+            continue;
+        };
+        match check_credential(id) {
+            Ok(()) => return Some(restored_admission(id)),
+            Err(error) => {
+                unavailable.get_or_insert_with(|| AuthorizationStatus {
+                    state: "error".into(),
+                    reason: Some(error.reason),
+                    message: error.detail,
+                    saved_session_id: Some(session.id.clone()),
+                    ..AuthorizationStatus::default()
+                });
+            }
+        }
+    }
+    unavailable
+}
+
+fn restored_admission(session_id: Uuid) -> AuthorizationStatus {
+    AuthorizationStatus {
+        state: "admitted".into(),
+        session_id: Some(session_id.to_string()),
+        message: "Saved session restored.".into(),
+        ..AuthorizationStatus::default()
+    }
+}
+
+fn check_saved_credential(session_id: Uuid) -> Result<(), ParticipantError> {
+    let credential = read_keyring_entry(&format!("session:{session_id}")).map_err(|_| {
+        ParticipantError::new(FailureReason::SavedCredentialLocked,
+            "Could not read this session’s saved sign-in. Unlock the system credential store and try again.")
+    })?;
+    if credential
+        .map(Zeroizing::new)
+        .is_some_and(|credential| !credential.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(ParticipantError::new(
+            FailureReason::SavedCredentialMissing,
+            "This session’s saved sign-in is missing. Its evidence is still on this device.",
+        ))
+    }
+}
+
+fn set_status(
+    app: &AppHandle,
+    state: &str,
+    message: &str,
+    session_id: Option<String>,
+    reason: Option<FailureReason>,
+) {
     if let Some(auth) = app.try_state::<AuthorizationState>() {
-        if let Ok(mut current) = auth.0.lock() {
-            *current = AuthorizationStatus {
+        if let Ok(mut flow) = auth.0.lock() {
+            flow.attempt = None;
+            flow.browser_url = None;
+            flow.status = AuthorizationStatus {
                 state: state.into(),
                 message: message.into(),
                 session_id,
+                reason,
+                ..AuthorizationStatus::default()
             };
         }
     }
 }
 
-/// Claims the single in-process admission worker so a launch-time recovery
-/// and a concurrently delivered OAuth callback cannot exchange the same code.
 fn claim_processing(app: &AppHandle, message: &str) -> bool {
     let Some(auth) = app.try_state::<AuthorizationState>() else {
         return false;
     };
-    let Ok(mut current) = auth.0.lock() else {
+    let Ok(mut flow) = auth.0.lock() else {
         return false;
     };
-    if matches!(current.state.as_str(), "processing" | "admitted") {
+    if !matches!(flow.status.state.as_str(), "signed_out" | "error") || flow.attempt.is_some() {
         return false;
     }
-    *current = AuthorizationStatus {
-        state: "processing".into(),
-        message: message.into(),
-        session_id: None,
-    };
+    flow.status.state = "processing".into();
+    flow.status.retry_admission = false;
+    flow.status.message = message.into();
+    flow.status.reason = None;
     true
+}
+
+fn claim_callback(auth: &AuthorizationState, link: &str) -> Result<CallbackPayload, String> {
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    if matches!(flow.status.state.as_str(), "processing" | "admitted")
+        || (flow.attempt.is_some() && flow.status.expires_at.is_none())
+    {
+        return Err("Authorization is already being prepared or completed.".into());
+    }
+    let callback = validate_callback(link)?;
+    if unix_time()?.saturating_sub(callback.pending.created_at) >= AUTHORIZATION_TTL_SECS {
+        flow.expire(unix_time()?);
+        return Err("Browser sign-in expired.".into());
+    }
+    flow.attempt = None;
+    flow.browser_url = None;
+    flow.status.browser_ready = false;
+    flow.status.state = "processing".into();
+    flow.status.message = "Completing browser sign-in.".into();
+    flow.status.reason = None;
+    flow.status.expires_at = None;
+    Ok(callback)
 }
 
 #[tauri::command]
@@ -607,8 +796,94 @@ pub fn authorization_status(state: State<'_, AuthorizationState>) -> Authorizati
     status(&state)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UploadStatus {
+    session_id: Uuid,
+    #[serde(flatten)]
+    queue: proctoring_client_core::EvidenceQueue,
+    #[serde(flatten)]
+    transfer: proctoring_client_core::upload::TransferSnapshot,
+}
+
 #[tauri::command]
-pub async fn sync_session(app: AppHandle, session_id: String) -> Result<SessionSyncReport, String> {
+pub(crate) fn upload_status(
+    state: State<'_, DesktopState>,
+    session_id: Uuid,
+) -> Result<UploadStatus, ParticipantError> {
+    let queue = state
+        .journal
+        .lock()
+        .map_err(|_| "Local evidence is unavailable.")?
+        .evidence_queue(session_id)
+        .map_err(|_| "Could not read the upload queue.")?;
+    Ok(UploadStatus {
+        session_id,
+        queue,
+        transfer: state.upload_progress.snapshot(session_id),
+    })
+}
+
+#[tauri::command]
+pub(crate) fn retry_uploads(
+    state: State<'_, DesktopState>,
+    session_id: Uuid,
+) -> Result<(), ParticipantError> {
+    ensure_upload_window(&state.journal, session_id)?;
+    state
+        .journal
+        .lock()
+        .map_err(|_| "Local evidence is unavailable.")?
+        .retry_session_uploads(session_id)
+        .map_err(|_| "Could not resume the upload queue.")?;
+    state.upload_wakeup.notify_waiters();
+    state.upload_wakeup.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn set_submission_requested(
+    app: AppHandle,
+    session_id: Uuid,
+    requested: bool,
+) -> Result<(), ParticipantError> {
+    let state = app.state::<DesktopState>();
+    let _transition = state
+        .recording_transition
+        .try_lock()
+        .map_err(|_| "A recording or submission is already starting. Try again in a moment.")?;
+    if crate::recording_active(&app)? {
+        return Err(ParticipantError::new(
+            FailureReason::CaptureActive,
+            "Stop recording before submitting this session.",
+        ));
+    }
+    if requested {
+        ensure_upload_window(&state.journal, session_id)?;
+    }
+    let journal = state
+        .journal
+        .lock()
+        .map_err(|_| "Local evidence is unavailable.")?;
+    if !requested
+        && journal
+            .evidence_queue(session_id)
+            .map_err(|_| "Could not read the submission request.")?
+            .submission_locked
+    {
+        return Err("The manifest has already been prepared. Retry submission to recover the server receipt.".into());
+    }
+    journal
+        .set_submission_requested(session_id, requested)
+        .map_err(|_| "Could not save the submission request.")?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_session(
+    app: AppHandle,
+    session_id: String,
+) -> Result<SessionSyncReport, ParticipantError> {
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
     let api_base = option_env!("PROCTORING_API_BASE")
@@ -626,8 +901,12 @@ pub async fn sync_session(app: AppHandle, session_id: String) -> Result<SessionS
         let _upload_permit = upload_permit;
         ensure_upload_window(&journal, session_id)?;
         let credential = Zeroizing::new(
-            read_keyring_entry(&format!("session:{session_id}"))?
-                .ok_or_else(|| "No admitted credential exists for this session.".to_owned())?,
+            read_keyring_entry(&format!("session:{session_id}"))?.ok_or_else(|| {
+                ParticipantError::new(
+                    FailureReason::SavedCredentialMissing,
+                    "No admitted credential exists for this session.",
+                )
+            })?,
         );
         let config = interactive_upload_config(api_base);
         let report = upload_pending_batch(&journal, session_id, credential.as_str(), &config)
@@ -639,7 +918,7 @@ pub async fn sync_session(app: AppHandle, session_id: String) -> Result<SessionS
         })
     })
     .await
-    .map_err(|_| "Transfer worker stopped; local evidence remains available.".to_owned())?
+    .map_err(|_| "Transfer worker stopped; local evidence remains available.")?
 }
 
 fn interactive_upload_config(api_base: String) -> UploadConfig {
@@ -650,21 +929,36 @@ fn interactive_upload_config(api_base: String) -> UploadConfig {
     config
 }
 
-/// Fetch capabilities with the admitted session credential. The access token
-/// and capability body stay inside Rust and are never exposed over Tauri IPC.
+/// Fetch capabilities with the admitted session credential. Credentials stay in Rust.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub async fn fetch_session_capabilities(session_id: Uuid) -> Result<SessionCapabilities, String> {
+    session_capabilities_result(session_id)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) struct CapabilitiesFailure {
+    pub message: String,
+    pub unavailable: bool,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) async fn session_capabilities_result(
+    session_id: Uuid,
+) -> Result<SessionCapabilities, CapabilitiesFailure> {
+    let rejected = |message: String| CapabilitiesFailure {
+        message,
+        unavailable: false,
+    };
     let api_base = option_env!("PROCTORING_API_BASE")
-        .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?;
-    let credential = Zeroizing::new(
-        read_keyring_entry(&format!("session:{session_id}"))?
-            .ok_or_else(|| "No admitted credential exists for this session.".to_owned())?,
-    );
+        .ok_or_else(|| rejected("No proctoring API is configured.".into()))?;
+    let credential = read_session_credential(session_id).map_err(rejected)?;
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(4))
         .build()
-        .map_err(|_| "Could not create the capability request.".to_owned())?;
+        .map_err(|_| rejected("Could not create the capability request.".into()))?;
     let response = client
         .get(format!(
             "{}/sessions/{session_id}/capabilities",
@@ -674,64 +968,206 @@ pub async fn fetch_session_capabilities(session_id: Uuid) -> Result<SessionCapab
         .bearer_auth(credential.as_str())
         .send()
         .await
-        .map_err(|_| "Could not reach the proctoring capability endpoint.".to_owned())?;
+        .map_err(|error| CapabilitiesFailure {
+            message: "Could not reach the server to verify this session’s rules.".into(),
+            unavailable: error.is_timeout() || error.is_connect(),
+        })?;
     if !response.status().is_success() {
-        return Err("The admitted session capabilities were not available.".into());
+        return Err(CapabilitiesFailure {
+            message: "The server could not verify this session’s rules.".into(),
+            unavailable: matches!(response.status().as_u16(), 502..=504),
+        });
     }
-    response
+    let capabilities = response
         .json::<SessionCapabilities>()
         .await
-        .map_err(|_| "The admitted session capabilities were invalid.".into())
+        .map_err(|_| rejected("The server returned invalid session rules.".into()))?;
+    if capabilities.session_id != session_id {
+        return Err(rejected(
+            "The server returned a different session’s rules.".into(),
+        ));
+    }
+    Ok(capabilities)
 }
 
 fn ensure_upload_window(
     journal: &std::sync::Mutex<Journal>,
     session_id: Uuid,
-) -> Result<(), String> {
-    let sessions = journal
+) -> Result<(), ParticipantError> {
+    let (status, deadline) = journal
         .lock()
         .map_err(|_| "Local session journal is unavailable.".to_owned())?
-        .local_sessions()
-        .map_err(|_| "Could not read the admitted session.".to_owned())?;
-    let session = sessions
-        .into_iter()
-        .find(|session| session.id == session_id.to_string())
+        .session_sync_state(session_id)
+        .map_err(|_| "Could not read the admitted session.".to_owned())?
         .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
-    if session.status != "admitted" {
+    if status != "admitted" {
         return Err("Session is not open for evidence upload.".into());
     }
-    if unix_time()? >= session.upload_deadline {
-        return Err(
-            "The admitted upload deadline has passed; evidence remains preserved locally.".into(),
-        );
+    if unix_time()? >= deadline {
+        return Err(ParticipantError::new(
+            FailureReason::UploadDeadlinePassed,
+            "The admitted upload deadline has passed; evidence remains preserved locally.",
+        ));
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn begin_authorization(
-    app: AppHandle,
-    auth_state: State<'_, AuthorizationState>,
-    tour_id: Option<String>,
-) -> Result<AuthorizationStatus, String> {
-    if status(&auth_state).state == "authorizing" {
-        return Err("An authorization request is already in progress.".into());
-    }
-    set_status(
-        &app,
-        "authorizing",
-        "Preparing secure browser sign-in.",
-        None,
-    );
-    let result = begin_authorization_inner(&app, tour_id).await;
-    if let Err(message) = result {
-        set_status(&app, "error", &message, None);
-        return Err(message);
-    }
-    Ok(status(&auth_state))
+pub fn begin_authorization(app: AppHandle) -> Result<AuthorizationStatus, ParticipantError> {
+    Ok(begin_browser_flow(&app, None)?)
 }
 
-async fn begin_authorization_inner(app: &AppHandle, tour_id: Option<String>) -> Result<(), String> {
+fn open_authorization_url(app: &AppHandle, url: &Url) -> Result<(), String> {
+    #[cfg(feature = "ci-installed-qualification")]
+    if crate::demo_bench::browser_handoff(url)? {
+        return Ok(());
+    }
+    app.opener()
+        .open_url(url.as_str(), None::<&str>)
+        .map_err(|_| "Could not open the system browser.".to_owned())
+}
+
+#[tauri::command]
+pub(crate) fn reopen_authorization(
+    app: AppHandle,
+    auth: State<'_, AuthorizationState>,
+) -> Result<(), ParticipantError> {
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    flow.expire(unix_time()?);
+    let url = flow
+        .browser_url
+        .as_ref()
+        .filter(|_| flow.status.state == "authorizing")
+        .ok_or("There is no active browser tab to reopen. Start sign-in again.")?;
+    Ok(open_authorization_url(&app, url)?)
+}
+
+#[tauri::command]
+pub(crate) fn retry_admission(app: AppHandle) -> Result<AuthorizationStatus, ParticipantError> {
+    let auth = app.state::<AuthorizationState>();
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    if flow.status.state != "error" || !flow.status.retry_admission || flow.attempt.is_some() {
+        return Err("There is no admission waiting to retry. Start sign-in again.".into());
+    }
+    let Some((pending, token)) = read_pending()?.and_then(|pending| {
+        let token = Zeroizing::new(pending.access_token.clone()?);
+        Some((pending, token))
+    }) else {
+        flow.status.retry_admission = false;
+        flow.status.message = "Saved sign-in is unavailable. Start sign-in again.".into();
+        flow.status.reason = Some(FailureReason::AuthorizationRestart);
+        return Ok(flow.status.clone());
+    };
+    if !access_token_is_current(&token, unix_time()?) {
+        flow.status.retry_admission = false;
+        flow.status.message = "The saved sign-in expired. Start sign-in again.".into();
+        flow.status.reason = Some(FailureReason::AuthorizationExpired);
+        return Ok(flow.status.clone());
+    }
+    flow.status.state = "processing".into();
+    flow.status.retry_admission = false;
+    flow.status.message = "Connecting to your session…".into();
+    flow.status.reason = None;
+    let current = flow.status.clone();
+    drop(flow);
+    tauri::async_runtime::spawn(async move {
+        publish_authorization_result(&app, admit_with_token(&app, pending, token.as_str()).await);
+    });
+    Ok(current)
+}
+
+#[tauri::command]
+pub(crate) fn restore_saved_authorization(
+    app: AppHandle,
+    session_id: Uuid,
+) -> Result<AuthorizationStatus, ParticipantError> {
+    let auth = app.state::<AuthorizationState>();
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    flow.expire(unix_time()?);
+    if matches!(flow.status.state.as_str(), "authorizing" | "processing") {
+        return Err("Finish or cancel browser sign-in first.".into());
+    }
+    let state = app.state::<DesktopState>();
+    ensure_upload_window(&state.journal, session_id).map_err(|error| {
+        if error.reason == FailureReason::UploadDeadlinePassed {
+            ParticipantError::new(FailureReason::SavedUploadExpired, error.detail)
+        } else {
+            error
+        }
+    })?;
+    check_saved_credential(session_id)?;
+    delete_keyring_entry(PENDING_FLOW_USER)?;
+    flow.attempt = None;
+    flow.browser_url = None;
+    flow.status = restored_admission(session_id);
+    Ok(flow.status.clone())
+}
+
+#[tauri::command]
+pub fn cancel_authorization(
+    auth: State<'_, AuthorizationState>,
+) -> Result<AuthorizationStatus, ParticipantError> {
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    if flow.status.state != "authorizing" {
+        return Err("There is no browser sign-in to cancel.".into());
+    }
+    if read_pending()?
+        .is_some_and(|pending| pending.code.is_none() && pending.access_token.is_none())
+    {
+        delete_keyring_entry(PENDING_FLOW_USER)?;
+    }
+    flow.cancel()?;
+    Ok(flow.status.clone())
+}
+
+fn begin_browser_flow(
+    app: &AppHandle,
+    requested_entitlement: Option<String>,
+) -> Result<AuthorizationStatus, String> {
+    let auth = app.state::<AuthorizationState>();
+    let (attempt, initial) = {
+        let mut flow = auth
+            .0
+            .lock()
+            .map_err(|_| "Authorization state is unavailable.")?;
+        (flow.begin()?, flow.status.clone())
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = begin_authorization_inner(&app, requested_entitlement, attempt).await;
+        if let Err(message) = result {
+            let auth = app.state::<AuthorizationState>();
+            if let Ok(mut flow) = auth.0.lock() {
+                if flow.attempt == Some(attempt) {
+                    flow.attempt = None;
+                    flow.status.state = "error".into();
+                    flow.status.message = message;
+                    flow.status.reason = Some(FailureReason::AuthorizationFailed);
+                    flow.status.expires_at = None;
+                }
+            };
+        }
+    });
+    Ok(initial)
+}
+
+async fn begin_authorization_inner(
+    app: &AppHandle,
+    requested_entitlement: Option<String>,
+    attempt: Uuid,
+) -> Result<(), String> {
     let issuer = option_env!("PROCTORING_OIDC_ISSUER")
         .ok_or_else(|| "This branded build has no OIDC issuer configured.".to_owned())?
         .to_owned();
@@ -741,21 +1177,7 @@ async fn begin_authorization_inner(app: &AppHandle, tour_id: Option<String>) -> 
     let api_base = option_env!("PROCTORING_API_BASE")
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
         .to_owned();
-    let tour_id = tour_id
-        .map(|value| {
-            Uuid::parse_str(value.trim())
-                .map(|id| id.to_string())
-                .map_err(|_| "The selected proctoring tour ID is invalid.".to_owned())
-        })
-        .transpose()?;
-    let tour_id =
-        tour_id.ok_or_else(|| "Open proctoring from an eligible BeloAI tour.".to_owned())?;
-    let entitlement_id = format!("tour:{tour_id}");
-    if client_id.trim().is_empty()
-        || client_id.len() > 256
-        || entitlement_id.trim().is_empty()
-        || entitlement_id.len() > 128
-    {
+    if client_id.trim().is_empty() || client_id.len() > 256 {
         return Err("Authorization configuration is invalid.".into());
     }
     let issuer_url = checked_https_url(&issuer, true)?;
@@ -792,13 +1214,24 @@ async fn begin_authorization_inner(app: &AppHandle, tour_id: Option<String>) -> 
         return Err("OIDC provider issuer did not match configuration.".into());
     }
 
+    let auth = app.state::<AuthorizationState>();
+    let mut flow = auth
+        .0
+        .lock()
+        .map_err(|_| "Authorization state is unavailable.")?;
+    if flow.attempt != Some(attempt) {
+        return Ok(());
+    }
     let (code_verifier, code_challenge) = pkce_pair();
     let state = random_token();
     // Keep the idempotency key only with an unfinished admission. A later
     // intentional session for the same entitlement gets a fresh key, while a
     // retry after a lost response reuses the pending operation's key.
     let prior = read_pending()?;
-    let idempotency_key = pending_operation_key(prior.as_ref(), &entitlement_id);
+    let prior = prior.filter(|pending| {
+        pending.requested_entitlement == requested_entitlement
+            && pending.previous_collection.is_none()
+    });
     let pending = PendingAuthorization {
         state: state.clone(),
         code_verifier,
@@ -807,9 +1240,14 @@ async fn begin_authorization_inner(app: &AppHandle, tour_id: Option<String>) -> 
         issuer,
         client_id: client_id.clone(),
         api_base,
-        tour_id: Some(tour_id.clone()),
-        entitlement_id,
-        idempotency_key,
+        requested_entitlement,
+        previous_collection: None,
+        entitlement_id: prior
+            .as_ref()
+            .and_then(|pending| pending.entitlement_id.clone()),
+        idempotency_key: prior
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |pending| pending.idempotency_key),
         created_at: unix_time()?,
     };
     write_pending(&pending)?;
@@ -824,43 +1262,24 @@ async fn begin_authorization_inner(app: &AppHandle, tour_id: Option<String>) -> 
         .append_pair("state", &state)
         .append_pair("code_challenge", &code_challenge)
         .append_pair("code_challenge_method", "S256");
-    authorization_url
-        .query_pairs_mut()
-        .append_pair("proctoring_tour_id", &tour_id);
-    app.opener()
-        .open_url(authorization_url.as_str(), None::<&str>)
-        .map_err(|_| "Could not open the system browser.".to_owned())?;
-    set_status(
-        app,
-        "authorizing",
-        "Complete sign-in in the system browser.",
-        None,
-    );
+    if let Some(audience) =
+        option_env!("PROCTORING_OIDC_AUDIENCE").filter(|value| !value.is_empty())
+    {
+        authorization_url
+            .query_pairs_mut()
+            .append_pair("audience", audience);
+    }
+    open_authorization_url(app, &authorization_url)?;
+    flow.browser_url = Some(authorization_url);
+    flow.status.browser_ready = true;
+    flow.status.message = "Complete sign-in in the system browser.".into();
+    flow.status.expires_at = Some(pending.created_at + AUTHORIZATION_TTL_SECS);
     Ok(())
 }
 
 pub fn handle_deep_link(app: AppHandle, link: String) {
-    if let Some(tour_id) = launch_tour_id(&link) {
-        tauri::async_runtime::spawn(async move {
-            let Some(auth_state) = app.try_state::<AuthorizationState>() else {
-                return;
-            };
-            if matches!(
-                status(&auth_state).state.as_str(),
-                "authorizing" | "processing"
-            ) {
-                return;
-            }
-            set_status(
-                &app,
-                "authorizing",
-                "Preparing secure browser sign-in for the selected tour.",
-                None,
-            );
-            if let Err(message) = begin_authorization_inner(&app, Some(tour_id)).await {
-                set_status(&app, "error", &message, None);
-            }
-        });
+    if let Some(requested_entitlement) = launch_entitlement(&link) {
+        let _ = begin_browser_flow(&app, requested_entitlement);
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -869,7 +1288,7 @@ pub fn handle_deep_link(app: AppHandle, link: String) {
     });
 }
 
-fn launch_tour_id(link: &str) -> Option<String> {
+fn launch_entitlement(link: &str) -> Option<Option<String>> {
     let launch = Url::parse(link).ok()?;
     if launch.scheme() != "proctoring"
         || launch.host_str() != Some("launch")
@@ -880,50 +1299,122 @@ fn launch_tour_id(link: &str) -> Option<String> {
     {
         return None;
     }
-    let mut tour_id = None;
+    let mut requested = None;
     for (key, value) in launch.query_pairs() {
-        match key.as_ref() {
-            "tour_id" if tour_id.is_none() => tour_id = Some(value.into_owned()),
-            "tour_id" => return None,
-            _ => return None,
+        if key != "entitlement_id" || requested.is_some() || !valid_entitlement_id(&value) {
+            return None;
         }
+        requested = Some(value.into_owned());
     }
-    let value = tour_id?;
-    Uuid::parse_str(&value).ok().map(|id| id.to_string())
+    Some(requested)
+}
+
+fn valid_entitlement_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
 }
 
 async fn finish_authorization(app: AppHandle, link: &str) {
-    let callback = match validate_callback(&link) {
+    let Some(auth) = app.try_state::<AuthorizationState>() else {
+        return;
+    };
+    let callback = match claim_callback(&auth, link) {
         Ok(callback) => callback,
         // Ignore unrelated and malformed deep links so an unrelated app
         // cannot overwrite the visible authorization state.
         Err(_) => return,
     };
-    if !claim_processing(&app, "Completing browser sign-in.") {
-        return;
-    }
     let CallbackPayload {
         pending,
         code,
         provider_error,
     } = callback;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     let result = if provider_error {
-        Err("Sign-in was cancelled or rejected by the identity provider.".into())
+        Err(AuthorizationFailure {
+            message: "Sign-in was canceled or declined in the browser.".into(),
+            reason: FailureReason::AuthorizationDenied,
+            retry_admission: false,
+        })
     } else {
         finish_authorization_inner(&app, pending, code.as_str()).await
     };
+    publish_authorization_result(&app, result);
+}
+
+struct AuthorizationFailure {
+    message: String,
+    retry_admission: bool,
+    reason: FailureReason,
+}
+
+impl From<String> for AuthorizationFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_admission: false,
+            reason: FailureReason::AuthorizationFailed,
+        }
+    }
+}
+
+impl From<&str> for AuthorizationFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl AuthorizationFailure {
+    fn expired(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            retry_admission: false,
+            reason: FailureReason::AuthorizationExpired,
+        }
+    }
+
+    fn temporary() -> Self {
+        Self {
+            message: "Browser sign-in succeeded. The Proctoring service is temporarily unavailable. Retry opening your session.".into(),
+            retry_admission: true,
+            reason: FailureReason::AuthorizationRetry,
+        }
+    }
+}
+
+fn publish_authorization_result(
+    app: &AppHandle,
+    result: Result<(Uuid, bool), AuthorizationFailure>,
+) {
     match result {
         Ok((session_id, cleanup_warning)) => set_status(
-            &app,
+            app,
             "admitted",
             if cleanup_warning {
-                "Participant session admitted, but recovery or host policy data could not be stored or cleared in the OS credential store. Some analysis may report unavailable."
+                "Session opened. Some optional recovery data could not be saved."
             } else {
-                "Participant session admitted. Session credential is protected by the OS credential store."
+                "Session opened."
             },
             Some(session_id.to_string()),
+            None,
         ),
-        Err(message) => set_status(&app, "error", &message, None),
+        Err(failure) => {
+            let auth = app.state::<AuthorizationState>();
+            if let Ok(mut flow) = auth.0.lock() {
+                flow.attempt = None;
+                flow.browser_url = None;
+                flow.status = AuthorizationStatus {
+                    state: "error".into(),
+                    message: failure.message,
+                    reason: Some(failure.reason),
+                    retry_admission: failure.retry_admission,
+                    ..AuthorizationStatus::default()
+                };
+            };
+        }
     }
 }
 
@@ -986,7 +1477,7 @@ async fn finish_authorization_inner(
     app: &AppHandle,
     mut pending: PendingAuthorization,
     code: &str,
-) -> Result<(Uuid, bool), String> {
+) -> Result<(Uuid, bool), AuthorizationFailure> {
     if let Some(existing_code) = &pending.code {
         if !constant_time_equal(existing_code.as_bytes(), code.as_bytes()) {
             return Err("A different authorization callback is already being completed.".into());
@@ -997,18 +1488,22 @@ async fn finish_authorization_inner(
     }
     let token = if let Some(token) = &pending.access_token {
         if !access_token_is_current(token, unix_time()?) {
-            return Err(
-                "The saved sign-in expired before admission completed. Start sign-in again.".into(),
-            );
+            return Err(AuthorizationFailure::expired(
+                "The saved sign-in expired before admission completed. Start sign-in again.",
+            ));
         }
         Zeroizing::new(token.clone())
     } else {
         if unix_time()?.saturating_sub(pending.created_at) > AUTHORIZATION_TTL_SECS {
-            return Err("Browser sign-in expired. Start a new authorization request.".into());
+            return Err(AuthorizationFailure::expired(
+                "Browser sign-in expired. Start a new authorization request.",
+            ));
         }
         let token = exchange_code(&pending, code).await?;
         if !access_token_is_current(token.as_str(), unix_time()?) {
-            return Err("Identity provider returned an expired access token.".into());
+            return Err(AuthorizationFailure::expired(
+                "Identity provider returned an expired access token.",
+            ));
         }
         // The provider has consumed the one-time code. Persist its result
         // before attempting admission, which is idempotent under the durable
@@ -1024,7 +1519,7 @@ async fn admit_with_token(
     app: &AppHandle,
     pending: PendingAuthorization,
     access_token: &str,
-) -> Result<(Uuid, bool), String> {
+) -> Result<(Uuid, bool), AuthorizationFailure> {
     let mut admission = request_admission(&pending, access_token).await?;
     let credential = Zeroizing::new(std::mem::take(&mut admission.credential));
     if credential.is_empty()
@@ -1117,39 +1612,65 @@ async fn exchange_code(
 async fn request_admission(
     pending: &PendingAuthorization,
     access_token: &str,
-) -> Result<AdmissionResponse, String> {
+) -> Result<AdmissionResponse, AuthorizationFailure> {
     let client = http_client()?;
-    // The tour ID is a request for a grant, never authority. Select the
-    // matching signed-token claim and let the API validate issuer, audience,
-    // signature, scopes, and immutable deadlines.
-    let entitlement_id = match &pending.tour_id {
-        Some(tour_id) => participant_entitlement_for_tour(access_token, tour_id, unix_time()?)?,
-        None => return Err("The authorization request has no tour selector.".into()),
-    };
+    // The launch link only selects a claim. The API verifies the signed grant.
+    let entitlement_id = participant_entitlement(
+        access_token,
+        pending.requested_entitlement.as_deref(),
+        pending.previous_collection,
+        unix_time()?,
+    )?;
+    let idempotency_key = pending_operation_key(Some(pending), &entitlement_id);
+    if pending.entitlement_id.as_deref() != Some(entitlement_id.as_str()) {
+        // Persist the selected grant before admission so a retry after a lost
+        // response uses the same key for this grant.
+        let mut persisted = read_pending()?.ok_or("Sign-in recovery is unavailable.")?;
+        if persisted.state != pending.state {
+            return Err("A newer sign-in has replaced this request.".into());
+        }
+        persisted.entitlement_id = Some(entitlement_id.clone());
+        persisted.idempotency_key = idempotency_key;
+        write_pending(&persisted)?;
+    }
     let request = AdmissionRequest {
         entitlement_id,
-        idempotency_key: pending.idempotency_key,
+        idempotency_key,
     };
     let endpoint = format!("{}/sessions/admit", pending.api_base);
     let response = client
         .post(endpoint)
+        .header(
+            proctoring_contracts::LIVE_POLICY_SUPPORT_HEADER,
+            proctoring_contracts::LIVE_POLICY_SUPPORT_VERSION,
+        )
         .bearer_auth(access_token)
         .json(&request)
         .send()
         .await
-        .map_err(|_| "Could not contact the proctoring service.".to_owned())?;
+        .map_err(|_| AuthorizationFailure::temporary())?;
+    if matches!(response.status().as_u16(), 408 | 429 | 500..=599) {
+        return Err(AuthorizationFailure::temporary());
+    }
+    if response.status() == reqwest::StatusCode::UPGRADE_REQUIRED {
+        return Err("Update Proctoring to open sessions that require live sharing.".into());
+    }
     if !response.status().is_success() {
         return Err("The proctoring service rejected session admission.".into());
     }
-    response
-        .json()
-        .await
-        .map_err(|_| "The proctoring service returned an invalid admission response.".to_owned())
+    response.json().await.map_err(|error| {
+        if error.is_timeout() || error.is_body() {
+            AuthorizationFailure::temporary()
+        } else {
+            "The Proctoring service returned an invalid admission response.".into()
+        }
+    })
 }
 
-fn participant_entitlement_for_tour(
+fn participant_entitlement(
     access_token: &str,
-    tour_id: &str,
+    requested: Option<&str>,
+    previous_collection: Option<Uuid>,
     now: i64,
 ) -> Result<String, String> {
     let payload = access_token
@@ -1163,14 +1684,13 @@ fn participant_entitlement_for_tour(
     );
     let claims: serde_json::Value = serde_json::from_slice(payload.as_slice())
         .map_err(|_| "Identity provider returned an invalid access token.".to_owned())?;
-    let expected_tour = Uuid::parse_str(tour_id)
-        .map_err(|_| "The selected proctoring tour ID is invalid.".to_owned())?;
-    let grants = claims
-        .get("ext")
-        .and_then(|value| value.get("proctoring"))
+    let claim_path = option_env!("OIDC_PROCTORING_CLAIM_PATH").unwrap_or("ext.proctoring");
+    let grants = claim_path
+        .split('.')
+        .try_fold(&claims, |value, key| value.get(key))
         .and_then(|value| value.get("entitlements"))
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "The host token has no proctoring entitlement for this tour.".to_owned())?;
+        .ok_or_else(|| "Your account has no recording session.".to_owned())?;
     let matches = grants
         .iter()
         .filter_map(|grant| {
@@ -1180,25 +1700,31 @@ fn participant_entitlement_for_tour(
             let may_create = scopes
                 .iter()
                 .any(|scope| scope.as_str() == Some("session:create"));
-            let recording_deadline = grant.get("recording_deadline")?.as_i64()?;
-            let upload_deadline = grant.get("upload_deadline")?.as_i64()?;
-            let retention_deadline = grant.get("retention_deadline")?.as_i64()?;
+            let recording_deadline =
+                proctoring_contracts::oidc_epoch_seconds(grant.get("recording_deadline")?)?;
+            let upload_deadline =
+                proctoring_contracts::oidc_epoch_seconds(grant.get("upload_deadline")?)?;
+            let retention_deadline =
+                proctoring_contracts::oidc_epoch_seconds(grant.get("retention_deadline")?)?;
             let id = grant.get("id")?.as_str()?;
             (kind == "participant"
-                && collection_id == expected_tour
+                && previous_collection.is_none_or(|expected| collection_id == expected)
+                && requested.is_none_or(|expected| id == expected)
                 && may_create
                 && now < recording_deadline
                 && upload_deadline >= recording_deadline
                 && retention_deadline >= upload_deadline
-                && !id.is_empty()
-                && id.len() <= 128)
-                .then(|| id.to_owned())
+                && valid_entitlement_id(id))
+            .then(|| id.to_owned())
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [id] => Ok(id.clone()),
-        [] => Err("The host token does not authorize recording for this tour.".into()),
-        _ => Err("The host token has ambiguous participant entitlements for this tour.".into()),
+        [] => Err("No active recording session is assigned to your account.".into()),
+        _ => Err(
+            "Several recording sessions are available. Open the session link from your organizer."
+                .into(),
+        ),
     }
 }
 
@@ -1288,7 +1814,11 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 
 fn pending_operation_key(prior: Option<&PendingAuthorization>, entitlement_id: &str) -> Uuid {
     prior
-        .filter(|pending| pending.entitlement_id == entitlement_id)
+        .filter(|pending| {
+            pending.entitlement_id.as_deref() == Some(entitlement_id)
+                || pending.entitlement_id.is_none()
+                || pending.previous_collection.is_some()
+        })
         .map(|pending| pending.idempotency_key)
         .unwrap_or_else(Uuid::new_v4)
 }
@@ -1356,9 +1886,19 @@ fn cache_session_process_risk_policy(
     )
 }
 
-fn read_keyring_entry(username: &str) -> Result<Option<String>, String> {
-    let entry = Entry::new(KEYRING_SERVICE, username)
-        .map_err(|_| "OS credential store is unavailable.".to_owned())?;
+fn credential_entry(username: &str) -> Result<Entry, String> {
+    let service = KEYRING_SERVICE;
+    #[cfg(feature = "ci-installed-qualification")]
+    let demo_service = crate::demo_bench::enabled()
+        .then(|| std::env::var("PROCTORING_DEMO_KEYRING_SERVICE").ok())
+        .flatten();
+    #[cfg(feature = "ci-installed-qualification")]
+    let service = demo_service.as_deref().unwrap_or(service);
+    Entry::new(service, username).map_err(|_| "OS credential store is unavailable.".to_owned())
+}
+
+pub(crate) fn read_keyring_entry(username: &str) -> Result<Option<String>, String> {
+    let entry = credential_entry(username)?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -1374,17 +1914,15 @@ pub(crate) fn read_session_credential(session_id: Uuid) -> Result<Zeroizing<Stri
         .ok_or_else(|| "No admitted credential exists for this session.".to_owned())
 }
 
-fn write_keyring_entry(username: &str, value: &str) -> Result<(), String> {
-    let entry = Entry::new(KEYRING_SERVICE, username)
-        .map_err(|_| "OS credential store is unavailable.".to_owned())?;
+pub(crate) fn write_keyring_entry(username: &str, value: &str) -> Result<(), String> {
+    let entry = credential_entry(username)?;
     entry
         .set_password(value)
         .map_err(|_| "Could not write OS credential store.".into())
 }
 
-fn delete_keyring_entry(username: &str) -> Result<(), String> {
-    let entry = Entry::new(KEYRING_SERVICE, username)
-        .map_err(|_| "OS credential store is unavailable.".to_owned())?;
+pub(crate) fn delete_keyring_entry(username: &str) -> Result<(), String> {
+    let entry = credential_entry(username)?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err("Could not clear OS credential store.".into()),
@@ -1395,6 +1933,7 @@ fn cleanup_session_keyring(session_id: Uuid) {
     for entry in [
         format!("session:{session_id}"),
         format!("process-risk-policy:{session_id}"),
+        format!("live-policy:{session_id}"),
         format!("gaze-calibration:{session_id}"),
     ] {
         if let Err(error) = delete_keyring_entry(&entry) {
@@ -1420,6 +1959,8 @@ mod tests {
             waiting_retry_segments: 0,
             interrupted_segments: 0,
             last_upload_error: None,
+            last_upload_reason: None,
+            submission_requested: false,
         };
 
         assert!(restorable_admission(&session("admitted", 101, 201), 100));
@@ -1427,6 +1968,71 @@ mod tests {
         assert!(!restorable_admission(&session("completed", 101, 201), 100));
         assert!(!restorable_admission(&session("admitted", 100, 201), 100));
         assert!(!restorable_admission(&session("admitted", 101, 100), 100));
+
+        let mut interrupted = session("admitted", 100, 201);
+        interrupted.interrupted_segments = 1;
+        assert!(restorable_admission(&interrupted, 100));
+        interrupted.interrupted_segments = 0;
+        interrupted.pending_segments = 1;
+        assert!(restorable_admission(&interrupted, 100));
+        interrupted.pending_segments = 0;
+        interrupted.confirmed_segments = 1;
+        assert!(restorable_admission(&interrupted, 100));
+        interrupted.confirmed_segments = 0;
+        interrupted.submission_requested = true;
+        assert!(restorable_admission(&interrupted, 100));
+        assert!(!restorable_admission(&interrupted, 201));
+    }
+
+    #[test]
+    fn startup_recovers_queued_submission_from_the_reopened_journal() {
+        let id = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("proctoring-admission-recovery-{id}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("journal.sqlite");
+        let media = root.join("media");
+        {
+            let mut journal = Journal::open_with_media_root(&db, &media).unwrap();
+            journal.admit(id, 100, 201).unwrap();
+            journal.set_submission_requested(id, true).unwrap();
+        }
+        let sessions = Journal::open_with_media_root(&db, &media)
+            .unwrap()
+            .local_sessions()
+            .unwrap();
+        let restored = saved_admission_status(&sessions, 101, |requested_id| {
+            assert_eq!(requested_id, id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored.state, "admitted");
+        assert_eq!(restored.session_id, Some(id.to_string()));
+        let missing = saved_admission_status(&sessions, 101, |_| {
+            Err(ParticipantError::new(
+                FailureReason::SavedCredentialMissing,
+                "Saved sign-in is missing.",
+            ))
+        })
+        .unwrap();
+        assert_eq!(missing.state, "error");
+        assert_eq!(missing.reason, Some(FailureReason::SavedCredentialMissing));
+        assert_eq!(missing.session_id, None);
+        assert_eq!(missing.saved_session_id, Some(id.to_string()));
+        assert!(sessions[0].submission_requested);
+        assert!(
+            saved_admission_status(&sessions, 201, |_| panic!("expired session checked")).is_none()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn canceling_a_browser_request_prevents_a_late_startup_restore() {
+        let mut flow = AuthorizationFlow::default();
+        assert!(flow.can_restore_on_startup());
+        flow.begin().unwrap();
+        flow.cancel().unwrap();
+        assert_eq!(flow.status.state, "signed_out");
+        assert!(!flow.can_restore_on_startup());
     }
 
     #[test]
@@ -1472,24 +2078,35 @@ mod tests {
     }
 
     #[test]
-    fn host_launch_deep_link_accepts_only_one_uuid_tour_selector() {
-        let tour_id = "94bf5865-a762-42e4-bebb-5a8adf48fc67";
+    fn organizer_launch_accepts_no_selector_or_one_opaque_entitlement() {
+        assert_eq!(launch_entitlement("proctoring://launch"), Some(None));
         assert_eq!(
-            launch_tour_id(&format!("proctoring://launch?tour_id={tour_id}")),
-            Some(tour_id.to_owned())
+            launch_entitlement("proctoring://launch?entitlement_id=session-42"),
+            Some(Some("session-42".into()))
         );
-        assert!(launch_tour_id("proctoring://launch?tour_id=bad").is_none());
-        assert!(launch_tour_id(&format!(
-            "proctoring://launch?tour_id={tour_id}&tour_id={tour_id}"
-        ))
-        .is_none());
         assert!(
-            launch_tour_id("https://launch?tour_id=94bf5865-a762-42e4-bebb-5a8adf48fc67").is_none()
+            launch_entitlement("proctoring://launch?entitlement_id=x&entitlement_id=y").is_none()
         );
-        assert!(launch_tour_id(
-            "proctoring://oauth/callback?tour_id=94bf5865-a762-42e4-bebb-5a8adf48fc67"
-        )
-        .is_none());
+        assert!(launch_entitlement("proctoring://launch?entitlement_id=%00").is_none());
+        assert!(
+            launch_entitlement("proctoring://launch?issuer=https%3A%2F%2Fother.test").is_none()
+        );
+        assert!(launch_entitlement("https://launch?entitlement_id=other").is_none());
+    }
+
+    #[test]
+    fn canceled_and_expired_attempts_do_not_survive_a_new_sign_in() {
+        let mut flow = AuthorizationFlow::default();
+        let first = flow.begin().unwrap();
+        assert!(flow.begin().is_err());
+        flow.cancel().unwrap();
+        assert_ne!(flow.attempt, Some(first));
+        let next = flow.begin().unwrap();
+        assert_ne!(first, next);
+        flow.status.expires_at = Some(10);
+        flow.expire(10);
+        assert_eq!(flow.status.state, "error");
+        assert_eq!(flow.attempt, None);
     }
 
     fn fake_access_token(claims: serde_json::Value) -> String {
@@ -1522,24 +2139,24 @@ mod tests {
             "ext": { "proctoring": { "entitlements": [entitlement.clone()] } }
         }));
         assert_eq!(
-            participant_entitlement_for_tour(&token, tour, 100).unwrap(),
+            participant_entitlement(&token, None, None, 100).unwrap(),
             "participant-entitlement"
         );
-        assert!(participant_entitlement_for_tour(&token, tour, 200).is_err());
+        assert!(participant_entitlement(&token, None, None, 200).is_err());
 
         let mut no_scope = entitlement.clone();
         no_scope["scopes"] = serde_json::json!(["analysis:write"]);
         let token = fake_access_token(serde_json::json!({
             "ext": { "proctoring": { "entitlements": [no_scope] } }
         }));
-        assert!(participant_entitlement_for_tour(&token, tour, 100).is_err());
+        assert!(participant_entitlement(&token, None, None, 100).is_err());
 
         let mut short_retention = entitlement;
         short_retention["retention_deadline"] = serde_json::json!(299);
         let token = fake_access_token(serde_json::json!({
             "ext": { "proctoring": { "entitlements": [short_retention] } }
         }));
-        assert!(participant_entitlement_for_tour(&token, tour, 100).is_err());
+        assert!(participant_entitlement(&token, None, None, 100).is_err());
     }
 
     #[test]
@@ -1552,8 +2169,9 @@ mod tests {
             issuer: "https://auth.example.test".into(),
             client_id: "desktop-client".into(),
             api_base: "https://proctoring.example.test/v1".into(),
-            tour_id: Some("94bf5865-a762-42e4-bebb-5a8adf48fc67".into()),
-            entitlement_id: "entitlement".into(),
+            requested_entitlement: None,
+            previous_collection: None,
+            entitlement_id: Some("entitlement".into()),
             idempotency_key: Uuid::new_v4(),
             created_at: 1,
         };
@@ -1587,8 +2205,9 @@ mod tests {
             issuer: "https://auth.example.test".into(),
             client_id: "desktop-client".into(),
             api_base: "https://proctoring.example.test/v1".into(),
-            tour_id: Some("94bf5865-a762-42e4-bebb-5a8adf48fc67".into()),
-            entitlement_id: "entitlement".into(),
+            requested_entitlement: None,
+            previous_collection: None,
+            entitlement_id: Some("entitlement".into()),
             idempotency_key: Uuid::new_v4(),
             created_at: 1_000,
         };
@@ -1614,8 +2233,9 @@ mod tests {
             issuer: "https://auth.example.test".into(),
             client_id: "desktop-client".into(),
             api_base: "https://proctoring.example.test/v1".into(),
-            tour_id: None,
-            entitlement_id: "entitlement-a".into(),
+            requested_entitlement: None,
+            previous_collection: None,
+            entitlement_id: Some("entitlement-a".into()),
             idempotency_key: Uuid::new_v4(),
             created_at: 1,
         };
@@ -1628,28 +2248,27 @@ mod tests {
     }
 
     #[test]
-    fn tour_selector_only_selects_a_matching_participant_claim() {
-        let tour_id = "94bf5865-a762-42e4-bebb-5a8adf48fc67";
-        let payload = serde_json::json!({
-            "ext": { "proctoring": { "schema_version": 1, "entitlements": [
-                { "id": "reviewer", "kind": "reviewer", "collection_id": tour_id, "scopes": ["session:create"], "recording_deadline": 2000, "upload_deadline": 3000, "retention_deadline": 4000 },
-                { "id": "participant-grant", "kind": "participant", "collection_id": tour_id, "scopes": ["session:create", "evidence:write"], "recording_deadline": 2000, "upload_deadline": 3000, "retention_deadline": 4000 }
+    fn multiple_recording_grants_require_an_explicit_match() {
+        let collection = "94bf5865-a762-42e4-bebb-5a8adf48fc67";
+        let claim = |id: &str, kind: &str| {
+            serde_json::json!({
+                "id": id, "kind": kind, "collection_id": collection, "scopes": ["session:create"],
+                "recording_deadline": 2000, "upload_deadline": 3000, "retention_deadline": 4000
+            })
+        };
+        let token = fake_access_token(serde_json::json!({
+            "ext": { "proctoring": { "entitlements": [
+                claim("review", "reviewer"),
+                claim("record-one", "participant"),
+                claim("record-two", "participant")
             ] } }
-        });
-        let token = format!(
-            "header.{}.signature",
-            URL_SAFE_NO_PAD.encode(payload.to_string())
-        );
+        }));
+        assert!(participant_entitlement(&token, None, None, 1000).is_err());
         assert_eq!(
-            participant_entitlement_for_tour(&token, tour_id, 1000).unwrap(),
-            "participant-grant"
+            participant_entitlement(&token, Some("record-two"), None, 1000).unwrap(),
+            "record-two"
         );
-        assert!(participant_entitlement_for_tour(
-            &token,
-            "3b94c223-0c85-453a-9ec0-d54bd4f0a8cd",
-            1000
-        )
-        .is_err());
-        assert!(participant_entitlement_for_tour("not-a-token", tour_id, 1000).is_err());
+        assert!(participant_entitlement(&token, Some("review"), None, 1000).is_err());
+        assert!(participant_entitlement("not-a-token", None, None, 1000).is_err());
     }
 }

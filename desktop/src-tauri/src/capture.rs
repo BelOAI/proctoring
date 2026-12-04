@@ -7,6 +7,13 @@
 
 use serde::Serialize;
 
+// Device identifiers can contain serials and exceed the evidence source ID limit.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn device_source_id(kind: &str, device_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{kind}:{:x}", Sha256::digest(device_id.as_bytes()))
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureAvailability {

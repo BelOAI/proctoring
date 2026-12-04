@@ -1,6 +1,0 @@
-.update-bar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 16px;margin-top:14px;background:#171d25;border:1px solid #2a323c;border-radius:9px}
-.update-copy{min-width:0}
-.update-message{margin-top:5px;color:#d0d7df;font-size:12px}
-.update-notes{margin-top:5px;max-width:720px;color:#87939f;font-size:11px;white-space:pre-wrap}
-.update-bar .button-row{flex-shrink:0}
-@media(max-width:900px){.update-bar{align-items:flex-start;flex-direction:column}.update-bar .button-row{width:100%}}
