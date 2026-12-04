@@ -161,7 +161,7 @@ jobs:
               raise SystemExit("Could not set Python lockfile release version")
           lock_path.write_text(lock_updated)
           PY
-          uv build --directory sdks/python --out-dir dist
+          uv build --directory sdks/python --out-dir "$PWD/dist"
           tar -czf "dist/proctoring-rust-sources-$VERSION.tar.gz" \
             Cargo.toml Cargo.lock crates services
           python scripts/package-rust-libraries.py \
@@ -202,8 +202,9 @@ jobs:
           done
           for package in proctoring-sdk proctoring-review; do
             name="@beloai/${package}"
-            package_name="%40beloai%2F${package}"
-            visibility="$(gh api "orgs/${OWNER}/packages/npm/${package_name}" --jq '.visibility')"
+            if ! visibility="$(gh api "orgs/${OWNER}/packages/npm/${package}" --jq '.visibility' 2>/dev/null)"; then
+              visibility="$(gh api "orgs/${OWNER}/packages/npm/%40${OWNER}%2F${package}" --jq '.visibility')"
+            fi
             [[ "$visibility" == public ]] || {
               echo "${name} is ${visibility}. An organization package admin must make both SDK packages public, then rerun this tag; the workflow will reuse the identical published versions." >&2
               exit 1
