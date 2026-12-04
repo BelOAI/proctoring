@@ -619,7 +619,7 @@ jobs:
           PY
   publish-test-images:
     name: Publish checked test images
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.proctoring-ci.result == 'success'
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.proctoring-ci.result == 'success' }}
     needs: [proctoring-ci]
     runs-on: ubuntu-latest
     permissions:

@@ -39,6 +39,7 @@ jobs:
 
   release-installers:
     needs: [validate]
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: release
@@ -47,6 +48,7 @@ jobs:
 
   release:
     needs: [validate, release-installers]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.release-installers.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

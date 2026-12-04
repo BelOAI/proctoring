@@ -9,7 +9,7 @@ on:
         default: false
 
 concurrency:
-  group: chart-k8s-smoke-${{ inputs.candidate && github.run_id || github.event.pull_request.number || github.ref }}
+  group: chart-k8s-smoke-${{ github.event_name }}-${{ inputs.candidate && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
