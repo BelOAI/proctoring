@@ -1,18 +1,36 @@
 # TypeScript SDK
 
-`@beloai/proctoring-sdk` is the host-facing API client. It accepts an async
-host-token provider so applications can refresh OIDC tokens without storing
-them in toolkit state.
+`@beloai/proctoring-sdk` is the host-facing API client. Install a pinned
+package from GitHub Packages (configure `@beloai:registry=https://npm.pkg.github.com`
+and authenticate for package access), or install the matching release tarball
+when available. From a source checkout, build and pack it with
+`(cd sdks/typescript && npm install && npm pack)`, then install the resulting
+tarball in your application. [Release artifacts](../../docs/releasing.md)
+
+Pass the API origin **without** `/v1`. The client appends that prefix. Its
+async token provider supplies the current OIDC access token for host calls.
+For a trusted custom participant client, persist the UUID request ID before
+calling this function and reuse it on retry.
 
 ```ts
 import { createProctoringClient } from "@beloai/proctoring-sdk";
 
-const client = createProctoringClient(apiUrl, async () => getCurrentAccessToken());
-const requestId = getOrPersistAdmissionRequestId(entitlementId);
-const session = await client.admit(entitlementId, requestId); // reuse after a lost response
-const state = await client.session(session.session_id, session.credential);
-const capabilities = await client.capabilities(session.session_id, session.credential);
+export async function openRecording(
+  apiOrigin: string,
+  getParticipantToken: () => Promise<string>,
+  entitlementId: string,
+  admissionRequestId: string,
+) {
+  const client = createProctoringClient(apiOrigin, getParticipantToken);
+  const { session_id, credential } = await client.admit(entitlementId, admissionRequestId);
+  const session = await client.session(session_id, credential);
+  const capabilities = await client.capabilities(session_id, credential);
+  return { session, capabilities, credential };
+}
 ```
+
+The installed desktop already handles this admission flow. If you call it
+yourself, protect the returned session credential and keep it out of logs.
 
 `capabilities` returns the operation scopes and capture-policy version and
 recording, upload, and retention deadlines bound to the signed entitlement at
@@ -34,7 +52,7 @@ Use `createAnnotation` and `annotations` for human notes. `ReviewWorkspace`
 passes a client-generated stable annotation UUID to `onCreateNote`, so a lost
 response can retry the same immutable note.
 
-`docs/openapi.yaml` is the source of truth for the wire contract. The package
+The [OpenAPI specification](../../docs/openapi.yaml) defines the wire contract. The package
 uses generated TypeScript OpenAPI models in `src/generated/openapi.ts`; request
 helpers in `src/index.ts` remain hand-written. Regenerate after contract changes
 with `npm run contract:generate`, and run `npm run contract:check` to detect
@@ -61,3 +79,5 @@ Live view exposes `acquireLivePublisher`, `renewLivePublisher`, and
 `releaseLivePublisher` with the admitted session credential. Release removes
 the server-side publisher participant and can be retried with the same lease.
 
+See [custom platform integration](../../docs/platform-integration.md) for
+role-specific tokens and projection cursor commits.

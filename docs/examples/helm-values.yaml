@@ -1,0 +1,36 @@
+# Copy this file and replace the example OIDC and ingress values.
+# Create the referenced Secrets in the release namespace before installation.
+existingSecret: proctoring-server-secrets
+migrations:
+  enabled: true
+  existingSecret: proctoring-migration-secrets
+
+oidc:
+  issuer: https://id.example.com
+  audience: proctoring-api
+  jwksUrl: https://id.example.com/.well-known/jwks.json
+  allowedAlgorithms: RS256
+  proctoringClaimPath: ext.proctoring
+
+ingress:
+  enabled: true
+  className: nginx
+  tls:
+    - secretName: proctoring-ingress-tls
+      hosts: [proctoring.example.com]
+  hosts:
+    - host: proctoring.example.com
+      paths:
+        - path: /v1
+          pathType: Prefix
+        - path: /healthz
+          pathType: Exact
+        - path: /readyz
+          pathType: Exact
+
+analysisWorker:
+  enabled: false
+platformEntitlements:
+  enabled: false
+metrics:
+  enabled: false

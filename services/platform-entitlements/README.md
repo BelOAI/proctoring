@@ -19,21 +19,20 @@ The service derives the authoritative upload deadline as:
 upload_deadline = recording_deadline + 604800 seconds
 ```
 
-Issuance requires a season retention deadline at or after the derived upload
+Issuance requires a retention deadline at or after the derived upload
 deadline. Missing or too-short retention fails closed with
 `503 retention_unavailable`; a client cannot override the deadline. Recording
 eligibility ends at the exclusive recording deadline.
 
 ## Platform integration boundary
 
-The table is a normalized projection, not an olympiad rules engine. A trusted
-Platform adapter must populate it from the live registration, consent,
-eligibility, contest/stage collection, capture policy, active recording window,
-and season retention source. This repository does not connect to, inspect, or
-write the existing BeloAI database. Production Platform/Hydra integration is
-still a host-side migration task.
+A trusted host adapter populates the normalized projection from its
+registration, consent, eligibility, collection mapping, capture policy,
+recording window, and retention rules. The service prepares a participant
+claim for the Hydra consent hook. Any compatible issuer can also implement
+the main [OIDC claim contract](../../docs/oidc-claims.md) directly.
 
-Populate or update a row through a separately authorized Platform database
+Populate or update a row through a separately authorized host database
 writer. The API process itself only reads policy rows; its database identity
 also needs migration privileges because startup applies the embedded SQLx
 migrations. A deployment may instead run migrations as a dedicated job before
@@ -85,7 +84,7 @@ service's Dockerfile.
 Immutable release tags publish `proctoring-platform-entitlements` as a
 multi-architecture GHCR image with provenance, SBOM, and an attested digest.
 Pin that digest in the host deployment. The chart's optional entitlement
-component must use the Platform eligibility projection and a Hydra-only service
+component uses the host eligibility projection and a Hydra-only service
 credential; keep it disabled where that trusted projection is not configured.
 
 ## API behavior
@@ -94,7 +93,7 @@ credential; keep it disabled where that trusted projection is not configured.
   `403 {"error":"ineligible"}`.
 - Before the recording window opens or at/after its exclusive deadline returns
   `403 {"error":"recording_closed"}`.
-- Unresolved or insufficient season retention returns
+- Unresolved or insufficient retention returns
   `503 {"error":"retention_unavailable"}`.
 - Database errors or invalid trusted policy rows return
   `503 {"error":"platform_unavailable"}`.

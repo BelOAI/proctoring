@@ -53,22 +53,44 @@ lease expiry.
 
 Viewer JWTs may subscribe in the session room but cannot publish or send data.
 Publisher JWTs may publish only the track sources listed in publish_sources.
-Current Linux, macOS, and Windows desktop paths publish `screen_share` and can
-optionally add `microphone`, `camera`, and `system_audio` after host-policy
-validation and participant consent for the exact session. Camera and audio taps
-read only sources selected by the active recording. System audio maps to the
-LiveKit `screen_share_audio` track source. Publishers cannot subscribe or
-publish data. A publisher
-lease cannot be acquired or renewed without an active viewer. Lease IDs are
-stable idempotency keys and cannot be reused across sessions or roles. Treat
-the returned `token` as a secret; do not persist or log it.
+The participant desktop allows live viewing by default when starting a recording
+and shows the permitted sources on the setup screen.
+Creating an authorized viewer lease is the proctor’s request. The recorder
+checks for active requests with `GET /v1/sessions/{session_id}/live-view/publisher`
+using the participant credential. No media leaves the recorder until the server
+confirms an active viewer, the participant’s choice is enabled, and a publisher
+grant has been issued. Each permitted recorded display, camera, microphone, and
+system audio input is published as an independent track.
 
-System-audio routing follows the capture backend: Windows uses the selected
-WASAPI loopback source, Linux requires the already-selected PipeWire/PulseAudio
-monitor source, and macOS uses the ScreenCaptureKit stream for the lowest
-selected display. The macOS mix currently includes audio produced by the
-proctoring process. These source paths are implemented but still require
-physical-device and packaged-client qualification.
+Default admission allows all four media categories. An explicit host allowlist
+still applies, and camera and audio require session- and policy-version-bound
+consent before publication. Viewer JWTs cannot publish and publisher JWTs cannot
+subscribe or send data. Treat the returned `token` as a secret. System audio
+uses LiveKit’s `screen_share_audio` source and follows the recording’s audio
+settings.
+
+### Sessions that require live viewing
+
+The entitlement issuer can set `live_media_policy.required` to `true` in the
+signed participant entitlement. The entitlement must include `live:publish`.
+Admission stores the policy and returns it from
+`GET /v1/sessions/{session_id}/capabilities`. Policies without the field,
+including previously admitted sessions, are voluntary.
+
+A client that enforces mandatory policies sends `X-Proctoring-Live-Policy: 1` at
+admission. Mandatory admissions without that header receive HTTP 426 with
+`client_update_required`. Deploy server support and distribute compatible
+participant clients before issuing mandatory entitlements. SDK callers can opt
+in through `supportsRequiredLiveViewing` in TypeScript or
+`supports_required_live_viewing` in Python once their client implements the
+mandatory behavior.
+
+The desktop checks policy with its admitted credential before starting capture.
+An updated policy must be displayed and accepted with a new start action.
+Mandatory sessions require an online check at start. Voluntary sessions can
+start offline with verified rules cached for that session. If the connection
+drops during recording, local capture continues and the desktop retries live
+viewing automatically.
 
 The TypeScript and Python SDKs expose viewer acquire/renew/release and
 publisher acquire/renew/release methods. `docs/openapi.yaml` defines the request,
@@ -97,23 +119,19 @@ Migration `0010_live_view_leases.sql` stores lease IDs, session/role bindings,
 participant identities, expiry, revocation, and removal state. Migration
 `0016_live_view_removal_retry.sql` adds multi-worker claims and bounded retry
 backoff for participant removals. PostgreSQL is authoritative; LiveKit JWTs are
-short-lived derivatives. The service does not depend on BeloAI during
-admitted-session operation.
+short-lived derivatives. An admitted participant uses the toolkit session
+credential for publisher operations.
 
-The Tauri client manages acquire/renew/release in Rust and never sends
-publisher JWTs through webview IPC. Linux Wayland, macOS ScreenCaptureKit, and
-Windows Graphics Capture publish display video from independent bounded taps.
-Each platform also has an opt-in microphone path that copies only the
-recording's selected microphone into a bounded nonblocking queue. The
-participant checkbox records session- and policy-version-bound server consent
-before the publisher lease is requested. A display-only start revokes previous
-microphone consent. The LiveKit JWT source allowlist must exactly match the
-requested source set. System audio and camera are not published by these paths.
-All publishers require that same session's recording to be active, renew the
-server lease and LiveKit token every 15 seconds, and stop on explicit stop,
-capture feed closure, grant deadline, revocation, or loss of all viewers.
-Process-crash cleanup relies on the server's 60-second publisher lease and
-reconciliation worker.
+The Tauri client manages publisher grants in Rust. Capture feeds are enabled
+only for the current recording and its publisher grant. While the server
+reports an active proctor request, the participant cannot disable live sharing.
+The client rechecks this requirement before applying a disable command.
+Participants in voluntary sessions can turn off automatic live viewing after
+the request ends. In mandatory sessions automatic live viewing stays enabled
+throughout capture, including between requests. Ending capture, losing the
+final viewer, and revoking the lease end
+media delivery. The server’s lease expiry and
+reconciliation worker cover client crashes.
 
 The consent and source-grant API and native microphone/display paths are
 implemented; Linux CI, macOS Swift tests, and native target compilation provide

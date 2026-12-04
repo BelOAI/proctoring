@@ -1,25 +1,93 @@
 # React review components
 
-`ReviewWorkspace` is a generic synchronized media and timeline component. Pass
-authorized playback sources, time-anchored notes/findings/technical events and
-an optional `onCreateNote` callback. It receives the selected start time, note
-text, a retry-stable annotation ID, and an optional selected end time. Older
-three-argument callbacks remain compatible; interval-aware hosts should persist
-`ended_at_ms` through the authorized review API.
+Install the pinned `@beloai/proctoring-review` and
+`@beloai/proctoring-sdk` packages from a matching GitHub Packages release
+or release tarballs, when available. From a source checkout, run
+`(cd sdks/react-review && npm install && npm pack)` and install the resulting
+tarball alongside React 18 or newer and the [TypeScript SDK](../typescript/README.md).
+
+## Load authorized evidence
+
+Run this loader in the host backend using an access token for the current
+reviewer. Give the SDK the API origin without `/v1`. Return the prepared
+data to the reviewer page using the host's authenticated session.
+
+```ts
+import { createProctoringClient, type CoverageRange, type PlaybackItem, type ReviewAnnotation } from "@beloai/proctoring-sdk";
+
+export async function loadRecordingReview(
+  apiOrigin: string,
+  getReviewerToken: () => Promise<string>,
+  sessionId: string,
+) {
+  const client = createProctoringClient(apiOrigin, getReviewerToken);
+  const objects: PlaybackItem[] = [];
+  const coverage: CoverageRange[] = [];
+  const annotations: ReviewAnnotation[] = [];
+
+  let nextObjectId: string | null = null;
+  do {
+    const page = await client.playback(sessionId, nextObjectId ?? undefined);
+    objects.push(...page.items);
+    nextObjectId = page.next_object_id;
+  } while (nextObjectId !== null);
+
+  let nextCoverageIndex: number | null = 0;
+  do {
+    const page = await client.coverage(sessionId, nextCoverageIndex);
+    coverage.push(...page.items);
+    nextCoverageIndex = page.next_index;
+  } while (nextCoverageIndex !== null);
+
+  let nextSequence: number | null = 0;
+  do {
+    const page = await client.annotations(sessionId, nextSequence);
+    annotations.push(...page.items);
+    nextSequence = page.next_sequence;
+  } while (nextSequence !== null);
+
+  const durationMs = coverage.reduce((end, range) => Math.max(end, range.ended_at_ms), 0);
+  return { objects, coverage, annotations, durationMs };
+}
+```
+
+In the browser, group the playback objects and coverage into timeline sources.
 
 ```tsx
-import { ReviewWorkspace } from "@beloai/proctoring-review";
+import type { CoverageRange, PlaybackItem, ReviewAnnotation } from "@beloai/proctoring-sdk";
+import { groupPlaybackObjects, ReviewWorkspace } from "@beloai/proctoring-review";
 import "@beloai/proctoring-review/style.css";
 
-<ReviewWorkspace
-  durationMs={recording.durationMs}
-  sources={authorizedSources}
-  items={reviewItems}
-  onCreateNote={(atMs, text, annotationId, endedAtMs) =>
-    client.createAnnotation(sessionId, { annotation_id: annotationId, at_ms: atMs, ended_at_ms: endedAtMs, text })
-  }
-/>
+type RecordingReviewProps = {
+  objects: PlaybackItem[];
+  coverage: CoverageRange[];
+  annotations: ReviewAnnotation[];
+  durationMs: number;
+};
+
+export function RecordingReview({ objects, coverage, annotations, durationMs }: RecordingReviewProps) {
+  return (
+    <ReviewWorkspace
+      durationMs={durationMs}
+      sources={groupPlaybackObjects(objects, coverage)}
+      items={annotations.map((annotation) => ({
+        id: annotation.annotation_id,
+        atMs: annotation.at_ms,
+        endMs: annotation.ended_at_ms ?? undefined,
+        type: "note",
+        title: annotation.text,
+      }))}
+    />
+  );
+}
 ```
+
+Reload the data when the signed media URLs expire. For writable notes, pass
+`onCreateNote` and send its annotation ID and optional inclusive end time
+to your authorized backend. Persist them as `annotation_id` and
+`ended_at_ms` through the review API and refresh the notes after saving.
+
+## Playback and review controls
 
 The component does not request media URLs or authorize annotation writes.
 `createReviewPlayerController` exposes seek, play, pause and playback-rate
@@ -46,22 +114,8 @@ seeking. Up/Down moves through review items when the workspace or review log
 has focus. Inputs, range sliders, and the sidebar resize control keep their own
 keyboard behavior; shortcuts do not intercept keys elsewhere on the host page.
 
-```tsx
-<ReviewWorkspace
-  durationMs={recording.durationMs}
-  sources={authorizedSources}
-  items={humanAnnotations.map(annotation => ({
-    id: annotation.annotation_id,
-    atMs: annotation.at_ms,
-    endMs: annotation.ended_at_ms ?? undefined,
-    type: "note",
-    title: annotation.text,
-  }))}
-  transcripts={transcriptPage.items}
-  findings={findingPage.items}
-/>
-```
-
 `analysisResultsToItems` is also exported when a host needs to combine analysis
 records with its own review log before rendering.
 
+See [custom platform integration](../../docs/platform-integration.md) for
+reviewer grants and the host workflow.

@@ -24,13 +24,46 @@ production readiness. Mark a gate `qualified` only with a dated run, artifact
 version, environment and retained report. Never infer archive capacity from
 bounded media samples.
 
+## Hydra desktop demo bench
+
+The installed desktop journey uses a real Hydra authorization-code flow with
+PKCE and the current Proctoring server. Browser sign-in uses a disposable
+identity in the `proctoring-bench` namespace. The evidence backend is S3Mock.
+The display, camera, and microphone inputs are deterministic fixtures in the
+qualification build. The participant UI, native admission, journal, uploader,
+and submission receipt use their normal paths.
+
+For a standalone rehearsal, use Docker, KinD, Google Chrome, FFmpeg, and the
+[desktop build prerequisites](../desktop/README.md#build-and-install). Run
+from the repository root with an explicit disposable KinD context.
+
+```sh
+npm ci --prefix desktop
+python3 scripts/demo-bench/bench.py --context kind-proctoring-bench run \
+  --build-app --report /tmp/proctoring-demo-report
+```
+
+The bench creates the cluster if needed, deploys separate test infrastructure,
+and forwards public ports while the test runs. Use
+`--app /path/to/installed/executable` to rerun an existing bench-configured
+qualification build. This bench uses its own test manifests. The
+[Helm smoke workflow](../.github/workflows/chart-k8s-smoke.yml) covers the
+packaged chart separately.
+
+Linux CI runs the same deployment and test commands with
+`--context kind-proctoring-ci`, its already-built API image, a disposable
+PostgreSQL instance, and the Linux credential service. It retains pod readiness,
+screenshots, and two session reports with pre-Stop receipts, Stop timing, and
+the reconciled server and local manifests. The journey passes when both
+sessions submit and the API validates every recorded object.
+
 | Gate | Required evidence | Current state |
 | --- | --- | --- |
 | Native feasibility | Packaged minimum-OS builds: multisource capture, system audio, gaze, on-demand live publishing, restart recovery | Not qualified |
 | Virtual-source CI | Required Actions matrix completes source-derived fMP4, decode, SQLite recovery, confirmed upload, gaps, playback mapping and manifest reconciliation on all three runner OS families | Fixture matrix passed on GitHub Actions at `d4949f0`; installed-app and extended qualification require their own green Actions evidence |
 | Client parity | OS matrix including four displays, permission denial, device changes, sleep/resume, disk pressure, crashes, corrupt media, expired URLs and interrupted transfers | Not qualified |
 | Authorization | Wrong issuer/audience, disallowed algorithm, expired token, forged claim, scope escalation, unauthorized reference and revocation are rejected | Not qualified |
-| Outage tolerance | Admitted recording completes and uploads through OIDC and BeloAI outage until its entitlement deadline | Not qualified |
+| Outage tolerance | Admitted recording completes and uploads through an OIDC or host application outage until the upload deadline | Not qualified |
 | Durability | Lost response, duplicate command, process/replica restart, DB failover and interrupted multipart completion preserve acknowledged state and confirmed evidence | Not qualified |
 | Capacity | 1,500 sessions for two hours and 50 live viewers, plus a separate 2,000-session headroom run | Not qualified |
 | Latency | API p95 ≤250 ms, p99 ≤1 s, unexpected 5xx <0.1%, measured separately from storage/live media | Not qualified |

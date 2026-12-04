@@ -12,10 +12,12 @@ worker image on amd64 and arm64, and installs, upgrades and rolls back the
 packaged chart in KinD. It then publishes the tested chart and image digests
 to GHCR under the supplied version. The `server-release-<version>` Actions
 artifact contains the source SHA, digest references and package checksums.
-The chart is available as `oci://ghcr.io/beloai/charts/proctoring`.
-If GHCR requires credentials, log in with `helm registry login ghcr.io`.
-Set `imagePullSecrets` in the chart to the name of a Kubernetes registry pull
-secret in the release namespace, using the form `[{name: ghcr-pull}]`.
+The chart is published to `oci://ghcr.io/beloai/charts/proctoring`. Check
+`anonymous_access_verified` in the release manifest to see if public pulls
+were verified. If the registry requires credentials, authenticate Helm and
+configure Kubernetes image pulls separately. The quickstart also shows how
+to deploy the chart and your own image from a pinned source revision.
+[Deployment guide](deploying.md#4-install-the-versioned-release)
 
 ## Full toolkit releases
 

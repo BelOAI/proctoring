@@ -1,17 +1,14 @@
 openapi: 3.1.0
 info:
-  title: BeloAI Platform Proctoring Entitlements
+  title: Proctoring Toolkit Hydra Entitlement Reference API
   version: 1.0.0
   description: >-
-    Host-side internal contract used by the Hydra consent service to prepare
-    current participant entitlements. A reference implementation is provided
-    in services/platform-entitlements. BeloAI must connect its trusted
-    eligibility and season-retention projection before production use; this
-    repository does not access the legacy platform database or enforce
-    olympiad-specific rules.
+    Optional private API for preparing participant entitlements in a Hydra
+    consent hook. The reference implementation in services/platform-entitlements
+    reads normalized eligibility and retention data maintained by the host.
 servers:
   - url: https://platform.internal
-    description: Replace with the private Platform service origin.
+    description: Replace with the private entitlement service origin.
 paths:
   /internal/proctoring/v1/entitlements/prepare:
     post:
@@ -19,8 +16,8 @@ paths:
       summary: Resolve current eligibility and recording retention
       description: >-
         Resolve the authenticated subject's current registration, consent,
-        eligibility, active recording window, and season retention boundary.
-        The tour ID is only a lookup hint. The caller must be the trusted Hydra
+        eligibility, active recording window, and retention boundary.
+        The tour_id field is a host-owned assessment or recording-window lookup hint. The caller must be the trusted Hydra
         consent service; browser and desktop input is not authoritative.
       security:
         - HydraConsentService: []

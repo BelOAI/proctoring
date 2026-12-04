@@ -2,7 +2,7 @@
 
 `proctoring-entitlements` is a host-side reference crate for constructing the
 toolkit's version-1 `ext.proctoring` participant claim after the host has
-already authenticated the subject and evaluated eligibility, contest policy,
+already authenticated the subject and evaluated eligibility, assessment policy,
 recording authority, capture policy, and retention.
 
 It does not make those decisions. The caller must supply values from trusted
@@ -14,15 +14,14 @@ participant scopes, deadline ordering, and capture-policy version.
 For process-risk sampling, the host may also supply a version-1
 `process_risk_policy`. The policy is accepted only when the entitlement also
 grants `analysis:process-risk`; that scope is rejected when no policy is
-present. The builder enforces toolkit bounds: a 1–64 byte ASCII-token version
-and rule IDs, 1–128 rules, case-insensitively unique rule IDs, 1–4,096
-executable basenames per rule, globally unique basenames, exact-basename
-syntax (no paths or arguments), a 30–3,600 second sampling interval, and at
-most 2,048 serialized JSON bytes. These bounds match server admission
-validation. Policy selection remains a host decision.
+present. Use a 1–64 byte ASCII-token version and rule IDs, 1–128 rules with
+case-insensitively unique IDs, exact executable basenames, a 30–3,600 second
+sampling interval, and at most 2,048 serialized JSON bytes. The server
+validates the complete policy at admission. Policy selection remains a host decision.
 
 For live review, the host may provide `live_media_policy` only with the
-`live:publish` scope. Omission preserves the screen-share-only policy. The
+`live:publish` scope. With that scope and no explicit policy, current admission uses the default
+source allowlist described in [live-view leases](live-view-leases.md). The
 allowlist must contain `screen_share`, use a positive version, and contain no
 duplicate sources. Optional `microphone`, `camera`, or `system_audio` sources
 are not published merely because they are in the host allowlist: the
@@ -36,17 +35,15 @@ The builder deliberately has no `upload_deadline` input. It derives:
 upload_deadline = recording_deadline + 7 days
 ```
 
-The seven-day grace is the toolkit default for participant upload recovery.
-Changing it is a versioned host/toolkit policy change; a UI, client request,
-or untrusted request field cannot extend the deadline. The supplied retention
-deadline must cover the derived upload deadline.
+The server enforces this seven-day window at participant admission. Set the
+retention deadline at or after the derived upload deadline.
 
 The result carries the trusted OIDC subject alongside the claim. The caller
 places `subject` in the signed JWT's standard `sub` claim and uses
 `hydra_access_token_claims()` for Hydra's custom access-token claim object.
-Hydra remains the authority for the token subject. Before accepting consent,
-the integration must verify that its authenticated subject matches the one
-used to build the host policy. The emitted object is shaped as:
+For another issuer, insert the same claim at its configured path. In all
+cases, bind the signed subject to the identity used to build the policy. The
+default claim shape is shown below.
 
 ```json
 {

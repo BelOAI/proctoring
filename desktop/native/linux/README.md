@@ -1,9 +1,9 @@
 # Linux capture backend
 
-This isolated native crate is the Linux feasibility slice for the desktop
+This native crate provides the Linux capture backend for the desktop
 toolkit. It targets x86_64 Linux with glibc 2.35 or newer.
 
-## Implemented in this slice
+## Capture sources
 
 - Wayland/compositor monitor permission flow through XDG ScreenCast portal.
   The portal response includes selected streams and a PipeWire remote FD. The
@@ -49,9 +49,9 @@ toolkit. It targets x86_64 Linux with glibc 2.35 or newer.
 
 The crate is wired into the Tauri application on Linux. The Rust desktop
 runtime requests portal consent for Wayland displays, opens participant-selected
-PipeWire audio devices, encodes separate 30-second MP4 segments with FFmpeg,
-and persists segment metadata, coverage, and lifecycle events in the local
-journal. FFmpeg must be supplied externally with `libx264` and AAC enabled.
+PipeWire audio devices, encodes independent fMP4 objects with in-process
+libav, and persists segment metadata, coverage, and lifecycle events in the
+local journal. Link libav with `libx264` and AAC encoding support.
 Staged evidence is preserved and blocks a new recording when it cannot be
 reconciled safely. The timestamp is when PipeWire delivers a callback, not a
 hardware source timestamp.

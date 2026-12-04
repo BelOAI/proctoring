@@ -1,7 +1,93 @@
 # Proctoring desktop toolkit
 
-This is the initial Tauri v2 and React shell for the replacement client. The
-Rust process owns local state; the webview communicates through typed Tauri
+## Connect to your deployment
+
+Start with a healthy [Helm deployment](../docs/deploying.md#kubernetes-quickstart).
+Register a **public native application** in your identity provider for
+Authorization Code with PKCE S256, `openid` scope, token endpoint
+authentication `none`, and the exact redirect URI
+`proctoring://oauth/callback`. Configure the provider to issue a signed JWT
+access token with the API audience and the participant entitlement. The app
+opens the system browser and receives the callback through the installed
+`proctoring` URL handler. [Issuer and claim setup](../docs/platform-integration.md)
+
+| Build variable | Value |
+| --- | --- |
+| `PROCTORING_OIDC_ISSUER` | Your issuer URL, such as `https://id.example.com`. The app reads `<issuer>/.well-known/openid-configuration`. |
+| `PROCTORING_OIDC_CLIENT_ID` | The public native client ID from the provider. |
+| `PROCTORING_API_BASE` | The HTTPS API URL **including** `/v1`, such as `https://proctoring.example.com/v1`. |
+| `PROCTORING_OIDC_AUDIENCE` | Optional `audience` authorization parameter for providers that accept it. The issued token must always contain the API's configured audience. |
+| `OIDC_PROCTORING_CLAIM_PATH` | Optional dot-separated claim path. Use the same path as the server. The default is `ext.proctoring`. |
+
+### Build and install
+
+Build on the target OS using the source revision associated with the deployed
+API, Node.js 22, Rust 1.90 or newer, and the target's native toolchain. On Linux,
+install the GTK/WebKit, PipeWire, D-Bus, ALSA, and libav development packages
+and the compiler versions used by the installer workflow. Run the app in a
+desktop session with an available Secret Service keyring. On macOS, install
+the Xcode command-line tools and run `rustup component add llvm-tools`. On
+Windows, use the MSVC toolchain and WebView2. See the
+[installer workflow](../.github/workflows/desktop-installers.yml) and
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+
+From the repository root on Ubuntu or macOS, set the connection variables
+before building. Run the build command for your OS.
+
+```sh
+cd desktop
+npm ci
+export PROCTORING_OIDC_ISSUER=https://id.example.com
+export PROCTORING_OIDC_CLIENT_ID=proctoring-desktop
+export PROCTORING_API_BASE=https://proctoring.example.com/v1
+
+# Ubuntu
+npm run tauri build -- --bundles deb --config src-tauri/tauri.release-unsigned.conf.json
+
+# macOS
+npm run tauri build -- --bundles dmg --config src-tauri/tauri.release-unsigned.conf.json
+```
+
+On Windows, use PowerShell from the repository root.
+
+```powershell
+Set-Location desktop
+npm ci
+$env:PROCTORING_OIDC_ISSUER = "https://id.example.com"
+$env:PROCTORING_OIDC_CLIENT_ID = "proctoring-desktop"
+$env:PROCTORING_API_BASE = "https://proctoring.example.com/v1"
+npm run tauri build -- --bundles nsis --config src-tauri/tauri.release-unsigned.conf.json
+```
+
+Install the bundle from the location printed by Tauri, typically under
+`desktop/src-tauri/target/release/bundle/`. These unsigned evaluation builds
+disable updater artifacts. Build again for another destination. The
+[stock demo installers](../docs/demo-v0.1.0.md) ship without connection
+settings.
+
+### Record and submit
+
+1. Open the installed app and select **Sign in**. A host page can also link to
+   `proctoring://launch`, or use
+   `proctoring://launch?entitlement_id=<url-encoded-entitlement-id>` to select
+   one of several participant grants in the signed access token.
+2. Complete sign-in in the browser and let it reopen the installed app.
+   If admission is temporarily unavailable after sign-in, retry from the app
+   to reuse the same pending admission. Credentials stay in the OS keyring.
+3. Choose the permitted capture sources, grant the system permissions the
+   app requests, and select **Start recording**. On Wayland, keep the
+   selected display available to the ScreenCast portal. On macOS, confirm
+   screen and audio permissions in System Settings when prompted.
+4. Select **Stop recording**, then **Submit session**. Uploads continue while
+   the recording runs and after it stops. If storage is unreachable, keep the
+   local files and use **Retry uploads** after reconnecting. Wait for the
+   server receipt before removing confirmed local files.
+5. [Verify the submitted recording as a reviewer](../docs/deploying.md#verify-a-recording).
+
+## Desktop internals
+
+The Tauri v2 and React desktop app records and submits evidence. The Rust
+process owns local state; the webview communicates through typed Tauri
 commands in `src/engine.ts`. Local metadata and the event outbox use SQLite
 WAL in the OS application data directory. macOS has a connected native
 capture-to-journal path. The macOS segment delegate writes CMAF fragments.
@@ -11,38 +97,24 @@ Each source produces standalone fMP4 objects. Finalization validates the
 media structure before the file enters the durable local queue. Native package and crash qualification
 remain outstanding.
 
-## Current maturity
+### Capture and recovery
 
 Implemented: app shell, typed command boundary, durable SQLite WAL journal,
 append-only event outbox, native atomic segment files and recovery metadata,
 idempotent event synchronization, resumable direct/multipart upload primitives,
 and explicit session manifest completion in the Rust client core.
 
-`desktop_status` reports server integration readiness separately from capture
-readiness. A host-branded build may set `PROCTORING_OIDC_ISSUER`,
-`PROCTORING_OIDC_CLIENT_ID`, and `PROCTORING_API_BASE` at compile time. The
-BeloAI tour ID is supplied by the eligible host page or entered in the launch
-context field. BeloAI can launch the app with
-`proctoring://launch?tour_id=<uuid>`; the Rust engine forwards the selector as a Hydra authorization hint,
-selects the matching participant entitlement from the returned access token,
-and leaves all authority checks to the proctoring API. It performs
-external-browser Authorization Code with PKCE, validates the OIDC issuer and
-callback state, and admits the selected signed entitlement. It keeps
-access/session credentials out of Tauri IPC and persists the pending PKCE
-transaction, admission idempotency key, and admitted session credential in the
-OS credential store. Register `proctoring://oauth/callback` with the host OIDC
-client. The deep-link and keyring path has not yet been qualified on packaged
-Windows, macOS, and Linux clients.
+Each finalized segment wakes background uploads while recording continues.
+The session shows confirmed and pending bytes, measured transfer speed, and an
+ETA for the current queue. Estimates exclude server confirmation time. When
+the storage endpoint cannot be reached, pending evidence stays on disk and
+retries on the durable schedule. **Retry uploads** makes the selected queue
+eligible immediately. The desktop distinguishes direct storage failures from
+failures of the Proctoring API.
 
-The UI provides browser sign-in for configured builds and shows admitted
-sessions. Finalizing a segment wakes background uploads immediately. A
-three-second fallback poll catches reconnects and scheduled retries. Two
-application-wide transfer slots share the SQLite queue, rotating among ready
-sessions and sources. Retry times are durable and a failed transfer releases
-its slot. Event acknowledgements run separately. Manual sync and completion
-share the transfer limit. Pending media and event acknowledgements survive
-restart. A
-server receipt and completed manifest are still required before local cleanup.
+**Submit session** queues a durable request that resumes after restart. The
+client submits the manifest after the server confirms every segment. The
+completed manifest and receipt then authorize the separate cleanup action.
 `Save a local draft` does not imply recording or upload.
 A local draft has no server authority. Session credentials are not stored in
 SQLite and are not returned to the webview.
@@ -90,12 +162,11 @@ checkpoint temps reconcile only against a trusted stable identity. Startup impor
 MP4/metadata pairs; orphaned and malformed artifacts remain preserved and block
 completion. Linux pending encoder artifacts with a valid recovery marker are
 also preserved, recorded as interrupted/unavailable coverage, and no longer
-block a later recording. The admitted-session action uploads pending
-evidence, completes the server manifest, persists its receipt and cleans local
-files only after server confirmation. Manual capture stop alone does not claim
-upload completion.
+block a later recording. Stopping capture closes its final segments and leaves
+the upload queue running. A subsequent submission persists the server receipt
+in the local journal.
 
-| Target in the replacement plan | Current state |
+| Desktop target | Current state |
 | --- | --- |
 | Windows 10/11 x64 | WGC/WASAPI and WinRT camera sources feed bounded Media Foundation H.264/AAC segment encoders and the local journal; staged-media recovery is implemented but signed package and device qualification remain |
 | macOS 13+ Intel and Apple Silicon | ScreenCaptureKit/AVFoundation capture and AVAssetWriter segments are wired through Swift C ABI into the Rust journal; signed package, physical-device, sleep/resume and recovery qualification remain |
@@ -105,32 +176,24 @@ Linux CI compiles the native capture crate and Tauri shell on Ubuntu 22.04,
 whose glibc 2.35 matches the declared minimum, and also checks Ubuntu 24.04.
 This is compile coverage; it does not qualify packaged capture or recovery.
 
-No packaged platform has passed capture or recovery qualification. The macOS
-path is implemented but not physically qualified. Four-display behavior,
+Installed virtual-source checks and physical-device qualification are tracked
+in the [qualification matrix](../docs/qualification.md). Four-display behavior,
 camera/display/microphone/system-audio synchronization, sleep/resume, packaged
 LiveKit publish/subscribe, and safe restart reconciliation remain qualification work.
 
 ## Development
 
-Install Node.js and Rust 1.90 or newer, plus the platform prerequisites from
-the Tauri v2 documentation, then run from this directory:
+With the same build prerequisites and connection environment, run from this
+directory:
 
 ```sh
-npm install
+npm ci
 npm run tauri dev
 ```
 
-Package with `npm run tauri build` on each target OS. Tauri installers are new
-installers; they are not compatible with the legacy Electron updater channel.
-The `desktop` CI matrix also builds unsigned qualification installers on each
-OS runner: `.deb` on Ubuntu 22.04 and 24.04, `.dmg` on Intel and Apple Silicon
-macOS, and NSIS setup `.exe` on Windows. CI creates a disposable updater key
-under the runner's temporary directory and merges its public key plus an
-`updates.invalid` endpoint through a temporary Tauri config. It deletes the key
-after the build and uploads only the installer package as a named artifact for
-five days. CI uses no production signing secrets; these packages are not
-code-signed/notarized production installers, their updater signatures cannot
-verify against production keys, and CI does not publish or deploy them.
+The [installer workflow](../.github/workflows/desktop-installers.yml) builds
+unsigned installers for CI and qualification. Use your own signing and
+notarization credentials when distributing production installers.
 
 Updater checks are manual and require an explicit user action. Update endpoints
 and the public verification key are injected into a generated Tauri config by
@@ -144,9 +207,8 @@ and embed distinct endpoints. Install the artifact built for the intended
 channel. The script keeps signing secrets in the build environment.
 Store the private key and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in the
 trusted build environment. The installed app cannot select an endpoint or
-change channel from the webview. BeloAI supplies branded configuration and
-signs/promotes stable artifacts through its release wrapper; toolkit source
-releases still do not publish installers or production update manifests.
+change channel from the webview. The deployment operator supplies the
+configuration, signs installers, and publishes the update manifest.
 
 ## Native engine boundary
 

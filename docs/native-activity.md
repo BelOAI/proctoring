@@ -2,7 +2,7 @@
 
 `proctoring-analysis-runtime::activity` contains two privacy-bounded analysis
 cores. It does not install operating-system hooks, enumerate processes itself,
-or define contest rules. A platform adapter must collect permitted signals,
+or define host policy. A platform adapter must collect permitted signals,
 report permission failures, and pass only the documented inputs.
 
 ## Input activity
@@ -24,10 +24,8 @@ history after a window is emitted.
 
 The evaluator receives executable basenames and an explicit host-supplied
 policy version. Policies contain exact, case-insensitive executable matches
-with stable rule IDs; there are no globs, command-line arguments, paths, window
-titles, Chromium assumptions, or built-in olympiad restrictions. A no-match
-result means only that the supplied policy did not match the supplied snapshot;
-it does not claim the machine is safe. Output uses the `process:local` source
+with stable rule IDs. Pass the executable basename only. A no-match result
+applies to the supplied snapshot and rule set. Output uses the `process:local` source
 and snapshot timestamp, includes basenames only for policy matches, and carries
 the policy version for review provenance.
 

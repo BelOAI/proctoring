@@ -1,48 +1,43 @@
 # Toolkit architecture
 
-The toolkit is independently deployable and has no runtime dependency on
-BeloAI services. BeloAI remains the identity and policy authority; the toolkit
-is the authority for an admitted recording's lifecycle and evidence metadata.
+The toolkit runs as an independent deployment. The integrating platform owns
+identity and policy. The toolkit owns the lifecycle and evidence metadata for
+each admitted session. See the [qualification matrix](qualification.md) for
+the environments in which those capabilities have been exercised.
 
 ## Service boundaries
 
-These are target ownership boundaries; they are not a claim that every listed
-capability is implemented. See `migration-baseline.md` for the current parity
-matrix.
-
-| Component | Owns | Must not own |
-| --- | --- | --- |
-| BeloAI integration | Eligibility, contest rules, OIDC, participant/reviewer pages, branded installers | Recording evidence, toolkit session state |
-| Desktop toolkit | Capture orchestration, local recovery journal, analysis provenance, transfer queue | Eligibility decisions or final adjudication |
-| Proctoring API | Implemented: admission, immutable subject/session binding, lifecycle, event sequence, upload receipts, short-lived reviewer playback URLs, retention status/purge and scoped audit reads | Raw media proxying or olympiad policy |
-| PostgreSQL | Session metadata, idempotency keys, event/outbox cursors, revocations, retention state and append-only audit events | Media blobs |
-| S3-compatible storage | Finalized media segments and derived artifacts | Authorization decisions |
-| LiveKit | Ephemeral real-time media while an authorized viewing lease exists; server-side lease/token APIs are implemented | Recording archive or durable session state |
-| Review package | Segment-aware synchronized playback, zoomable multitrack timeline, source and transcript seeking, human annotations, and separate automated findings/technical events | Participant identity, contest navigation or adjudication |
+| Component | Responsibilities |
+| --- | --- |
+| Integrating platform | Eligibility, consent, OIDC, reviewer assignments, participant navigation, and adjudication |
+| Desktop toolkit | Capture, recovery journal, analysis provenance, and durable transfer queue |
+| Proctoring API | Admission, subject/session binding, lifecycle, event sequence, upload receipts, reviewer authorization and signed URLs, retention purges, and scoped audit reads |
+| PostgreSQL | Session metadata, idempotency keys, event and outbox cursors, revocations, retention state, and append-only audit events |
+| S3-compatible storage | Finalized media segments and derived artifacts |
+| LiveKit | Ephemeral real-time media while an authorized viewing lease exists |
+| React review package | Segment-aware synchronized playback, timeline, and human notes alongside machine findings and technical events |
 
 ## Admission and independent operation
 
 1. The desktop shell obtains an access token through the host's external
-   browser Authorization Code + PKCE flow. BeloAI supplies issuer, client ID,
-   API URL and entitlement request in its branded build.
+   browser Authorization Code with PKCE flow. The desktop build supplies the
+   issuer, native client ID, and API URL. A launch link can select one grant.
 2. The API validates issuer, audience, signing algorithm and JWKS signature,
    then validates the versioned `ext.proctoring` entitlement.
 3. Admission binds the authenticated subject to the server-selected recording
-   reference and policy deadlines. Client-supplied references are not authority.
+   reference and policy deadlines from the signed grant.
 4. The API returns scoped session credentials. Once admitted, lifecycle and
    upload operations use these credentials until the signed upload deadline,
-   even if the OIDC provider or BeloAI is temporarily unavailable.
+   even if the OIDC provider or host application is temporarily unavailable.
 5. Client-core writes finalized evidence locally, records explicit coverage,
    and uploads directly to object storage using short-lived scoped URLs. Its
-   bounded coordinator is connected to Tauri background sync. macOS, Linux
-   Wayland, and Windows have local segment-writer paths; Linux requires an
-   externally supplied FFmpeg runtime; Windows validates and reconciles staged
-   media but still needs native crash qualification. The API receives metadata
-   and checksums, not media.
+   bounded coordinator is connected to Tauri background sync. The native
+   writers on macOS, Linux, and Windows produce independent fMP4 objects. The API
+   negotiates storage access and records metadata and checksums.
 6. The API emits durable change records in a PostgreSQL outbox. Host services
    commit each collection cursor with their local projection. A bounded
    WebSocket endpoint polls that outbox and sends best-effort change pages;
-   consumers resume through `/changes` after reconnect and must tolerate
+   consumers resume through `/v1/changes` after reconnect and must tolerate
    duplicate delivery.
    The `review.annotation.created` event carries both `at_ms` and optional
    `ended_at_ms`, so host projections preserve whether a human note is a point
@@ -78,11 +73,10 @@ matrix.
   journals finalized segments and explicit coverage/failure events. Atomic
   per-segment metadata sidecars support restart reconciliation; orphaned or
   malformed artifacts stay preserved and block completion. An explicit
-  admitted-session action uploads remaining evidence, completes the server
-  manifest, stores the receipt, and only then cleans local media. Capture stop
-  alone does not complete the manifest.
+  submission action queues remaining evidence, completes the server manifest,
+  and stores the receipt. The receipt permits a separate local cleanup action.
 - The Linux Wayland runtime records portal-selected displays and selected audio
-  segments using an external FFmpeg runtime; X11 uses a RandR monitor backend
+  segments using in-process libav; X11 uses a RandR monitor backend
   through the same recorder. Wayland reconciles finalized staging pairs after
   restart and records bounded audio-level events with provenance. Linux camera
   nodes are selected from the XDG camera portal's scoped PipeWire remote and
@@ -93,8 +87,7 @@ matrix.
 - The server's retention worker removes object keys at the authoritative
   retention deadline and preserves the database manifest/receipt tombstone.
   Client-core cleanup requires matching server receipts and a completed
-  manifest. The Tauri client has an explicit completion action that runs the
-  upload, exact-manifest receipt, and cleanup sequence.
+  manifest. Participants can remove confirmed local media after submission.
 - Revocation rejects subsequent session operations and requests LiveKit
   participant removal for active viewing leases. A five-second lease reaper
   retries failed removals. Previously issued playback URLs can remain usable
@@ -119,6 +112,6 @@ cadence.
 The OCI image and chart deploy only the control plane. PostgreSQL, object
 storage, OIDC/JWKS, and LiveKit are externally configured services. Each
 environment has a separate database, signing/pepper secrets, storage namespace
-and LiveKit credentials. BeloAI pins an exact chart version and image digest;
-toolkit release publication never deploys production by itself.
+and LiveKit credentials. Pin an exact chart version and image digest when
+installing a release. [Deployment guide](deploying.md)
 
