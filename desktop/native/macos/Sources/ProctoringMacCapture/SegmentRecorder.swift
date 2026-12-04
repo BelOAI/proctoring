@@ -259,10 +259,10 @@ public final class SegmentRecorder {
     /// continues to drop samples when the writer is not ready; deterministic
     /// fixture producers wait for the writer so host scheduling cannot create
     /// artificial coverage gaps.
-    func consumeVirtualFixtureSample(_ sample: CaptureSample) {
+    func consumeVirtualFixtureSample(_ sample: CaptureSample, videoEncoderSpecification: [String: Bool]) {
         stateQueue.sync {
             guard !stopped else { return }
-            consume(sample, waitUntilWriterReady: true)
+            consume(sample, fixtureVideoEncoderSpecification: videoEncoderSpecification)
         }
     }
 
@@ -314,7 +314,7 @@ public final class SegmentRecorder {
         }
     }
 
-    private func consume(_ sample: CaptureSample, waitUntilWriterReady: Bool = false) {
+    private func consume(_ sample: CaptureSample, fixtureVideoEncoderSpecification: [String: Bool]? = nil) {
         guard sample.timestampNanoseconds >= originNanoseconds else {
             eventHandler(.sourceFailure(
                 sourceID: sample.sourceID,
@@ -350,10 +350,11 @@ public final class SegmentRecorder {
 
         do {
             if active[sample.sourceID] == nil {
-                active[sample.sourceID] = try makeSegment(for: sample, windowIndex: windowIndex)
+                active[sample.sourceID] = try makeSegment(for: sample, windowIndex: windowIndex,
+                                                         fixtureVideoEncoderSpecification: fixtureVideoEncoderSpecification)
             }
             guard let segment = active[sample.sourceID] else { return }
-            if waitUntilWriterReady {
+            if fixtureVideoEncoderSpecification != nil {
                 let readinessDeadline = DispatchTime.now() + .seconds(15)
                 while !segment.input.isReadyForMoreMediaData {
                     guard segment.writer.status == .writing else {
@@ -477,7 +478,8 @@ public final class SegmentRecorder {
         silenceCoverage[sourceID] = coverage
     }
 
-    private func makeSegment(for sample: CaptureSample, windowIndex: UInt64) throws -> ActiveSegment {
+    private func makeSegment(for sample: CaptureSample, windowIndex: UInt64,
+                             fixtureVideoEncoderSpecification: [String: Bool]?) throws -> ActiveSegment {
         let sourceID = sample.sourceID
         let originalPresentation = CMSampleBufferGetPresentationTimeStamp(sample.nativeSampleBuffer)
         guard originalPresentation.isValid && originalPresentation.isNumeric else {
@@ -527,11 +529,15 @@ public final class SegmentRecorder {
         writer.preferredOutputSegmentInterval = CMTime(value: 2, timescale: 1)
         writer.initialSegmentStartTime = .zero
         let formatHint = CMSampleBufferGetFormatDescription(sample.nativeSampleBuffer)
-        let settings = try outputSettings(for: sample)
-        let input = AVAssetWriterInput(mediaType: mediaType(for: sample.source),
+        let mediaType = mediaType(for: sample.source)
+        var settings = try outputSettings(for: sample)
+        if mediaType == .video, let fixtureVideoEncoderSpecification {
+            settings[AVVideoEncoderSpecificationKey] = fixtureVideoEncoderSpecification
+        }
+        let input = AVAssetWriterInput(mediaType: mediaType,
                                        outputSettings: settings,
                                        sourceFormatHint: formatHint)
-        input.expectsMediaDataInRealTime = true
+        input.expectsMediaDataInRealTime = fixtureVideoEncoderSpecification == nil
         guard writer.canAdd(input) else {
             throw SegmentRecorderError.writer("AVAssetWriter cannot add the \(sample.source.rawValue) input")
         }

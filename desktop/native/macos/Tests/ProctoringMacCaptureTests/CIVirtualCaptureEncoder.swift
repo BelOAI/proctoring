@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 @testable import ProctoringMacCapture
 
 /// One deterministic media input for the CI-only virtual capture fixture.
@@ -102,6 +103,8 @@ public enum CIVirtualCaptureEncoder {
         defer { recorder.stop() }
         var lastTimestampBySource: [String: UInt64] = [:]
 
+        // Keep fixture encoding independent of the hosted VM's hardware encoder.
+        let videoEncoderSpecification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
         var currentSourceID: String?
         try produceSamples { sample in
             if sequentialSources, let currentSourceID, currentSourceID != sample.sourceID {
@@ -150,7 +153,7 @@ public enum CIVirtualCaptureEncoder {
                 nativeSampleBuffer: buffer,
                 payloadByteCount: isVideo ? bytesPerRow * height : CMSampleBufferGetTotalSampleSize(buffer)
             )
-            recorder.consumeVirtualFixtureSample(captureSample)
+            recorder.consumeVirtualFixtureSample(captureSample, videoEncoderSpecification: videoEncoderSpecification)
         }
         recorder.stop()
         guard !lastTimestampBySource.isEmpty else { throw FixtureError.noSamples }
