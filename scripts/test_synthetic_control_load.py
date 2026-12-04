@@ -6,7 +6,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from synthetic_control_load import http_json, validate_api_target
+from synthetic_control_load import http_json, load, parser, validate_api_target
 
 
 class RedirectSinkHandler(BaseHTTPRequestHandler):
@@ -33,6 +33,19 @@ class RedirectSourceHandler(BaseHTTPRequestHandler):
 
 
 class SyntheticLoadSafetyTests(unittest.TestCase):
+    def test_load_reads_host_allowlists_from_cli(self) -> None:
+        args = parser().parse_args([
+            "run",
+            "--key-dir", "unused-test-keys",
+            "--base-url", "https://proctoring-stage.example.test",
+            "--allow-staging-target",
+            "--allow-api-host", "proctoring-stage.example.test",
+            "--allow-storage-host", "storage-stage.example.test",
+        ])
+
+        with self.assertRaisesRegex(RuntimeError, "media upload options require --media-fixture"):
+            load(args)
+
     def test_authenticated_state_change_does_not_follow_redirect(self) -> None:
         RedirectSinkHandler.requests_seen = []
         sink = ThreadingHTTPServer(("127.0.0.1", 0), RedirectSinkHandler)

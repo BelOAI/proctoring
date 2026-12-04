@@ -499,26 +499,26 @@ def reconcile_outbox(
     counters: Counters,
 ) -> dict[str, Any]:
     now = int(time.time())
-    reviewer_subject = f"synthetic-reviewer:{run_id}"
-    reviewer_entitlement = {
-        "id": f"synthetic-reviewer-{run_id}",
-        "kind": "reviewer",
+    projection_subject = f"synthetic-projection:{run_id}"
+    projection_entitlement = {
+        "id": f"synthetic-projection-{run_id}",
+        "kind": "service",
         "host_reference": None,
         "session_id": None,
         "collection_id": collection_id,
         "scopes": ["projection:read"],
         "capture_policy_version": 1,
         "recording_deadline": now + 3600,
-        "upload_deadline": now + 7200,
-        "retention_deadline": now + 10800,
+        "upload_deadline": now + 3600 + 7 * 86400,
+        "retention_deadline": now + 3600 + 8 * 86400,
     }
     token = jwt_for_session(
         private_key,
         kid,
         args.issuer,
         args.audience,
-        reviewer_subject,
-        reviewer_entitlement,
+        projection_subject,
+        projection_entitlement,
         now + 7200,
     )
     expected_sessions = {session_id for session_id, _ in session_credentials}
@@ -738,7 +738,7 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
     run_id = str(uuid.uuid4())
     collection_id = str(uuid.uuid4())
     recording_deadline = now + args.duration_seconds + 3600
-    upload_deadline = recording_deadline + 86400
+    upload_deadline = recording_deadline + 7 * 86400
     retention_deadline = upload_deadline + 30 * 86400
     session_credentials: list[tuple[str, str]] = []
     admission_counters = Counters()
@@ -1411,6 +1411,7 @@ def parser() -> argparse.ArgumentParser:
     runner.add_argument("--allow-staging-target", action="store_true")
     runner.add_argument(
         "--allow-api-host",
+        dest="allowed_api_hosts",
         action="append",
         default=[],
         help="exact HTTPS API hostname allowed with --allow-staging-target",
@@ -1421,6 +1422,7 @@ def parser() -> argparse.ArgumentParser:
     runner.add_argument("--allow-media-upload", action="store_true")
     runner.add_argument(
         "--allow-storage-host",
+        dest="allowed_storage_hosts",
         action="append",
         default=[],
         help="exact HTTPS storage hostname allowed for optional fixture PUTs; repeat for multiple hosts",
