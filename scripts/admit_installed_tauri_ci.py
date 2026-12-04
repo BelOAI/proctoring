@@ -10,7 +10,7 @@ from pathlib import Path
 from fmp4_linux_e2e import expect, participant_deadlines, request, synthetic
 
 
-def main():
+def admit():
     api = "http://127.0.0.1:8080"
     deadline = time.monotonic() + 120
     while True:
@@ -49,6 +49,11 @@ def main():
     credential = session["credential"]
     if not isinstance(credential, str) or not credential or any(c.isspace() for c in credential):
         raise SystemExit("installed client admission returned an invalid credential")
+    return str(session_id), credential, entitlement["collection_id"]
+
+
+def main():
+    session_id, credential, _ = admit()
     print(f"::add-mask::{credential}")
     with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
         env.write(f"PROCTORING_VIRTUAL_SESSION_ID={session_id}\n")

@@ -10,6 +10,10 @@ on:
         default: short
   workflow_dispatch:
     inputs:
+      demo:
+        description: Replay an interrupted upload in a new installed process and review the recovered session on Linux
+        type: boolean
+        default: false
       profile:
         description: "Qualification duration: short or extended"
         required: false
@@ -24,7 +28,7 @@ jobs:
   installed-tauri-e2e:
     name: Installed app E2E (${{ matrix.os }}, ${{ inputs.profile || 'short' }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'ubuntu-22.04' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -149,6 +153,18 @@ jobs:
             --validate-report "$PROCTORING_E2E_REPORT" --expect-compose
           cd ..
           python3 scripts/reconcile_installed_tauri_ci.py "$RUNNER_TEMP/installed-tauri-reconciliation.json"
+      - name: Interrupt and recover an installed demo session, then play it in React Review
+        if: runner.os == 'Linux' && inputs.demo
+        shell: bash
+        run: |
+          set -euo pipefail
+          compose=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml)
+          "${compose[@]}" up -d --wait oidc
+          deb=$(find desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb"
+          python3 scripts/installed_demo_recovery.py "$FMP4_E2E_REPORT_DIR" \
+            --executable /usr/bin/proctoring-desktop --package "$deb"
+          "${compose[@]}" --profile demo run --no-deps --build --rm -T demo-review
       - name: Install app and run embedded WebDriver on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -202,7 +218,43 @@ jobs:
           fi
       - name: Tear down installed Linux client services
         if: always() && runner.os == 'Linux' && env.FMP4_E2E_REPO != ''
-        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis down --volumes --remove-orphans
+        run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis --profile demo down --volumes --remove-orphans
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Linux'
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Install Kind and the demo desktop dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install sigs.k8s.io/kind@v0.30.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y dbus-x11 ffmpeg gnome-keyring libpam-gnome-keyring libsecret-tools
+          npm exec --prefix desktop -- playwright install --with-deps chromium
+      - name: Deploy the real API and Hydra in the demo Kind cluster
+        if: runner.os == 'Linux'
+        run: python3 scripts/demo-bench/bench.py --context kind-proctoring-ci up --image proctoring-ci/server:candidate --image-ready
+      - name: Sign in, record, and submit both upload sequences in the installed app
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unset PROCTORING_VIRTUAL_SESSION_ID PROCTORING_VIRTUAL_SESSION_CREDENTIAL
+          dbus-run-session -- xvfb-run -a bash -euc '
+            printf "%s" proctoring-demo-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            printf "%s" ready | secret-tool store --label="Proctoring CI keyring" proctoring bench
+            python3 scripts/demo-bench/bench.py --context kind-proctoring-ci test --build-app +              --report "$RUNNER_TEMP/proctoring-demo-bench"
+          '
+      - name: Collect demo Kind diagnostics and remove the disposable cluster
+        if: always() && runner.os == 'Linux'
+        run: |
+          if command -v kind >/dev/null && kind get clusters | grep -Fxq proctoring-ci; then
+            mkdir -p "$RUNNER_TEMP/proctoring-demo-bench"
+            kubectl --context kind-proctoring-ci -n proctoring-bench get pods -o wide > "$RUNNER_TEMP/proctoring-demo-bench/final-pods.txt" || true
+            kubectl --context kind-proctoring-ci -n proctoring-bench get events --sort-by=.lastTimestamp > "$RUNNER_TEMP/proctoring-demo-bench/events.txt" || true
+            kind delete cluster --name proctoring-ci
+          fi
       - name: Retain installed qualification report
         if: always()
         uses: actions/upload-artifact@v4
@@ -211,5 +263,8 @@ jobs:
           path: |
             ${{ runner.temp }}/installed-tauri-e2e.json
             ${{ runner.temp }}/installed-tauri-panic.log
+            ${{ runner.temp }}/installed-tauri-reconciliation.json
+            ${{ runner.temp }}/installed-tauri-compose-reports/installed-demo-*.json
+            ${{ runner.temp }}/proctoring-demo-bench/
           if-no-files-found: warn
           retention-days: 30

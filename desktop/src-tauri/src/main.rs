@@ -16,6 +16,17 @@ fn main() {
             }));
         }
         let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if let [command, phase, profile] = args.as_slice() {
+            if command == "--internal-demo-recovery" {
+                if let Err(error) =
+                    proctoring_desktop_lib::demo_recovery::run(phase, std::path::Path::new(profile))
+                {
+                    eprintln!("demo recovery failed: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
         if args
             .first()
             .is_some_and(|arg| arg == "--internal-crash-child")

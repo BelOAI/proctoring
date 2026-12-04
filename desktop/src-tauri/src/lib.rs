@@ -2,6 +2,8 @@ mod auth;
 mod capture;
 #[cfg(feature = "ci-installed-qualification")]
 mod demo_bench;
+#[cfg(feature = "ci-installed-qualification")]
+pub mod demo_recovery;
 #[cfg(all(feature = "ci-virtual-capture", target_os = "linux"))]
 mod linux_virtual_fmp4;
 #[cfg(feature = "ci-virtual-capture")]

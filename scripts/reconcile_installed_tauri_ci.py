@@ -25,18 +25,16 @@ def sql(query):
     return [json.loads(row) for row in rows.splitlines()]
 
 
-def main():
-    report_path = Path(os.environ["PROCTORING_E2E_REPORT"])
-    report = json.loads(report_path.read_text())
-    session = str(uuid.UUID(os.environ["PROCTORING_VIRTUAL_SESSION_ID"]))
-    if report["session_id"] != session:
-        raise SystemExit("installed client reported the wrong synthetic session")
-    expected = {item["object_id"]: item for item in report["segments"]}
+def reconcile(session, segments, manifest_sha256):
+    session = str(uuid.UUID(session))
+    expected = {item["object_id"]: item for item in segments}
+    if not expected or len(expected) != len(segments):
+        raise SystemExit("installed client reported an empty or duplicate segment inventory")
     manifest = sql(
         "SELECT json_build_object('sha256',sha256,'objects',object_ids) "
         f"FROM session_manifests WHERE session_id = '{session}'"
     )
-    if len(manifest) != 1 or manifest[0]["sha256"] != report["manifest"]["sha256"]:
+    if len(manifest) != 1 or manifest[0]["sha256"] != manifest_sha256:
         raise SystemExit("server manifest SHA-256 differs from the installed client receipt")
     if sorted(manifest[0]["objects"]) != sorted(expected):
         raise SystemExit("server manifest object inventory differs from finalized client segments")
@@ -58,11 +56,20 @@ def main():
         ])
         if len(media) != row["size"] or hashlib.sha256(media).hexdigest() != row["sha256"]:
             raise SystemExit(f"{row['id']}: independent S3Mock read did not match the receipt")
+    return len(records)
+
+
+def main():
+    report = json.loads(Path(os.environ["PROCTORING_E2E_REPORT"]).read_text())
+    session = str(uuid.UUID(os.environ["PROCTORING_VIRTUAL_SESSION_ID"]))
+    if report["session_id"] != session:
+        raise SystemExit("installed client reported the wrong synthetic session")
+    verified = reconcile(session, report["segments"], report["manifest"]["sha256"])
     Path(sys.argv[1]).write_text(json.dumps({
         "source_sha": report["source_sha"],
         "scope": "installed-linux-postgresql-s3mock",
         "manifest_sha256": manifest[0]["sha256"],
-        "verified_objects": len(records),
+        "verified_objects": verified,
         "result": "pass",
     }, indent=2) + "\n")
 

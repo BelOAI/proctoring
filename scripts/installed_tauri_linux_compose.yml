@@ -10,6 +10,19 @@ services:
     environment:
       S3_ENDPOINT: http://127.0.0.1:9090
 
+  demo-review:
+    profiles: [demo]
+    network_mode: service:s3
+    build:
+      context: ${FMP4_E2E_REPO}
+      dockerfile: scripts/fmp4_linux_e2e_runner.Dockerfile
+      target: review-browser
+    entrypoint: ["python", "/workspace/scripts/installed_demo_recovery.py", "/reports", "--review"]
+    volumes:
+      - ${FMP4_E2E_REPO}:/workspace:ro
+      - ${FMP4_E2E_KEY_DIR}:/keys:ro
+      - ${FMP4_E2E_REPORT_DIR}:/reports
+
   analysis-worker:
     image: proctoring-ci/analysis-worker:candidate
     profiles: [analysis]

@@ -166,6 +166,7 @@ jobs:
           executable = Path("desktop/src-tauri/target/release") / f"proctoring-desktop{suffix}"
           binary = executable.read_bytes()
           for marker in (b"ci_run_virtual_qualification", b"PROCTORING_CRASH_CHECKPOINT:",
+                         b"--internal-demo-recovery",
                          b"wdio-webdriver:default"):
               if marker in binary:
                   raise SystemExit(f"CI-only marker in the ordinary installer executable: {marker!r}")

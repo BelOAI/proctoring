@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: hydra-config }
+data:
+  hydra.yaml: |
+    urls:
+      self:
+        issuer: http://127.0.0.1:14444/
+      login: http://127.0.0.1:18082/login
+      consent: http://127.0.0.1:18082/consent
+    oauth2:
+      pkce:
+        enforced: true
+      expose_internal_errors: false
+    serve:
+      cookies:
+        same_site_mode: Lax
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: hydra }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: hydra } }
+  template:
+    metadata: { labels: { app: hydra } }
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: migrate
+          image: oryd/hydra:v2.2.0
+          args: [migrate, sql, -e, --yes, -c, /etc/demo/hydra.yaml]
+          envFrom: [{ secretRef: { name: hydra } }]
+          resources:
+            requests: { memory: 64Mi, cpu: 25m }
+            limits: { memory: 128Mi }
+          volumeMounts: [{ name: config, mountPath: /etc/demo }]
+      containers:
+        - name: hydra
+          image: oryd/hydra:v2.2.0
+          args: [serve, all, --dev, -c, /etc/demo/hydra.yaml]
+          envFrom: [{ secretRef: { name: hydra } }]
+          ports: [{ name: public, containerPort: 4444 }, { name: admin, containerPort: 4445 }]
+          readinessProbe:
+            httpGet: { path: /health/ready, port: admin }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { memory: 64Mi, cpu: 25m }
+            limits: { memory: 128Mi }
+          volumeMounts: [{ name: config, mountPath: /etc/demo }]
+      volumes: [{ name: config, configMap: { name: hydra-config } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: hydra }
+spec:
+  selector: { app: hydra }
+  ports:
+    - { name: public, port: 4444 }
+    - { name: admin, port: 4445 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: hydra-admin }
+spec:
+  podSelector: { matchLabels: { app: hydra } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 4444 }]
+    - from: [{ podSelector: { matchLabels: { app: identity } } }]
+      ports: [{ port: 4445 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: identity }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: identity } }
+  template:
+    metadata:
+      labels: { app: identity }
+      annotations: { proctoring.dev/fixtures: "$fixture_hash" }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: identity
+          image: python:3.12-alpine
+          command: [python, /fixtures/identity.py]
+          envFrom: [{ secretRef: { name: identity } }]
+          ports: [{ containerPort: 8082 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8082 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { memory: 32Mi, cpu: 20m }
+            limits: { memory: 64Mi }
+          volumeMounts: [{ name: fixtures, mountPath: /fixtures }]
+      volumes: [{ name: fixtures, configMap: { name: fixtures } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: identity }
+spec:
+  selector: { app: identity }
+  ports: [{ port: 8082 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: storage }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: storage } }
+  template:
+    metadata: { labels: { app: storage } }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: storage
+          image: adobe/s3mock:5.0.0
+          env:
+            - { name: JAVA_TOOL_OPTIONS, value: "-Xmx128m -XX:ActiveProcessorCount=2" }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS, value: proctoring-demo }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_REGION, value: us-east-1 }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_ROOT, value: /data }
+            - { name: COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT, value: "true" }
+          ports: [{ containerPort: 9090 }]
+          readinessProbe:
+            tcpSocket: { port: 9090 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { memory: 256Mi, cpu: 50m }
+            limits: { memory: 384Mi }
+          volumeMounts: [{ name: storage, mountPath: /data }]
+      volumes:
+        - name: storage
+          persistentVolumeClaim: { claimName: storage }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: storage }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: storage }
+spec:
+  selector: { app: storage }
+  ports: [{ port: 9090 }]

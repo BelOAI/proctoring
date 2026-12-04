@@ -21,7 +21,7 @@ export const config = {
     ui: "bdd",
     timeout: qualificationTimeout + 30_000,
   },
-  logLevel: "info",
+  logLevel: process.env.PROCTORING_DEMO_STATE ? "error" : "info",
   connectionRetryTimeout: qualificationTimeout,
   connectionRetryCount: 1,
 };

@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proctoring-api
+  labels: { app.kubernetes.io/name: proctoring }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: proctoring-api } }
+  template:
+    metadata:
+      labels: { app: proctoring-api, app.kubernetes.io/name: proctoring }
+      annotations: { proctoring.dev/fixtures: "$fixture_hash", proctoring.dev/issuer: "$issuer" }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: api
+          image: "$image"
+          imagePullPolicy: Never
+          envFrom: [{ secretRef: { name: proctoring-api } }]
+          env:
+            - { name: SKIP_MIGRATIONS, value: "true" }
+            - { name: OIDC_ISSUER, value: "$issuer" }
+            - { name: OIDC_JWKS_URL, value: "http://hydra:4444/.well-known/jwks.json" }
+            - { name: OIDC_AUDIENCE, value: proctoring-bench }
+            - { name: OIDC_ALLOWED_ALGORITHMS, value: RS256 }
+            - { name: DATABASE_MAX_CONNECTIONS, value: "5" }
+            - { name: MEDIA_VALIDATION_WORKERS, value: "1" }
+            - { name: S3_ENDPOINT, value: "http://127.0.0.1:19090" }
+            - { name: S3_BUCKET, value: proctoring-demo }
+            - { name: S3_REGION, value: us-east-1 }
+            - { name: LIVEKIT_URL, value: "ws://127.0.0.1:7880" }
+            - { name: LIVEKIT_API_KEY, value: unused-demo-key }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { memory: 128Mi, cpu: 50m }
+            limits: { memory: 384Mi }
+        - name: storage-relay
+          image: python:3.12-alpine
+          command: [python, /fixtures/relay.py]
+          resources:
+            requests: { memory: 16Mi, cpu: 10m }
+            limits: { memory: 48Mi }
+          volumeMounts: [{ name: fixtures, mountPath: /fixtures }]
+      volumes: [{ name: fixtures, configMap: { name: fixtures } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: proctoring-api }
+spec:
+  selector: { app: proctoring-api }
+  ports: [{ port: 8080 }]

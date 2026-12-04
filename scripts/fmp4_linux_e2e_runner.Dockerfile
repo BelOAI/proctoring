@@ -29,20 +29,25 @@ COPY --from=frontend /workspace/desktop/dist /workspace/desktop/dist
 RUN cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml \
     --features ci-virtual-capture --bin proctoring-virtual-capture
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS review-browser
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates openssl libxdo3 libssl3 libayatana-appindicator3-1 librsvg2-2 \
-    libwebkit2gtk-4.1-0 libpipewire-0.3-0 libspa-0.2-modules libdbus-1-3 \
-    libasound2 libavcodec59 libavformat59 libavutil57 libswscale6 \
-    libswresample4 nodejs npm chromium \
+    ca-certificates openssl nodejs npm chromium \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir livekit==1.0.12
 COPY --from=review-sdk /workspace/sdks/react-review/dist /opt/proctoring-review/dist
 COPY --from=review-sdk /workspace/sdks/react-review/package.json /opt/proctoring-review/package.json
 COPY scripts/react-review-browser/package.json scripts/react-review-browser/package-lock.json /opt/review-browser/
 RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --prefix /opt/review-browser \
     && ln -s /opt/review-browser/node_modules /opt/proctoring-review/node_modules
 COPY scripts/react-review-browser/index.html scripts/react-review-browser/main.jsx /opt/review-browser/
+WORKDIR /workspace
+
+FROM review-browser
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libxdo3 libssl3 libayatana-appindicator3-1 librsvg2-2 \
+    libwebkit2gtk-4.1-0 libpipewire-0.3-0 libspa-0.2-modules libdbus-1-3 \
+    libasound2 libavcodec59 libavformat59 libavutil57 libswscale6 libswresample4 \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir livekit==1.0.12
 COPY --from=build /workspace/desktop/src-tauri/target/debug/proctoring-virtual-capture \
     /usr/local/bin/proctoring-virtual-capture
 WORKDIR /workspace

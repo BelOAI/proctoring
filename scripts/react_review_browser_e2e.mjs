@@ -34,8 +34,8 @@ const browser = await chromium.launch({
   headless: true,
   args: ["--no-sandbox", "--autoplay-policy=no-user-gesture-required"],
 });
-let annotationPayload;
-try {
+async function verifyReviewFixture() {
+  let annotationPayload;
   const page = await browser.newPage();
   page.on("pageerror", error => { throw error; });
   await page.route("**/api/annotations", async route => {
@@ -122,6 +122,40 @@ try {
     verified: ["real signed media playback", "durable coverage gap", "interval note saved and read back through API"],
     annotation: { annotation_id: persisted.annotation_id, at_ms: persisted.at_ms, ended_at_ms: persisted.ended_at_ms },
   }, null, 2) + "\n");
+}
+
+async function verifyRecoveredPlayback() {
+  const page = await browser.newPage();
+  const clip = fixture.playback_items.find(item => item.object_id === fixture.playback_object_id);
+  if (!clip) throw new Error("the interrupted object is missing from the review fixture");
+  await page.goto("http://127.0.0.1:4173", { waitUntil: "networkidle" });
+  const slider = page.getByRole("slider", { name: `Seek ${clip.source_id} timeline`, exact: true });
+  await slider.press("Home");
+  for (let offset = 0; offset <= clip.started_at_ms; offset += 100) await slider.press("ArrowRight");
+  const video = page.locator(`video[data-evidence-object="${clip.object_id}"]`);
+  await video.waitFor({ state: "visible" });
+  await page.waitForFunction(objectId => {
+    const media = document.querySelector(`video[data-evidence-object="${objectId}"]`);
+    return media?.readyState >= 2 && !media.seeking;
+  }, clip.object_id, { timeout: 8_000 });
+  const before = await video.evaluate(element => element.currentTime);
+  await page.getByRole("button", { name: "Play playback" }).click();
+  await page.waitForFunction(({ objectId, before }) => {
+    const media = document.querySelector(`video[data-evidence-object="${objectId}"]`);
+    return media?.readyState >= 2 && !media.paused && media.currentTime > before + 0.05;
+  }, { objectId: clip.object_id, before }, { timeout: 8_000 });
+  await fs.writeFile(reportPath, JSON.stringify({
+    schema_version: 1, result: "pass", browser: "Chromium",
+    session_id: fixture.session_id, verified_object_id: clip.object_id,
+  }, null, 2) + "\n");
+}
+
+try {
+  if (fixture.playback_object_id) {
+    await verifyRecoveredPlayback();
+  } else {
+    await verifyReviewFixture();
+  }
 } finally {
   await browser.close();
   await server.close();
