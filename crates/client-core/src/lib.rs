@@ -84,6 +84,54 @@ pub struct ManifestProposal {
     pub sha256: String,
 }
 
+/// Stable participant-facing failure reasons shared by the journal and desktop IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "code", content = "params", rename_all = "snake_case")]
+pub enum FailureReason {
+    OperationFailed,
+    AuthorizationFailed,
+    AuthorizationExpired,
+    AuthorizationCanceled,
+    AuthorizationDenied,
+    AuthorizationRetry,
+    AuthorizationRestart,
+    SavedCredentialMissing,
+    SavedCredentialLocked,
+    SavedUploadExpired,
+    StorageUnavailable,
+    StorageStatus { status: u16 },
+    ServerUnavailable,
+    ServerStatus { status: u16 },
+    LocalEvidenceUnreadable,
+    UploadUrlExpired,
+    UploadFailed,
+    SubmissionFailed,
+    PendingEvidence,
+    UploadDeadlinePassed,
+    ReceiptRequired,
+    CaptureActive,
+    UpdateBlocked,
+    PolicyChanged,
+    PolicyUnavailable,
+    LiveRequired,
+    LiveRequestRequired,
+    RecordingChanged,
+    DevicesChanged,
+    RecordingWindowExpired,
+    RecordingFailed,
+    SharingFailed,
+    GazeUnavailable,
+}
+
+fn read_failure_reason(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<FailureReason>> {
+    let stored: Option<String> = row.get(index)?;
+    // Entries from older or newer builds can still be displayed with the generic guidance.
+    Ok(stored.and_then(|data| serde_json::from_str(&data).ok()))
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSession {
@@ -97,6 +145,20 @@ pub struct LocalSession {
     pub waiting_retry_segments: i64,
     pub interrupted_segments: i64,
     pub last_upload_error: Option<String>,
+    pub last_upload_reason: Option<FailureReason>,
+    pub submission_requested: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceQueue {
+    pub pending_bytes: u64,
+    pub confirmed_bytes: u64,
+    pub next_retry_at: Option<i64>,
+    pub submission_requested: bool,
+    pub submission_locked: bool,
+    pub submission_error: Option<String>,
+    pub submission_error_reason: Option<FailureReason>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -178,6 +240,7 @@ impl Journal {
               state TEXT NOT NULL CHECK(state IN ('writing','interrupted','finalized','uploading','confirmed','deleted')),
               upload_attempts INTEGER NOT NULL DEFAULT 0,
               last_error TEXT,
+              last_error_reason TEXT,
               receipt_json TEXT,
               confirmed_at INTEGER,
               created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -216,6 +279,12 @@ impl Journal {
               request_json TEXT NOT NULL,
               sha256 TEXT NOT NULL,
               created_at INTEGER NOT NULL DEFAULT (unixepoch())
+            );
+            CREATE TABLE IF NOT EXISTS local_submission_requests (
+              session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+              retry_at INTEGER NOT NULL DEFAULT 0,
+              last_error TEXT,
+              last_error_reason TEXT
             );
             COMMIT;",
         )?;
@@ -266,6 +335,25 @@ impl Journal {
                 "ALTER TABLE local_segments ADD COLUMN upload_retry_at INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        for (table, migration) in [
+            (
+                "local_segments",
+                "ALTER TABLE local_segments ADD COLUMN last_error_reason TEXT",
+            ),
+            (
+                "local_submission_requests",
+                "ALTER TABLE local_submission_requests ADD COLUMN last_error_reason TEXT",
+            ),
+        ] {
+            let has_reason: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='last_error_reason')",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !has_reason {
+                db.execute(migration, [])?;
+            }
         }
         // Background polling asks for due finalized objects repeatedly. Keep
         // retry scheduling indexed so old deferred rows do not force a scan
@@ -385,6 +473,8 @@ impl Journal {
             waiting_retry_segments: 0,
             interrupted_segments: 0,
             last_upload_error: None,
+            last_upload_reason: None,
+            submission_requested: false,
         })
     }
 
@@ -395,8 +485,13 @@ impl Journal {
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='interrupted'),
-                (SELECT e.last_error FROM local_segments e WHERE e.session_id=s.id AND e.last_error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
-             FROM sessions s ORDER BY s.created_at DESC,s.id LIMIT 100",
+                e.last_error,
+                e.last_error_reason,
+                EXISTS(SELECT 1 FROM local_submission_requests WHERE session_id=s.id AND s.status='admitted')
+             FROM sessions s LEFT JOIN local_segments e ON e.object_id=(
+                SELECT object_id FROM local_segments WHERE session_id=s.id AND last_error IS NOT NULL
+                ORDER BY updated_at DESC,object_id LIMIT 1
+             ) ORDER BY s.created_at DESC,s.id LIMIT 100",
         )?;
         let rows = query.query_map([], |row| {
             Ok(LocalSession {
@@ -410,9 +505,119 @@ impl Journal {
                 waiting_retry_segments: row.get(7)?,
                 interrupted_segments: row.get(8)?,
                 last_upload_error: row.get(9)?,
+                last_upload_reason: read_failure_reason(row, 10)?,
+                submission_requested: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn evidence_queue(&self, session_id: Uuid) -> Result<EvidenceQueue, JournalError> {
+        Ok(self.db.query_row(
+            "SELECT
+               COALESCE((SELECT sum(size_bytes) FROM local_segments WHERE session_id=s.id AND state IN ('finalized','uploading')),0),
+               COALESCE((SELECT sum(size_bytes) FROM local_segments WHERE session_id=s.id AND state IN ('confirmed','deleted')),0),
+               (SELECT min(upload_retry_at) FROM local_segments WHERE session_id=s.id AND state='finalized' AND upload_retry_at>unixepoch()),
+               EXISTS(SELECT 1 FROM local_submission_requests WHERE session_id=s.id AND s.status='admitted'),
+               EXISTS(SELECT 1 FROM local_manifest_proposals WHERE session_id=s.id AND s.status='admitted'),
+               r.last_error,r.last_error_reason
+             FROM sessions s LEFT JOIN local_submission_requests r ON r.session_id=s.id AND s.status='admitted'
+             WHERE s.id=?1",
+            [session_id.to_string()],
+            |row| Ok(EvidenceQueue {
+                pending_bytes: row.get(0)?,
+                confirmed_bytes: row.get(1)?,
+                next_retry_at: row.get(2)?,
+                submission_requested: row.get(3)?,
+                submission_locked: row.get(4)?,
+                submission_error: row.get(5)?,
+                submission_error_reason: read_failure_reason(row, 6)?,
+            }),
+        )?)
+    }
+
+    pub fn session_sync_state(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<(String, i64)>, JournalError> {
+        self.db
+            .query_row(
+                "SELECT status,upload_deadline FROM sessions WHERE id=?1",
+                [session_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn has_queued_submissions(&self) -> Result<bool, JournalError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_submission_requests r JOIN sessions s ON s.id=r.session_id
+             WHERE s.status='admitted' AND s.upload_deadline>unixepoch())",
+            [], |row| row.get(0),
+        )?)
+    }
+
+    pub fn retry_session_uploads(&mut self, session_id: Uuid) -> Result<(), JournalError> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE local_segments SET upload_retry_at=0 WHERE session_id=?1 AND state='finalized'",
+            [session_id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE local_submission_requests SET retry_at=0,last_error=NULL,last_error_reason=NULL WHERE session_id=?1",
+            [session_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_submission_requested(
+        &self,
+        session_id: Uuid,
+        requested: bool,
+    ) -> Result<(), JournalError> {
+        if requested {
+            self.db.execute(
+                "INSERT INTO local_submission_requests(session_id) VALUES(?1)
+                 ON CONFLICT(session_id) DO UPDATE SET retry_at=0,last_error=NULL,last_error_reason=NULL",
+                [session_id.to_string()],
+            )?;
+        } else {
+            self.db.execute(
+                "DELETE FROM local_submission_requests WHERE session_id=?1",
+                [session_id.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn next_ready_submission(&self) -> Result<Option<Uuid>, JournalError> {
+        self.db.query_row(
+            "SELECT r.session_id FROM local_submission_requests r JOIN sessions s ON s.id=r.session_id
+             WHERE s.status='admitted' AND s.upload_deadline>unixepoch() AND r.retry_at<=unixepoch()
+               AND NOT EXISTS (SELECT 1 FROM local_segments WHERE session_id=s.id AND state IN ('writing','finalized','uploading'))
+             ORDER BY r.retry_at,s.created_at,s.id LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        ).optional()?.map(|id| parse_uuid(&id)).transpose()
+    }
+
+    pub fn defer_submission(&self, session_id: Uuid, message: &str) -> Result<(), JournalError> {
+        self.defer_submission_with_reason(session_id, message, FailureReason::SubmissionFailed)
+    }
+
+    pub fn defer_submission_with_reason(
+        &self,
+        session_id: Uuid,
+        message: &str,
+        reason: FailureReason,
+    ) -> Result<(), JournalError> {
+        self.db.execute(
+            "UPDATE local_submission_requests SET retry_at=unixepoch()+30,last_error=?2,last_error_reason=?3 WHERE session_id=?1",
+            params![session_id.to_string(), message.chars().take(1000).collect::<String>(), serde_json::to_string(&reason)?],
+        )?;
+        Ok(())
     }
 
     /// Return every completed session so startup can retry receipt-gated
@@ -436,9 +641,13 @@ impl Journal {
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='interrupted'),
-                (SELECT e.last_error FROM local_segments e WHERE e.session_id=s.id AND e.last_error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
-             FROM sessions s
-             WHERE s.status IN ('admitted','recording','uploading')
+                e.last_error,
+                e.last_error_reason,
+                EXISTS(SELECT 1 FROM local_submission_requests WHERE session_id=s.id AND s.status='admitted')
+             FROM sessions s LEFT JOIN local_segments e ON e.object_id=(
+                SELECT object_id FROM local_segments WHERE session_id=s.id AND last_error IS NOT NULL
+                ORDER BY updated_at DESC,object_id LIMIT 1
+             ) WHERE s.status IN ('admitted','recording','uploading')
              ORDER BY s.created_at,s.id",
         )?;
         let rows = query.query_map([], |row| {
@@ -453,6 +662,8 @@ impl Journal {
                 waiting_retry_segments: row.get(7)?,
                 interrupted_segments: row.get(8)?,
                 last_upload_error: row.get(9)?,
+                last_upload_reason: read_failure_reason(row, 10)?,
+                submission_requested: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1011,7 +1222,7 @@ impl Journal {
     pub fn mark_upload_started(&mut self, object_id: Uuid) -> Result<u32, JournalError> {
         let tx = self.db.transaction()?;
         let updated = tx.execute(
-            "UPDATE local_segments SET state='uploading',upload_attempts=upload_attempts+1,last_error=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state IN ('finalized','uploading')",
+            "UPDATE local_segments SET state='uploading',upload_attempts=upload_attempts+1,last_error=NULL,last_error_reason=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state IN ('finalized','uploading')",
             [object_id.to_string()],
         )?;
         if updated == 0 {
@@ -1050,9 +1261,18 @@ impl Journal {
         object_id: Uuid,
         error: &str,
     ) -> Result<(), JournalError> {
+        self.record_upload_failure_with_reason(object_id, error, FailureReason::UploadFailed)
+    }
+
+    pub fn record_upload_failure_with_reason(
+        &mut self,
+        object_id: Uuid,
+        error: &str,
+        reason: FailureReason,
+    ) -> Result<(), JournalError> {
         let updated = self.db.execute(
-            "UPDATE local_segments SET state='finalized',last_error=?2,upload_retry_at=unixepoch()+MIN(300,(1 << MIN(upload_attempts,8))+(abs(unicode(substr(object_id,1,1))) % 4)),updated_at=unixepoch() WHERE object_id=?1 AND state='uploading'",
-            params![object_id.to_string(), error.chars().take(1000).collect::<String>()],
+            "UPDATE local_segments SET state='finalized',last_error=?2,last_error_reason=?3,upload_retry_at=unixepoch()+MIN(300,(1 << MIN(upload_attempts,8))+(abs(unicode(substr(object_id,1,1))) % 4)),updated_at=unixepoch() WHERE object_id=?1 AND state='uploading'",
+            params![object_id.to_string(), error.chars().take(1000).collect::<String>(), serde_json::to_string(&reason)?],
         )?;
         if updated == 0 {
             return Err(JournalError::SegmentNotFound);
@@ -1090,7 +1310,7 @@ impl Journal {
             return Err(JournalError::ReceiptMismatch);
         }
         tx.execute(
-            "UPDATE local_segments SET state='confirmed',receipt_json=?2,confirmed_at=COALESCE(?3,unixepoch()),last_error=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state IN ('finalized','uploading')",
+            "UPDATE local_segments SET state='confirmed',receipt_json=?2,confirmed_at=COALESCE(?3,unixepoch()),last_error=NULL,last_error_reason=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state IN ('finalized','uploading')",
             params![receipt.object_id.to_string(), receipt_json, receipt.verified_at],
         )?;
         tx.commit()?;
@@ -1196,6 +1416,10 @@ impl Journal {
         )?;
         tx.execute(
             "UPDATE sessions SET status='completed',revision=revision+1 WHERE id=?1 AND status<>'completed'",
+            [session_id.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM local_submission_requests WHERE session_id=?1",
             [session_id.to_string()],
         )?;
         tx.commit()?;
@@ -1482,7 +1706,7 @@ impl Journal {
                     )?;
                 }
                 self.db.execute(
-                    "UPDATE local_segments SET size_bytes=?2,sha256=?3,content_md5=?4,state='finalized',last_error=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state='writing'",
+                    "UPDATE local_segments SET size_bytes=?2,sha256=?3,content_md5=?4,state='finalized',last_error=NULL,last_error_reason=NULL,updated_at=unixepoch() WHERE object_id=?1 AND state='writing'",
                     params![object_id, size as i64, sha, md5],
                 )?;
             } else {
@@ -1813,6 +2037,113 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].recording_deadline, 100);
         assert_eq!(sessions[0].upload_deadline, 200);
+    }
+
+    #[test]
+    fn queued_submission_survives_restart_and_waits_for_confirmed_bytes() {
+        let dir = TempDir::new();
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let session = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        admit(&mut journal, session);
+        admit(&mut journal, other);
+        let object = Uuid::new_v4();
+        let segment = finalize(&mut journal, session, object);
+        let other_object = Uuid::new_v4();
+        finalize(&mut journal, other, other_object);
+        journal.mark_upload_started(object).unwrap();
+        journal
+            .record_upload_failure_with_reason(
+                object,
+                "Evidence storage refused access.",
+                FailureReason::StorageStatus { status: 403 },
+            )
+            .unwrap();
+        journal.mark_upload_started(other_object).unwrap();
+        journal.db.execute(
+            "UPDATE local_segments SET state='finalized',last_error='Legacy error',upload_retry_at=unixepoch()+60 WHERE object_id=?1",
+            [other_object.to_string()],
+        ).unwrap();
+        journal.set_submission_requested(session, true).unwrap();
+        drop(journal);
+
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let sessions = journal.local_sessions().unwrap();
+        let restored = sessions
+            .iter()
+            .find(|row| row.id == session.to_string())
+            .unwrap();
+        assert_eq!(
+            restored.last_upload_reason,
+            Some(FailureReason::StorageStatus { status: 403 })
+        );
+        assert_eq!(
+            restored.last_upload_error.as_deref(),
+            Some("Evidence storage refused access.")
+        );
+        let legacy = sessions
+            .iter()
+            .find(|row| row.id == other.to_string())
+            .unwrap();
+        assert_eq!(legacy.last_upload_reason, None);
+        assert_eq!(legacy.last_upload_error.as_deref(), Some("Legacy error"));
+        let waiting = journal.evidence_queue(session).unwrap();
+        assert!(waiting.submission_requested);
+        assert!(waiting.next_retry_at.is_some());
+        assert_eq!(waiting.pending_bytes, segment.registration.size_bytes);
+        assert_eq!(journal.next_ready_submission().unwrap(), None);
+        assert!(journal.has_queued_submissions().unwrap());
+        journal.retry_session_uploads(session).unwrap();
+        assert!(
+            journal
+                .evidence_queue(session)
+                .unwrap()
+                .next_retry_at
+                .is_none()
+        );
+        assert!(
+            journal
+                .evidence_queue(other)
+                .unwrap()
+                .next_retry_at
+                .is_some()
+        );
+        journal.mark_upload_started(object).unwrap();
+        journal.confirm_upload(&verified_receipt(&segment)).unwrap();
+        let confirmed = journal.evidence_queue(session).unwrap();
+        assert_eq!(confirmed.pending_bytes, 0);
+        assert_eq!(confirmed.confirmed_bytes, segment.registration.size_bytes);
+        assert_eq!(journal.next_ready_submission().unwrap(), Some(session));
+        journal
+            .defer_submission_with_reason(
+                session,
+                "Waiting for a server receipt.",
+                FailureReason::PendingEvidence,
+            )
+            .unwrap();
+        assert_eq!(journal.next_ready_submission().unwrap(), None);
+        drop(journal);
+        let mut journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let queue = journal.evidence_queue(session).unwrap();
+        assert_eq!(
+            queue.submission_error_reason,
+            Some(FailureReason::PendingEvidence)
+        );
+        assert_eq!(
+            queue.submission_error.as_deref(),
+            Some("Waiting for a server receipt.")
+        );
+        journal.retry_session_uploads(session).unwrap();
+        assert_eq!(
+            journal
+                .evidence_queue(session)
+                .unwrap()
+                .submission_error_reason,
+            None
+        );
+        assert_eq!(journal.next_ready_submission().unwrap(), Some(session));
+        journal.set_submission_requested(session, false).unwrap();
+        assert_eq!(journal.next_ready_submission().unwrap(), None);
     }
 
     #[test]

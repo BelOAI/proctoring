@@ -17,8 +17,8 @@ use sha2::Digest;
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{Read, Seek, SeekFrom},
-    sync::{Condvar, Mutex, OnceLock},
+    io::{Cursor, Read, Seek, SeekFrom},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -114,6 +114,185 @@ pub fn observed_peak_upload_slots() -> usize {
         .peak_active
 }
 
+/// Live transfer information is process-local. Only journal receipts are durable.
+#[derive(Clone, Debug, Default)]
+pub struct UploadProgress(Arc<Mutex<HashMap<Uuid, ActiveUpload>>>);
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferSnapshot {
+    pub active_segments: usize,
+    pub sending_segments: usize,
+    pub transferred_bytes: u64,
+    pub bytes_per_second: u64,
+}
+
+#[derive(Debug)]
+struct ActiveUpload {
+    session: Uuid,
+    writer: Option<Uuid>,
+    bytes: u64,
+    started: Instant,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+const RATE_WINDOW: Duration = Duration::from_secs(4);
+
+impl UploadProgress {
+    fn start(&self, segment: &FinalizedSegment) -> Transfer {
+        let id = segment.registration.object_id;
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                id,
+                ActiveUpload {
+                    session: segment.session_id,
+                    writer: None,
+                    bytes: 0,
+                    started: Instant::now(),
+                    samples: VecDeque::new(),
+                },
+            );
+        Transfer {
+            tracker: self.clone(),
+            id,
+        }
+    }
+
+    pub fn snapshot(&self, session: Uuid) -> TransferSnapshot {
+        let now = Instant::now();
+        let active = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut snapshot = TransferSnapshot::default();
+        for upload in active.values().filter(|upload| upload.session == session) {
+            snapshot.active_segments += 1;
+            snapshot.transferred_bytes = snapshot.transferred_bytes.saturating_add(upload.bytes);
+            if upload.writer.is_some() {
+                snapshot.sending_segments += 1;
+                let span = now
+                    .saturating_duration_since(upload.started)
+                    .min(RATE_WINDOW);
+                if span >= Duration::from_millis(500) {
+                    let bytes = upload
+                        .samples
+                        .iter()
+                        .filter(|(at, _)| now.saturating_duration_since(*at) <= RATE_WINDOW)
+                        .map(|(_, bytes)| *bytes)
+                        .sum::<u64>();
+                    snapshot.bytes_per_second = snapshot
+                        .bytes_per_second
+                        .saturating_add((bytes as f64 / span.as_secs_f64()) as u64);
+                }
+            }
+        }
+        snapshot
+    }
+}
+
+struct Transfer {
+    tracker: UploadProgress,
+    id: Uuid,
+}
+
+impl Transfer {
+    fn update(&self, f: impl FnOnce(&mut ActiveUpload)) {
+        if let Some(upload) = self
+            .tracker
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&self.id)
+        {
+            f(upload);
+        }
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.tracker
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
+struct ProgressReader<R> {
+    reader: R,
+    progress: UploadProgress,
+    id: Uuid,
+    writer: Uuid,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buf)?;
+        if count > 0 {
+            let now = Instant::now();
+            if let Some(upload) = self
+                .progress
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_mut(&self.id)
+                .filter(|upload| upload.writer == Some(self.writer))
+            {
+                upload.bytes = upload.bytes.saturating_add(count as u64);
+                upload
+                    .samples
+                    .retain(|(at, _)| now.saturating_duration_since(*at) <= RATE_WINDOW);
+                if let Some((_, bytes)) = upload.samples.back_mut().filter(|(at, _)| {
+                    now.saturating_duration_since(*at) < Duration::from_millis(200)
+                }) {
+                    *bytes += count as u64;
+                } else {
+                    upload.samples.push_back((now, count as u64));
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn send_storage(
+    request: RequestBuilder,
+    reader: impl Read + Send + 'static,
+    size: u64,
+    expires_at: i64,
+    transfer: Option<&Transfer>,
+) -> Result<(), UploadError> {
+    let body = if let Some(transfer) = transfer {
+        let writer = Uuid::new_v4();
+        transfer.update(|upload| {
+            if upload.samples.is_empty() {
+                upload.started = Instant::now();
+            }
+            upload.writer = Some(writer);
+        });
+        Body::sized(
+            ProgressReader {
+                reader,
+                progress: transfer.tracker.clone(),
+                id: transfer.id,
+                writer,
+            },
+            size,
+        )
+    } else {
+        Body::sized(reader, size)
+    };
+    let result = request
+        .body(body)
+        .send()
+        .map_err(|_| UploadError::StorageUnavailable)
+        .and_then(|response| ensure_storage_success(response, expires_at));
+    if let Some(transfer) = transfer {
+        transfer.update(|upload| upload.writer = None);
+    }
+    result.map(|_| ())
+}
+
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
     /// API root, for example `https://proctoring.example/v1`.
@@ -125,6 +304,7 @@ pub struct UploadConfig {
     pub max_attempts: u32,
     /// Number of distinct finalized segments uploaded simultaneously; capped at two.
     pub max_concurrent: usize,
+    pub progress: Option<UploadProgress>,
 }
 
 impl UploadConfig {
@@ -135,6 +315,7 @@ impl UploadConfig {
             operation_timeout: Duration::from_secs(15 * 60),
             max_attempts: 6,
             max_concurrent: 2,
+            progress: None,
         }
     }
 }
@@ -155,6 +336,12 @@ pub enum UploadError {
     Deadline,
     #[error("signed storage URL expired or was rejected after expiry")]
     ExpiredUploadUrl,
+    #[error(
+        "Could not reach the evidence storage. Check whether your network allows access to it."
+    )]
+    StorageUnavailable,
+    #[error("The evidence storage returned HTTP {0}. Check your network or ask your organizer.")]
+    StorageStatus(u16),
     #[error("session cannot be completed while evidence segments remain unconfirmed")]
     PendingEvidence,
     #[error("upload worker panicked")]
@@ -164,10 +351,49 @@ pub enum UploadError {
 }
 
 impl UploadError {
+    pub fn reason(&self, fallback: crate::FailureReason) -> crate::FailureReason {
+        use crate::FailureReason;
+        match self {
+            Self::Http(_) | Self::Deadline => FailureReason::ServerUnavailable,
+            Self::Status { status, .. } => FailureReason::ServerStatus { status: *status },
+            Self::Io(_) => FailureReason::LocalEvidenceUnreadable,
+            Self::ExpiredUploadUrl => FailureReason::UploadUrlExpired,
+            Self::StorageUnavailable => FailureReason::StorageUnavailable,
+            Self::StorageStatus(status) => FailureReason::StorageStatus { status: *status },
+            Self::PendingEvidence => FailureReason::PendingEvidence,
+            _ => fallback,
+        }
+    }
+
+    /// Avoid storing signed URLs, response bodies, or local file paths in the journal.
+    pub fn diagnostic(&self) -> String {
+        match self {
+            Self::Http(error) => format!(
+                "Could not reach the Proctoring service (timeout: {}, connection: {}).",
+                error.is_timeout(),
+                error.is_connect()
+            ),
+            Self::Status { status, .. } => {
+                format!("The Proctoring service returned HTTP {status}.")
+            }
+            Self::Io(error) => format!("Could not read the local evidence file: {}", error.kind()),
+            error => error.to_string(),
+        }
+    }
+
     /// Whether a later upload-queue pass may succeed without changing the request.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Http(_) | Self::Deadline | Self::ExpiredUploadUrl => true,
+            Self::Http(_) | Self::Deadline | Self::ExpiredUploadUrl | Self::StorageUnavailable => {
+                true
+            }
+            Self::StorageStatus(status) => {
+                *status == 403
+                    || *status == 407
+                    || *status == 408
+                    || *status == 429
+                    || *status >= 500
+            }
             Self::Status { status, .. } => *status == 408 || *status == 429 || *status >= 500,
             _ => false,
         }
@@ -326,7 +552,13 @@ fn transfer_claimed(
     config: &UploadConfig,
 ) -> Result<(Uuid, Option<String>, bool), UploadError> {
     let id = segment.registration.object_id;
-    let result = upload_with_retries(segment, credential, config).and_then(|receipt| {
+    let transfer = config
+        .progress
+        .as_ref()
+        .map(|progress| progress.start(segment));
+    let result = upload_with_retries(segment, credential, config, transfer.as_ref());
+    drop(transfer);
+    let result = result.and_then(|receipt| {
         lock_journal(journal)?.confirm_upload(&receipt)?;
         Ok(())
     });
@@ -334,11 +566,12 @@ fn transfer_claimed(
         Ok(()) => Ok((id, None, false)),
         Err(error) => {
             let retryable = error.is_retryable();
-            let message = match error {
-                UploadError::Http(error) => error.without_url().to_string(),
-                error => error.to_string(),
-            };
-            lock_journal(journal)?.record_upload_failure(id, &message)?;
+            let message = error.diagnostic();
+            lock_journal(journal)?.record_upload_failure_with_reason(
+                id,
+                &message,
+                error.reason(crate::FailureReason::UploadFailed),
+            )?;
             Ok((id, Some(message), retryable))
         }
     }
@@ -536,7 +769,12 @@ fn complete_manifest_with_retries(
     validate_api_base(&config.api_base)?;
     let deadline = Instant::now() + config.operation_timeout;
     let client = Client::builder()
-        .connect_timeout(config.request_timeout.min(config.operation_timeout))
+        .connect_timeout(
+            config
+                .request_timeout
+                .min(config.operation_timeout)
+                .min(Duration::from_secs(8)),
+        )
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!(
@@ -576,6 +814,7 @@ fn upload_with_retries(
     segment: &FinalizedSegment,
     credential: &str,
     config: &UploadConfig,
+    transfer: Option<&Transfer>,
 ) -> Result<EvidenceReceipt, UploadError> {
     let deadline = Instant::now() + config.operation_timeout;
     let client = Client::builder()
@@ -591,9 +830,15 @@ fn upload_with_retries(
         }
         // Hold a global slot only while doing network work. Release it before
         // retry backoff so another ready session can use the capacity.
+        if let Some(transfer) = transfer {
+            transfer.update(|upload| {
+                upload.bytes = 0;
+                upload.samples.clear();
+            });
+        }
         let attempt_result = {
             let _upload_slot = acquire_upload_slot();
-            upload_once(&client, segment, credential, config, deadline)
+            upload_once(&client, segment, credential, config, deadline, transfer)
         };
         match attempt_result {
             Ok(receipt) => return Ok(receipt),
@@ -617,6 +862,7 @@ fn upload_once(
     credential: &str,
     config: &UploadConfig,
     deadline: Instant,
+    transfer: Option<&Transfer>,
 ) -> Result<EvidenceReceipt, UploadError> {
     // Verify the durable file against the journal before asking the server to
     // allocate an object or issuing any storage credentials. This catches
@@ -669,14 +915,13 @@ fn upload_once(
             for (name, value) in &registered.required_headers {
                 request = request.header(name, value);
             }
-            request = request
-                .header(
-                    reqwest::header::CONTENT_LENGTH,
-                    segment.registration.size_bytes,
-                )
-                .timeout(remaining(deadline, config.request_timeout)?)
-                .body(Body::new(File::open(&segment.path)?));
-            ensure_storage_success(request.send()?, expires_at)?;
+            send_storage(
+                request.timeout(remaining(deadline, config.request_timeout)?),
+                File::open(&segment.path)?,
+                segment.registration.size_bytes,
+                expires_at,
+                transfer,
+            )?;
         }
         post_json(
             client,
@@ -692,7 +937,7 @@ fn upload_once(
             config.request_timeout,
         )?
     } else {
-        upload_multipart(client, segment, credential, config, deadline)?
+        upload_multipart(client, segment, credential, config, deadline, transfer)?
     };
     validate_receipt(&receipt, segment)?;
     Ok(receipt)
@@ -729,6 +974,7 @@ fn upload_multipart(
     credential: &str,
     config: &UploadConfig,
     deadline: Instant,
+    transfer: Option<&Transfer>,
 ) -> Result<EvidenceReceipt, UploadError> {
     let session = segment.session_id;
     let object = segment.registration.object_id;
@@ -796,6 +1042,9 @@ fn upload_multipart(
             // different digest. The same part number and immutable MD5
             // reservation make the replacement safe and deterministic.
             if etag.eq_ignore_ascii_case(&expected_etag) {
+                if let Some(transfer) = transfer {
+                    transfer.update(|upload| upload.bytes += len as u64);
+                }
                 continue;
             }
         }
@@ -804,11 +1053,13 @@ fn upload_multipart(
         for (name, value) in upload.required_headers {
             request = request.header(name, value);
         }
-        let response = request
-            .timeout(remaining(deadline, config.request_timeout)?)
-            .body(bytes)
-            .send()?;
-        ensure_storage_success(response, upload.expires_at)?;
+        send_storage(
+            request.timeout(remaining(deadline, config.request_timeout)?),
+            Cursor::new(bytes),
+            len as u64,
+            upload.expires_at,
+            transfer,
+        )?;
     }
 
     complete_multipart(client, segment, credential, config, deadline)
@@ -960,7 +1211,11 @@ fn ensure_storage_success(response: Response, expires_at: i64) -> Result<Respons
     {
         return Err(UploadError::ExpiredUploadUrl);
     }
-    ensure_success(response)
+    if status.is_success() {
+        Ok(response)
+    } else {
+        Err(UploadError::StorageStatus(status.as_u16()))
+    }
 }
 
 fn ensure_signed_url_fresh(expires_at: Option<i64>) -> Result<(), UploadError> {
@@ -1422,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_upload_registers_closed_fmp4_and_commits_receipt() {
+    fn scheduled_upload_recovers_after_storage_refusal_and_reports_live_bytes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let session = Uuid::new_v4();
@@ -1433,9 +1688,11 @@ mod tests {
         let expected_sha256 = sha256.clone();
         let media_size = media.len();
         let (tx, rx) = mpsc::channel();
+        let (put_tx, put_rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
 
         let server = thread::spawn(move || {
-            for step in 0..3 {
+            for step in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_test_request(&mut stream);
                 let first_line = request.lines().next().unwrap_or_default().to_owned();
@@ -1444,7 +1701,7 @@ mod tests {
                     .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
                     .unwrap_or_default()
                     .to_owned();
-                if step == 0 {
+                if step == 0 || step == 2 {
                     let body = request.split_once("\r\n\r\n").unwrap().1;
                     let metadata: EvidenceRegistration = serde_json::from_str(body).unwrap();
                     assert_eq!(
@@ -1455,19 +1712,26 @@ mod tests {
                     assert_eq!(metadata.size_bytes, media_size as u64);
                 }
                 let response = match step {
-                    0 => format!(
+                    0 | 2 => format!(
                         "{{\"object_id\":\"{object}\",\"state\":\"uploading\",\"upload_url\":\"http://{address}/put\",\"expires_at\":9999999999,\"required_headers\":{{}}}}"
                     ),
-                    1 => String::new(),
+                    1 => "<error>private-provider-details</error>".into(),
+                    3 => String::new(),
                     _ => format!(
                         "{{\"object_id\":\"{object}\",\"state\":\"verified\",\"size_bytes\":{media_size},\"sha256\":\"{expected_sha256}\",\"integrity_verification\":{{\"object_size\":\"provider_verified\",\"storage_checksum\":{{\"method\":\"provider_sha256_full_object\",\"value\":\"{expected_sha256}\"}},\"whole_object_sha256\":\"provider_verified\"}},\"verified_at\":1,\"media_validation_status\":\"pending\",\"review_status\":\"pending\"}}"
                     ),
                 };
-                let (status, content_type) = if step == 0 || step == 2 {
+                let (status, content_type) = if matches!(step, 0 | 2 | 4) {
                     ("200 OK", "application/json")
+                } else if step == 1 {
+                    ("403 Forbidden", "application/xml")
                 } else {
                     ("200 OK", "application/octet-stream")
                 };
+                if step == 3 {
+                    put_tx.send(()).unwrap();
+                    continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 let body = response.as_bytes();
                 write!(
                     stream,
@@ -1505,10 +1769,48 @@ mod tests {
         config.request_timeout = Duration::from_secs(2);
         config.operation_timeout = Duration::from_secs(5);
         config.max_attempts = 1;
-        let report = upload_next_ready(&journal, session, "session-token", &config)
+        let progress = UploadProgress::default();
+        config.progress = Some(progress.clone());
+        let blocked = upload_next_ready(&journal, session, "session-token", &config)
             .unwrap()
             .unwrap();
-        assert_eq!(report.confirmed, vec![object]);
+        assert_eq!(blocked.retryable_failed, vec![object]);
+        assert!(
+            blocked.failed[0]
+                .1
+                .contains("evidence storage returned HTTP 403")
+        );
+        assert!(!blocked.failed[0].1.contains("private-provider-details"));
+        assert!(segment.path.exists());
+        assert_eq!(progress.snapshot(session).active_segments, 0);
+        assert!(
+            upload_next_ready(&journal, session, "session-token", &config)
+                .unwrap()
+                .is_none()
+        );
+        journal
+            .lock()
+            .unwrap()
+            .retry_session_uploads(session)
+            .unwrap();
+
+        thread::scope(|scope| {
+            let work = scope.spawn(|| {
+                upload_next_ready(&journal, session, "session-token", &config)
+                    .unwrap()
+                    .unwrap()
+            });
+            put_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            thread::sleep(Duration::from_millis(550));
+            let transferring = progress.snapshot(session);
+            let unrelated = progress.snapshot(Uuid::new_v4());
+            continue_tx.send(()).unwrap();
+            assert_eq!(transferring.transferred_bytes, media_size as u64);
+            assert!(transferring.bytes_per_second > 0);
+            assert_eq!(unrelated.active_segments, 0);
+            assert_eq!(work.join().unwrap().confirmed, vec![object]);
+        });
+        assert_eq!(progress.snapshot(session).active_segments, 0);
         let journal = journal.lock().unwrap();
         assert_eq!(journal.segment_receipt(object).unwrap().state, "confirmed");
         assert_eq!(
@@ -1523,13 +1825,14 @@ mod tests {
         assert_eq!(segment.registration.sha256, sha256);
         let requests: Vec<_> = rx.try_iter().collect();
         server.join().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 5);
         assert!(requests[0].0.starts_with("POST /v1/sessions/"));
         assert!(requests[1].0.starts_with("PUT /put "));
-        assert!(requests[2].0.contains("/complete "));
+        assert!(requests[4].0.contains("/complete "));
         assert_eq!(requests[0].1, "authorization: Bearer session-token");
         assert!(requests[1].1.is_empty());
-        assert_eq!(requests[2].1, "authorization: Bearer session-token");
+        assert_eq!(requests[4].1, "authorization: Bearer session-token");
+        assert!(requests[3].1.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1610,7 +1913,7 @@ mod tests {
         config.request_timeout = Duration::from_secs(2);
         config.operation_timeout = Duration::from_secs(5);
         config.max_attempts = 2;
-        let receipt = upload_with_retries(&segment, "session-token", &config).unwrap();
+        let receipt = upload_with_retries(&segment, "session-token", &config, None).unwrap();
         assert_eq!(receipt.object_id, object);
         assert_eq!(receipt.sha256, sha256);
         let requests = server.join().unwrap();
@@ -1815,6 +2118,7 @@ mod tests {
             "session-token",
             &config,
             Instant::now() + Duration::from_secs(5),
+            None,
         )
         .unwrap();
         assert_eq!(recovered.object_id, object);
