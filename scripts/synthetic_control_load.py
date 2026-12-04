@@ -764,14 +764,14 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
     capability_validation_failure_count = 0
     capability_failure_lock = threading.Lock()
 
-    def admit_one(index: int) -> tuple[str, str]:
-        nonlocal capability_validation_failure_count
+    # Mint tokens before the admission burst so the latency sample isolates the API.
+    admissions = []
+    for index in range(args.sessions):
         subject = f"synthetic:{run_id}:{index}"
-        entitlement_id = f"synthetic-{run_id}-{index}"
         entitlement = {
-            "id": entitlement_id,
+            "id": f"synthetic-{run_id}-{index}",
             "kind": "participant",
-            "host_reference": f"synthetic:{run_id}:{index}",
+            "host_reference": subject,
             "session_id": None,
             "collection_id": collection_id,
             "scopes": ["session:create", "session:write", "evidence:write"],
@@ -789,8 +789,13 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
             entitlement,
             now + 7200,
         )
+        admissions.append((entitlement, token))
+
+    def admit_one(index: int) -> tuple[str, str]:
+        nonlocal capability_validation_failure_count
+        entitlement, token = admissions[index]
         body = {
-            "entitlement_id": entitlement_id,
+            "entitlement_id": entitlement["id"],
             "idempotency_key": str(uuid.uuid5(uuid.UUID(run_id), f"admit:{index}")),
         }
         status, response_body = request_with_retry(
@@ -807,7 +812,6 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"admission failed (HTTP {status}): {excerpt}")
         admitted = json.loads(response_body)
         session_id, credential = admitted["session_id"], admitted["credential"]
-        expected_entitlement = entitlement
         capabilities_url = urllib.parse.urljoin(
             args.base_url.rstrip("/") + "/",
             f"v1/sessions/{session_id}/capabilities",
@@ -837,11 +841,11 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
                 }
                 expected = {
                     "session_id": session_id,
-                    "scopes": set(expected_entitlement["scopes"]),
-                    "capture_policy_version": expected_entitlement["capture_policy_version"],
-                    "recording_deadline": expected_entitlement["recording_deadline"],
-                    "upload_deadline": expected_entitlement["upload_deadline"],
-                    "retention_deadline": expected_entitlement["retention_deadline"],
+                    "scopes": set(entitlement["scopes"]),
+                    "capture_policy_version": entitlement["capture_policy_version"],
+                    "recording_deadline": entitlement["recording_deadline"],
+                    "upload_deadline": entitlement["upload_deadline"],
+                    "retention_deadline": entitlement["retention_deadline"],
                 }
                 if actual != expected:
                     failure = f"session {session_id}: capabilities did not match its synthetic entitlement"

@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-0 libpipewire-0.3-0 libspa-0.2-modules libdbus-1-3 \
     libasound2 libavcodec59 libavformat59 libavutil57 libswscale6 libswresample4 \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir livekit==1.0.12
+RUN pip install --no-cache-dir livekit==1.3.0
 COPY --from=build /workspace/desktop/src-tauri/target/debug/proctoring-virtual-capture \
     /usr/local/bin/proctoring-virtual-capture
 WORKDIR /workspace
