@@ -244,7 +244,8 @@ jobs:
           dbus-run-session -- xvfb-run -a bash -euc '
             printf "%s" proctoring-demo-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             printf "%s" ready | secret-tool store --label="Proctoring CI keyring" proctoring bench
-            python3 scripts/demo-bench/bench.py --context kind-proctoring-ci test --build-app +              --report "$RUNNER_TEMP/proctoring-demo-bench"
+            python3 scripts/demo-bench/bench.py --context kind-proctoring-ci test --build-app \
+              --report "$RUNNER_TEMP/proctoring-demo-bench"
           '
       - name: Collect demo Kind diagnostics and remove the disposable cluster
         if: always() && runner.os == 'Linux'

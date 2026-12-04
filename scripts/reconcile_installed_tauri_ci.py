@@ -64,11 +64,12 @@ def main():
     session = str(uuid.UUID(os.environ["PROCTORING_VIRTUAL_SESSION_ID"]))
     if report["session_id"] != session:
         raise SystemExit("installed client reported the wrong synthetic session")
-    verified = reconcile(session, report["segments"], report["manifest"]["sha256"])
+    manifest_sha256 = report["manifest"]["sha256"]
+    verified = reconcile(session, report["segments"], manifest_sha256)
     Path(sys.argv[1]).write_text(json.dumps({
         "source_sha": report["source_sha"],
         "scope": "installed-linux-postgresql-s3mock",
-        "manifest_sha256": manifest[0]["sha256"],
+        "manifest_sha256": manifest_sha256,
         "verified_objects": verified,
         "result": "pass",
     }, indent=2) + "\n")
