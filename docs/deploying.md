@@ -7,7 +7,7 @@ test desktop client, and verifies one submitted recording. The chart runs
 the API and its migration Job. The analysis worker and Hydra entitlement
 service are optional.
 
-### 1. Prepare dependencies
+### Prepare dependencies
 
 | Dependency | What to provide |
 | --- | --- |
@@ -22,7 +22,7 @@ Use the same issuer string and audience the provider puts in `iss` and
 example uses RS256 and the default `ext.proctoring` claim path. Replace the
 JWKS URL with the provider's actual `jwks_uri`.
 
-### 2. Create the database roles
+### Create the database roles
 
 On a fresh PostgreSQL database, run the following in `psql` as a database
 administrator. Use unique passwords when prompted. If your provider manages
@@ -51,7 +51,7 @@ The Helm hook applies SQLx migrations with the migration Secret before the
 API starts. The API runs with `SKIP_MIGRATIONS=true` and the runtime Secret. Keep these
 roles separate for future upgrades.
 
-### 3. Create the Kubernetes Secrets and values
+### Create the Kubernetes Secrets and values
 
 Run the shell commands from the repository root using a Bash-compatible shell.
 Check `kubectl config current-context`, then create the namespace on first
@@ -70,13 +70,25 @@ it with `kubectl -n proctoring create secret tls proctoring-ingress-tls
 
 Fill in the following two `KEY=value` files outside the checkout in a private
 directory with file permissions `0600`. Generate the stable session pepper
-with `openssl rand -hex 32` and keep it across upgrades.
+and the analysis-worker shared secret with `openssl rand -hex 32`. Keep the
+pepper stable across upgrades. `ANALYSIS_WORKER_SECRET` is required by the API
+even when the optional worker is disabled; reuse its value in the worker Secret
+if you enable that component.
+
+```sh
+SESSION_CREDENTIAL_PEPPER=$(openssl rand -hex 32)
+ANALYSIS_WORKER_SECRET=$(openssl rand -hex 32)
+```
+
+Copy each value into the matching key in `server.env`; store the pepper in your
+recovery system as well as the Kubernetes Secret.
 
 Runtime file `server.env`
 
 ```dotenv
 DATABASE_URL=postgresql://proctoring_runtime:URL_ENCODED_PASSWORD@db.example.com:5432/proctoring?sslmode=verify-full
 SESSION_CREDENTIAL_PEPPER=REPLACE_WITH_GENERATED_PEPPER
+ANALYSIS_WORKER_SECRET=REPLACE_WITH_GENERATED_SECRET
 S3_ENDPOINT=https://objects.example.com
 S3_REGION=us-east-1
 S3_ACCESS_KEY_ID=REPLACE_WITH_BUCKET_KEY_ID
@@ -107,7 +119,7 @@ kubectl -n proctoring create secret generic proctoring-migration-secrets \
   --from-env-file=/path/to/private/migration.env
 ```
 
-### 4. Install the versioned release
+### Install the versioned release
 
 Use a server chart version listed in the [release evidence](releasing.md#server-and-helm-releases).
 The published chart already pins the API image by digest. If GHCR denies an
@@ -134,7 +146,7 @@ imagePullSecrets:
 ```
 
 ```sh
-CHART_VERSION=0.1.0
+CHART_VERSION=0.1.4
 helm upgrade --install proctoring oci://ghcr.io/beloai/charts/proctoring \
   --version "$CHART_VERSION" --namespace proctoring \
   --values proctoring-values.yaml --wait --timeout 10m
@@ -144,10 +156,10 @@ curl --fail-with-body --silent --show-error "$API_ORIGIN/healthz"
 curl --fail-with-body --silent --show-error "$API_ORIGIN/readyz"
 ```
 
-The `server-release-0.1.0` artifact includes the chart archive, its
-checksums, and the exact image and source references. You can use the
-verified `proctoring-0.1.0.tgz` as the chart argument if you have access to
-the pinned images. [Version 0.1.0 server release run](https://github.com/BelOAI/proctoring/actions/runs/47055512709)
+The `server-release-0.1.4` artifact includes the chart archive, its
+checksums, and the exact image and source references. Verify its manifest and
+checksums before using the packaged chart; keep the artifact with the
+deployment record.
 
 The health endpoint checks whether the process accepts requests. Readiness
 checks PostgreSQL connectivity. Verify OIDC and object storage with the recording
@@ -236,6 +248,9 @@ curl --fail-with-body --silent --show-error \
 | Reviewer sees no playable objects | Check that the session is submitted and media validation has finished, the reviewer is assigned to the session or collection, and the signed URL has not expired. Check object-store DNS, TLS, browser media access and CORS, and API logs for ffprobe or scratch-space errors. |
 
 ## Deployment reference
+
+For ongoing service ownership, network requirements, database acceptance
+checks, and backup/restore procedures, see [Operations](operations.md).
 
 Review the [chart defaults](../deploy/chart/values.yaml) before tuning the
 release.

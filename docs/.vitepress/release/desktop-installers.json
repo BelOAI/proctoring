@@ -1,0 +1,50 @@
+[
+  {
+    "artifact": "desktop-release-linux-appimage",
+    "file": "desktop-release-linux-appimage-0.1.4.AppImage",
+    "sha256": "b18d4a2853998a7fe4039301f6603eca1871c134fab9179a8150e1fd5f5af8e5",
+    "runner": "ubuntu-22.04",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "appimage"
+  },
+  {
+    "artifact": "desktop-release-linux-deb-ubuntu-22.04",
+    "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.4.deb",
+    "sha256": "5c8b98ffcf6b695511dc0abdc0b995317b52602b656d5bd4e110f2e525edb14d",
+    "runner": "ubuntu-22.04",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "deb"
+  },
+  {
+    "artifact": "desktop-release-linux-deb-ubuntu-24.04",
+    "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.4.deb",
+    "sha256": "1a767ab55476fd76c156d922294822c77605fe0ea3a9c0f166f373cd5d1ff098",
+    "runner": "ubuntu-24.04",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "deb"
+  },
+  {
+    "artifact": "desktop-release-linux-rpm",
+    "file": "desktop-release-linux-rpm-0.1.4.rpm",
+    "sha256": "a0ef4f386f5527f561c8c7d1d4f1e6591bbfb27a7bfb66d33501a29b69b6c7ae",
+    "runner": "ubuntu-22.04",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "rpm"
+  },
+  {
+    "artifact": "desktop-release-macos-dmg-arm64",
+    "file": "desktop-release-macos-dmg-arm64-0.1.4.dmg",
+    "sha256": "2964f6f1384b5476d22d466a2dccddef733f17310035ccd869a485028d28f75c",
+    "runner": "macos-15",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "dmg"
+  },
+  {
+    "artifact": "desktop-release-windows-nsis-x64",
+    "file": "desktop-release-windows-nsis-x64-0.1.4.exe",
+    "sha256": "1d59a74bf81c15871773cba07aaecf7bd3c2c89d31fe86dd879c25184ff36be3",
+    "runner": "windows-latest",
+    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "format": "nsis"
+  }
+]

@@ -1,8 +1,6 @@
 # Toolkit releases
 
-The initial desktop demo is `v0.1.0`. A successful required CI check on
-`main` publishes the installer bytes from that run and downloads them again
-from the public release to verify their checksums. See the [demo instructions](demo-v0.1.0.md).
+See [downloads and compatibility](releases.md) for the current toolkit release.
 
 ## Server and Helm releases
 
@@ -17,7 +15,7 @@ The chart is published to `oci://ghcr.io/beloai/charts/proctoring`. Check
 were verified. If the registry requires credentials, authenticate Helm and
 configure Kubernetes image pulls separately. The quickstart also shows how
 to deploy the chart and your own image from a pinned source revision.
-[Deployment guide](deploying.md#4-install-the-versioned-release)
+[Deployment guide](deploying.md#install-the-versioned-release)
 
 ## Full toolkit releases
 

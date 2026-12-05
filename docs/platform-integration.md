@@ -6,7 +6,7 @@ admitted session state, evidence storage workflows, and the review API. Start
 with a deployed [Helm release](deploying.md#kubernetes-quickstart) and the
 [configured desktop app](../desktop/README.md#connect-to-your-deployment).
 
-## 1. Configure the issuer and map your assessment
+## Configure the issuer and map your assessment
 
 Choose one stable collection UUID per assessment or assessment window. Keep a
 mapping from that UUID to your platform's record. Use a separate stable,
@@ -22,10 +22,12 @@ versioned claim in the **JWT access token** with the configured `iss` and
 `aud`, a subject in `sub`, an expiry in `exp`, and a signing key ID in the
 JWT header. [OIDC entitlement reference](oidc-claims.md)
 
-The following server-side JavaScript maps one test assessment to three
-separate claims. In an issuer hook, get the IDs and deadlines from your
-authorization store. Return only the claim assigned to the current principal
-and let the issuer sign the corresponding access token.
+The following server-side JavaScript builds role-specific claim payloads for a
+test assessment. In an issuer hook, get the IDs and deadlines from your
+authorization store, select the payload for the authenticated principal, and
+let the issuer sign only that principal's access token. Do not give a
+participant token the reviewer or projection grants. A runnable host example
+is in [integration-example.md](integration-example.md).
 
 ```js
 export function assessmentClaims(collectionId, assignmentRef, recordingDeadline, retentionDeadline) {
@@ -66,6 +68,10 @@ export function assessmentClaims(collectionId, assignmentRef, recordingDeadline,
 }
 ```
 
+The function returns a map for illustration; the issuer hook must select one
+entry, for example `assessmentClaims(...).participant`, before adding its
+`ext.proctoring` value to the access token.
+
 Use Unix epoch seconds. For a disposable evaluation, set the recording
 deadline to an hour after setup and retention to eight days after that
 deadline. The toolkit requires the upload deadline to be exactly seven days
@@ -80,7 +86,7 @@ It reads a normalized eligibility projection that your trusted platform
 adapter maintains. Its private API supports the consent hook by preparing a
 participant grant. Hydra must still sign the resulting access token.
 
-## 2. Launch and admit the participant
+## Launch and admit the participant
 
 Link to `proctoring://launch` from your assessment page. If an access token
 can contain several active participant grants, select the one for the current
@@ -89,6 +95,12 @@ assignment with
 selects a signed grant. The desktop authenticates through the system browser
 and the server verifies the access token and eligibility grant during
 admission.
+
+Register the desktop as a public native OIDC client using Authorization Code
+with PKCE S256, `openid`, no token endpoint client authentication, and the
+exact redirect URI `proctoring://oauth/callback`. The desktop reads the
+provider's discovery document and opens the system browser; see the
+[desktop connection settings](../desktop/README.md#connect-to-your-deployment).
 
 The desktop calls `POST /v1/sessions/admit` with the participant access token,
 the entitlement ID, and a durable UUID `idempotency_key`. A custom client
@@ -105,7 +117,7 @@ to an existing session's authorization, use the revocation endpoint with a
 trusted `session:revoke` grant. For future admissions, issue an updated claim
 through fresh authorization.
 
-## 3. Project session state into your platform
+## Project session state into your platform
 
 Poll `GET /v1/changes` with a collection UUID and a backend access token
 with `projection:read` for that collection. Start at cursor `0`. Pass
@@ -125,7 +137,7 @@ next request.
   optional and requires an authenticated handshake. Resume with the same
   durable cursor after disconnects or duplicate delivery.
 
-## 4. Attach review to your application
+## Attach review to your application
 
 Use a reviewer token for playback, coverage, and human annotations. The API
 issues short-lived storage URLs after verifying the recording is submitted,
