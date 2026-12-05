@@ -52,6 +52,9 @@ jobs:
     needs: [validate, release-installers]
     if: ${{ !cancelled() && needs.validate.result == 'success' && needs.release-installers.result == 'success' }}
     runs-on: ubuntu-latest
+    env:
+      # Use the same bundled Whisper bindings as the Linux CI and worker image.
+      WHISPER_DONT_GENERATE_BINDINGS: "1"
     permissions:
       contents: write
       packages: write
@@ -225,6 +228,7 @@ jobs:
         env:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
           SOURCE_SHA: ${{ github.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           python3 scripts/verify_ci_installers.py "$INSTALLERS_DIR" \
             --identity release --source-sha "$SOURCE_SHA" \
@@ -238,12 +242,14 @@ jobs:
           dist = Path("dist")
           inventory = Path(os.environ["RUNNER_TEMP"]) / "release-installers.json"
           packages = json.loads(inventory.read_text())["installers"]
+          version = os.environ["VERSION"]
           for package in packages:
               artifact = package["artifact"]
               folder = root / artifact
               metadata_path = folder / "build.json"
               metadata = json.loads(metadata_path.read_text())
-              filename = f"{artifact}-{package['file']}"
+              suffix = Path(package["file"]).suffix
+              filename = f"{artifact}-{version}{suffix}"
               shutil.copyfile(folder / package["file"], dist / filename)
               shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
               package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"])
