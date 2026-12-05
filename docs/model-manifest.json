@@ -124,7 +124,7 @@
       "purpose": "source checkpoint used to export the speech-overlap ONNX model; not a runtime artifact",
       "runtime": { "name": "PyTorch exporter", "version": null, "execution": "build-only; source toolchain not pinned in this repository" },
       "source": { "kind": "legacy-registry-pin", "reference": "pyannote/segmentation-3.0 checkpoint listed in the legacy registry; origin authorization must be verified" },
-      "provenance": { "source_revision": "not-established: legacy registry does not pin source revision", "export_recipe": "see docs/model-provenance.md; export is not yet reproduced", "evidence": "checkpoint, config, and license SHA-256 pins transcribed from the legacy registry" },
+      "provenance": { "source_revision": "not-established: legacy registry does not pin source revision", "export_recipe": "see docs/reference/analysis-capabilities.md; export is not yet reproduced", "evidence": "checkpoint, config, and license SHA-256 pins transcribed from the legacy registry" },
       "license": { "identifier": null, "evidence_artifact": "LICENSE", "review_status": "not-reviewed" },
       "redistribution": { "status": "not-reviewed", "bundled": false, "reason": "Gated source-checkpoint access and derivative model rights require explicit review." },
       "compatibility": { "intended_targets": [], "validated_targets": [], "qualification": "not-applicable-source-only" },

@@ -150,7 +150,7 @@ impl OnnxSpeechOverlapBackend {
             .ok_or_else(|| "PROCTORING_ONNXRUNTIME_LIBRARY is not configured".to_owned())?;
         // This creates a native ORT session and reads its graph metadata. We do
         // not infer semantics from tensor names or dimensions: the export
-        // recipe and contract are explicitly unverified in docs/model-provenance.md.
+        // recipe and contract are explicitly unverified in docs/reference/analysis-capabilities.md.
         let environment = ort::init_from(ort_path)
             .map_err(|_| "ONNX Runtime native library could not be loaded".to_owned())?
             .build()

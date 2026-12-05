@@ -1,0 +1,122 @@
+# Deploy the server with Helm
+
+Use this task to install the Proctoring API into a Kubernetes namespace with
+PostgreSQL, object storage, OIDC, and LiveKit configured. The commands pin the
+published server chart to `0.1.4`. The chart pins the API image by digest.
+
+## Before you start
+
+You need Helm 3, `kubectl`, an HTTPS ingress controller and certificate, a
+PostgreSQL database, a private S3-compatible bucket, an OIDC issuer, and a
+LiveKit deployment. Confirm the active cluster before creating resources:
+
+```sh
+kubectl config current-context
+```
+
+The desktop and reviewer browser connect directly to signed object URLs. Use an
+HTTPS object endpoint reachable from both clients and the API. Configure the
+bucket CORS policy for the reviewer origin, and allow `GET`, `HEAD`, and byte ranges. The API requires LiveKit settings at startup even when a workflow does
+not use live viewing. `LIVEKIT_API_SECRET` must be at least 32 bytes.
+
+## Create database roles
+
+On a fresh database, connect as a database administrator and create separate
+migration and runtime logins. Set distinct passwords interactively with
+`\password` so credentials do not enter shell history:
+
+Run the [database-role script](../../examples/docs/database-roles.psql) in
+`psql` as the database administrator. It prompts for both passwords.
+
+<<< ../../examples/docs/database-roles.psql{sql}
+
+If your managed PostgreSQL service creates roles and databases separately, use
+its equivalent commands. The chart migration Job uses the DDL-capable login.
+The API uses the restricted runtime login.
+
+## Prepare secrets and values
+
+Generate the credential pepper and worker shared secret, then save the values
+in a private directory outside the checkout. Keep the pepper stable across
+releases and include it in your recovery plan. The API requires
+`ANALYSIS_WORKER_SECRET` even when the optional analysis worker is disabled.
+
+```sh
+umask 077
+openssl rand -hex 32
+openssl rand -hex 32
+```
+
+Create `server.env` with these keys and your deployment's values:
+
+```dotenv
+DATABASE_URL=postgresql://proctoring_runtime:URL_ENCODED_PASSWORD@db.example.com:5432/proctoring?sslmode=verify-full
+SESSION_CREDENTIAL_PEPPER=REPLACE_WITH_FIRST_GENERATED_VALUE
+ANALYSIS_WORKER_SECRET=REPLACE_WITH_SECOND_GENERATED_VALUE
+S3_ENDPOINT=https://objects.example.com
+S3_REGION=us-east-1
+S3_ACCESS_KEY_ID=REPLACE_WITH_BUCKET_KEY_ID
+S3_SECRET_ACCESS_KEY=REPLACE_WITH_BUCKET_SECRET
+S3_BUCKET=proctoring-evidence
+LIVEKIT_URL=wss://live.example.com
+LIVEKIT_API_KEY=REPLACE_WITH_LIVEKIT_KEY
+LIVEKIT_API_SECRET=REPLACE_WITH_LIVEKIT_SECRET
+```
+
+Create `migration.env` with only the migration connection:
+
+```dotenv
+DATABASE_URL=postgresql://proctoring_migrator:URL_ENCODED_PASSWORD@db.example.com:5432/proctoring?sslmode=verify-full
+```
+
+Copy [the Helm values starter](../../examples/docs/helm-values.yaml) to a
+private working directory. Set the actual OIDC issuer, audience, JWKS URL,
+ingress hostname, ingress class, and TLS Secret name. The desktop OIDC client
+must use Authorization Code with PKCE. Set the claim path to match the
+provider. The default is `ext.proctoring`.
+
+Create the namespace and provision the TLS Secret referenced in your values.
+Use your certificate controller or run these commands with your certificate
+and key files.
+
+```sh
+kubectl create namespace proctoring
+kubectl -n proctoring create secret tls proctoring-ingress-tls \
+  --cert=/secure/path/fullchain.pem --key=/secure/path/privkey.pem
+```
+
+The deploy helper applies the runtime and migration Secrets from the private
+env files.
+
+## Install and verify
+
+From the repository root, run the deploy and verification helpers. Set
+`KUBE_CONTEXT` to the intended context, `VALUES_FILE` to your edited values,
+`SERVER_ENV_FILE` and `MIGRATION_ENV_FILE` to the private files, and
+`API_ORIGIN` to the HTTPS ingress origin:
+
+```sh
+KUBE_CONTEXT=production \
+VALUES_FILE=/secure/path/proctoring-values.yaml \
+SERVER_ENV_FILE=/secure/path/server.env \
+MIGRATION_ENV_FILE=/secure/path/migration.env \
+examples/docs/deploy
+
+KUBE_CONTEXT=production API_ORIGIN=https://proctoring.example.com examples/docs/verify
+```
+
+The deploy helper installs chart `0.1.4` from GHCR and waits for the API and
+migration hook. It does not create or change the database, bucket, identity
+provider, or LiveKit resources. Authenticate Helm and configure Kubernetes
+image-pull credentials first if GHCR access is private. Review the
+[release manifest](../reference/downloads.md) for the published chart and image digests.
+The helper creates Secrets named `proctoring-server-secrets` and
+`proctoring-migration-secrets`, matching the starter values. If your values use
+other names, set `SERVER_SECRET_NAME` and `MIGRATION_SECRET_NAME` when running
+the helper. It passes those names to both Kubernetes and Helm.
+
+`/healthz` confirms the process is alive. `/readyz` confirms PostgreSQL
+connectivity. Then follow the [host integration](../integrate/connect-identity-provider.md)
+and [desktop setup](../record/install-desktop.md) tasks to submit and review a synthetic
+recording. For network paths, metrics, upgrades, and recovery, see
+[Operate and recover](operate-and-recover.md).

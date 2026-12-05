@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+namespace="${NAMESPACE:-proctoring}"
+release="${RELEASE_NAME:-proctoring}"
+api_origin="${API_ORIGIN:?Set API_ORIGIN to the deployed HTTPS API origin}"
+kube_context="${KUBE_CONTEXT:-$(kubectl config current-context)}"
+
+case "$api_origin" in
+  https://*) ;;
+  *) echo "API_ORIGIN must use HTTPS" >&2; exit 2 ;;
+esac
+
+kubectl --context "$kube_context" -n "$namespace" rollout status \
+  "deployment/$release" --timeout=2m
+curl --fail-with-body --silent --show-error "$api_origin/healthz"
+curl --fail-with-body --silent --show-error "$api_origin/readyz"

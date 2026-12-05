@@ -31,6 +31,17 @@ jobs:
       - run: npm run check:release --prefix docs
         env:
           GH_TOKEN: ${{ github.token }}
+      - uses: azure/setup-helm@v4.3.0
+      - name: Validate deployment examples
+        run: |
+          bash -n examples/docs/deploy
+          bash -n examples/docs/verify
+          helm lint deploy/chart -f examples/docs/helm-values.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the host and SDK examples in a clean workspace
+        run: bash examples/docs/integrate/smoke.sh
       - run: npm run build --prefix docs
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request'
@@ -99,6 +110,6 @@ jobs:
         env:
           SITE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
-          for route in '' start.html releases.html reference.html generated/openapi.yaml; do
+          for route in '' start/first-session.html reference/downloads.html reference/api.html generated/openapi.yaml images/submission-receipt.png; do
             curl --fail --silent --show-error --retry 4 --retry-all-errors "${SITE_URL%/}/$route" >/dev/null
           done

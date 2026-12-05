@@ -21,7 +21,7 @@ VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 TREE_PATHS = (
     "LICENSE",
-    "docs/fmp4-v1.md",
+    "docs/reference/evidence-and-media.md",
     "desktop/src-tauri",
     "desktop/native",
     "desktop/src",
@@ -200,38 +200,13 @@ def package_desktop_toolkit(
 
         readme = f"""# Proctoring Desktop Toolkit {version}
 
-This source-only, immutable bundle contains the Tauri application engine,
-participant UI, native macOS/Windows/Linux capture backends, and the exact
-Rust crates those components use. It preserves the repository-relative paths
-used by Cargo, Swift Package Manager, and the Tauri build. Verify this archive
-against the release `SHA256SUMS` and verify every extracted file using
-`desktop-toolkit.json` before building.
+This source bundle is built from commit `{source_commit}`. Verify the archive
+against the release checksums, extract it, and run
+`python3 scripts/verify_desktop_toolkit.py .` from the extracted root.
 
-## Build in a branded wrapper
-
-Extract the archive into a dedicated build workspace. Verify the downloaded
-archive checksum from the release `SHA256SUMS`, then run
-`python3 scripts/verify_desktop_toolkit.py .` from the extracted root. Do not
-copy these source files into the host application repository. The host wrapper may provide its
-own Tauri config overlay for product name, application identifier, icons, and
-window branding, and set the OIDC/API build values from its trusted build
-environment. Then run the versioned toolkit build from the `desktop`
-directory:
-
-```sh
-npm ci
-npm run build:tauri -- staging --config /absolute/path/to/host-branding.json
-```
-
-Use `stable` to build for the stable update channel. Signed builds require the
-matching `PROCTORING_UPDATER_PUBLIC_KEY`, `TAURI_SIGNING_PRIVATE_KEY`, channel
-endpoint template, and host OIDC/API values documented in the toolkit desktop
-README. Keep those secrets in the host build system. Run on the target OS; this
-source bundle is not a cross-platform installer.
-
-The archive version and the Tauri/npm application versions are `{version}`.
-The source commit is `{source_commit}`. Third-party and model licensing remain
-subject to the source files' notices and the toolkit model provenance policy.
+- [Build an organizer-configured installer](https://beloai.github.io/proctoring/record/build-desktop.html)
+- [Downloads and compatibility](https://beloai.github.io/proctoring/reference/downloads.html)
+- [Evidence and media formats](docs/reference/evidence-and-media.md)
 """
         (bundle / "README.md").write_text(readme, encoding="utf-8")
 

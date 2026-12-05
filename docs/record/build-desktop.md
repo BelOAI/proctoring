@@ -1,0 +1,44 @@
+# Build an installer for your deployment
+
+Build from the source revision paired with your API release on the target operating system. Start with [the versioned desktop source bundle](../reference/downloads.md) or check out its source tag. Install Node.js 22, Rust 1.90 or later, and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/).
+
+## Configure the build
+
+1. [Register the native OIDC client](../integrate/connect-identity-provider.md). Use a public client with PKCE and the redirect URI `proctoring://oauth/callback`.
+2. Provide the following values through the build environment. The installed application uses these values to connect to your deployment.
+
+   | Variable | Value |
+   | --- | --- |
+   | `PROCTORING_OIDC_ISSUER` | The URL in the access token's `iss` claim. |
+   | `PROCTORING_OIDC_CLIENT_ID` | The public native client ID. |
+   | `PROCTORING_API_BASE` | The HTTPS API URL including `/v1`. |
+   | `PROCTORING_OIDC_AUDIENCE` | Optional audience parameter for the authorization request. Configure the same audience in the API. |
+   | `OIDC_PROCTORING_CLAIM_PATH` | Optional claim path. Match the server setting. The default is `ext.proctoring`. |
+
+3. Install the build dependencies for your operating system.
+
+   - On Linux, install GTK 3, WebKitGTK 4.1, PipeWire, D-Bus, ALSA, FFmpeg development libraries, and Clang and libclang. The running app needs a graphical desktop and a Secret Service keyring.
+   - On macOS, install Xcode command-line tools and run `rustup component add llvm-tools`.
+   - On Windows, use the Rust MSVC toolchain and install WebView2.
+
+4. From the repository or source bundle, open `desktop/` and run `npm ci`. Run the Tauri build for the intended package, for example a Debian package for Ubuntu.
+
+   ```sh
+   npm run tauri build -- --bundles deb \
+     --config src-tauri/tauri.release-unsigned.conf.json
+   ```
+
+   Use `dmg` for macOS or `nsis` for Windows. For PowerShell, enter the command on one line. This configuration produces an unsigned evaluation installer.
+
+5. Open the bundle path printed by Tauri. On a clean test device, [install the desktop app](install-desktop.md) and open **Session**. Verify **Continue in browser** opens your issuer and returns to an assigned test session.
+
+## Build a signed update channel
+
+Configure `PROCTORING_UPDATE_ENDPOINT_TEMPLATE` with an HTTPS endpoint containing `{channel}`, `{{target}}`, `{{arch}}`, and `{{current_version}}`. Set `PROCTORING_UPDATER_PUBLIC_KEY` and put `TAURI_SIGNING_PRIVATE_KEY` in the trusted build environment. Provide the private key password there if required by your key.
+
+Run `npm run build:tauri -- staging` to produce the staging update artifacts. Use `stable` for the stable channel. Complete the operating system's code-signing and notarization process separately. Install the build on a test device and verify **Check for updates** reaches the intended channel.
+
+If you package a branded wrapper, pass its Tauri config overlay using
+`npm run build:tauri -- staging --config HOST_BRANDING_JSON`. Replace
+`HOST_BRANDING_JSON` with the overlay's absolute path. The build applies the
+channel's updater settings after the branding overlay.

@@ -76,7 +76,7 @@ recording, including explicit unavailable/failed states outside calibration.
 Without an externally configured, digest-pinned helper and model it records
 unavailable results and never emits gaze coordinates. The helper/model and
 gaze accuracy are not approved or qualified. See
-the [native gaze runtime contract](../../../docs/analysis-results.md#native-gaze-runtime)
+the [native gaze runtime contract](https://beloai.github.io/proctoring/reference/analysis-capabilities.html)
 for the helper
 protocol and configuration. LiveKit Rust compilation and publish/subscribe
 behavior still need macOS CI and device qualification evidence.

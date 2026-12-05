@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+namespace="${NAMESPACE:-proctoring}"
+release="${RELEASE_NAME:-proctoring}"
+chart_version="${CHART_VERSION:-0.1.4}"
+server_secret_name="${SERVER_SECRET_NAME:-proctoring-server-secrets}"
+migration_secret_name="${MIGRATION_SECRET_NAME:-proctoring-migration-secrets}"
+values_file="${VALUES_FILE:-$repo_root/examples/docs/helm-values.yaml}"
+server_env_file="${SERVER_ENV_FILE:?Set SERVER_ENV_FILE to a private server.env file}"
+migration_env_file="${MIGRATION_ENV_FILE:?Set MIGRATION_ENV_FILE to a private migration.env file}"
+kube_context="${KUBE_CONTEXT:-$(kubectl config current-context)}"
+
+for command in kubectl helm; do
+  command -v "$command" >/dev/null || { echo "Missing required command: $command" >&2; exit 1; }
+done
+for file in "$values_file" "$server_env_file" "$migration_env_file"; do
+  [[ -r "$file" ]] || { echo "Cannot read required file: $file" >&2; exit 1; }
+done
+
+for key in DATABASE_URL SESSION_CREDENTIAL_PEPPER ANALYSIS_WORKER_SECRET \
+  S3_ENDPOINT S3_REGION S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY S3_BUCKET \
+  LIVEKIT_URL LIVEKIT_API_KEY LIVEKIT_API_SECRET; do
+  if ! grep -Eq "^${key}=.+" "$server_env_file"; then
+    echo "Missing or empty ${key} in server env file" >&2
+    exit 1
+  fi
+done
+grep -Eq '^DATABASE_URL=.+' "$migration_env_file" || {
+  echo "Missing or empty DATABASE_URL in migration env file" >&2
+  exit 1
+}
+if ! grep -Eq '^ANALYSIS_WORKER_SECRET=.{32,}$' "$server_env_file"; then
+  echo "ANALYSIS_WORKER_SECRET must be at least 32 bytes in server env file" >&2
+  exit 1
+fi
+if ! grep -Eq '^SESSION_CREDENTIAL_PEPPER=.{32,}$' "$server_env_file"; then
+  echo "SESSION_CREDENTIAL_PEPPER must be at least 32 bytes in server env file" >&2
+  exit 1
+fi
+if ! grep -Eq '^LIVEKIT_API_SECRET=.{32,}$' "$server_env_file"; then
+  echo "LIVEKIT_API_SECRET must be at least 32 bytes in server env file" >&2
+  exit 1
+fi
+
+echo "Deploying ${release} chart ${chart_version} to namespace ${namespace} using context ${kube_context}"
+kubectl --context "$kube_context" create namespace "$namespace" \
+  --dry-run=client -o yaml | kubectl --context "$kube_context" apply -f -
+kubectl --context "$kube_context" -n "$namespace" create secret generic "$server_secret_name" \
+  --from-env-file="$server_env_file" --dry-run=client -o yaml | \
+  kubectl --context "$kube_context" -n "$namespace" apply -f -
+kubectl --context "$kube_context" -n "$namespace" create secret generic "$migration_secret_name" \
+  --from-env-file="$migration_env_file" --dry-run=client -o yaml | \
+  kubectl --context "$kube_context" -n "$namespace" apply -f -
+
+helm upgrade --install "$release" oci://ghcr.io/beloai/charts/proctoring \
+  --version "$chart_version" --namespace "$namespace" --kube-context "$kube_context" \
+  --values "$values_file" \
+  --set-string "existingSecret=$server_secret_name" \
+  --set-string "migrations.existingSecret=$migration_secret_name" \
+  --wait --timeout 10m
+kubectl --context "$kube_context" -n "$namespace" rollout status \
+  "deployment/$release" --timeout=2m
