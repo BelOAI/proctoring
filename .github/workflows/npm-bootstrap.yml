@@ -7,7 +7,6 @@ on:
         description: First SDK version to publish before its Git tag
         required: true
         type: string
-        default: 0.1.0
 
 permissions:
   contents: read
@@ -45,12 +44,12 @@ jobs:
             exit 1
           }
 
-      - name: Require the first immutable version
+      - name: Validate the planned release version
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          [[ "$VERSION" == 0.1.0 ]] || {
-            echo "This bootstrap is only for the first v0.1.0 packages" >&2
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Use the planned release version in X.Y.Z form" >&2
             exit 1
           }
 
@@ -129,7 +128,9 @@ jobs:
           for package in proctoring-sdk proctoring-review; do
             name="@${owner}/${package}"
             archive="${owner}-${package}-${VERSION}.tgz"
-            visibility="$(gh api "orgs/${owner}/packages/npm/%40${owner}%2F${package}" --jq '.visibility')"
+            if ! visibility="$(gh api "orgs/${owner}/packages/npm/${package}" --jq '.visibility' 2>/dev/null)"; then
+              visibility="$(gh api "orgs/${owner}/packages/npm/%40${owner}%2F${package}" --jq '.visibility')"
+            fi
             if [[ "$visibility" != public ]]; then
               echo "$name is $visibility. Set package visibility to Public and rerun this workflow." >&2
               exit 1
