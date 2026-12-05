@@ -177,7 +177,7 @@ jobs:
           mkdir -p "$bundle_check"
           tar -xzf "dist/proctoring-rust-libraries-$VERSION.tar.gz" -C "$bundle_check"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            cargo test --offline --manifest-path \
+            cargo test --manifest-path \
               "$bundle_check/proctoring-rust-libraries/Cargo.toml"
           python scripts/package-desktop-toolkit.py \
             "$VERSION" "$GITHUB_SHA" dist

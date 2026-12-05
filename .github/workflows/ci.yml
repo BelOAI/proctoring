@@ -300,7 +300,7 @@ jobs:
           trap 'rm -rf "$bundle_dir"' EXIT
           python3 scripts/package-rust-libraries.py "$version" "$GITHUB_SHA" "$bundle_dir"
           tar -xzf "$bundle_dir/proctoring-rust-libraries-$version.tar.gz" -C "$bundle_dir"
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --offline --manifest-path "$bundle_dir/proctoring-rust-libraries/Cargo.toml"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --manifest-path "$bundle_dir/proctoring-rust-libraries/Cargo.toml"
       - name: Verify PostgreSQL migrations and operational schema
         run: cargo test --locked -p proctoring-server --test migration_acceptance -- --exact migrations_apply_and_preserve_operational_invariants
   platform-entitlements:
