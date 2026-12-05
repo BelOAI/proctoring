@@ -172,8 +172,8 @@ jobs:
               - { name: http, port: 9090, targetPort: http }
           YAML
           kubectl apply -f "$RUNNER_TEMP/chart-smoke-dependencies.yaml"
-          kubectl wait --namespace proctoring-dependencies \
-            --for=condition=ready pod -l app=proctoring-postgres --timeout=180s
+          kubectl rollout status --namespace proctoring-dependencies \
+            statefulset/proctoring-postgres --timeout=180s
           kubectl wait --namespace proctoring-dependencies \
             --for=condition=available deployment/proctoring-s3 --timeout=180s
 
