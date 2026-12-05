@@ -83,6 +83,13 @@ GitHub documents this as a one-way change: a public package cannot later be
 made private. Later versions publish through `GITHUB_TOKEN` with
 `packages: write`.
 
+If npm publication fails before the chart or images are pushed, the bootstrap
+workflow can publish the SDKs for the existing tag. Dispatch it from `main`
+with the tag's version and exact `source_sha`. It requires successful main
+push CI for that commit and verifies the registry downloads. Retry the failed
+release job on the original tag. It compares the registry checksums with the
+tarballs rebuilt from that tag before continuing.
+
 ## Rollback boundary
 
 A failed release workflow does not roll back already published immutable

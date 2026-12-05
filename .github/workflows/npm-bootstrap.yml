@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: First SDK version to publish before its Git tag
+        description: Toolkit SDK version to publish
         required: true
+        type: string
+      source_sha:
+        description: Qualified source commit on main (defaults to the dispatched main revision)
+        required: false
         type: string
 
 permissions:
+  actions: read
   contents: read
-  checks: read
   packages: write
 
 concurrency:
@@ -21,28 +25,40 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://npm.pkg.github.com
-          scope: '@beloai'
-
-      - name: Require the same SHA to pass proctoring-ci
+      - name: Require a successful main push CI run for this source
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
-            --jq '[.check_runs[] | select(.name == "proctoring-ci" and .status == "completed")][-1].conclusion // empty')"
-          [[ "$conclusion" == success ]] || {
-            echo "proctoring-ci has not passed for ${GITHUB_SHA}" >&2
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          repository_api="repos/${GITHUB_REPOSITORY}"
+          comparison="$(gh api "$repository_api/compare/$SOURCE_SHA...main" --jq '.status')"
+          [[ "$comparison" == identical || "$comparison" == ahead ]]
+          run_id="$(gh api "$repository_api/actions/workflows/ci.yml/runs?branch=main&head_sha=$SOURCE_SHA&status=success&event=push&per_page=100" \
+            --jq '.workflow_runs[0].id // empty')"
+          [[ -n "$run_id" ]] || {
+            echo "Main push CI has not passed for $SOURCE_SHA" >&2
             exit 1
           }
+          passed="$(gh api "$repository_api/actions/runs/$run_id/jobs?filter=latest&per_page=100" \
+            --jq 'any(.jobs[]; .name == "proctoring-ci" and .conclusion == "success")')"
+          [[ "$passed" == true ]] || {
+            echo "proctoring-ci has not passed for $SOURCE_SHA in run $run_id" >&2
+            exit 1
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@beloai'
 
       - name: Validate the planned release version
         env:
@@ -104,7 +120,7 @@ jobs:
                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
               })
           report = {
-              "source_sha": os.environ["GITHUB_SHA"],
+              "source_sha": os.environ["SOURCE_SHA"],
               "version": os.environ["VERSION"],
               "qualification_scope": "virtualized-ci-only",
               "packages": packages,
@@ -150,7 +166,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: proctoring-npm-bootstrap-${{ github.sha }}
+          name: proctoring-npm-bootstrap-${{ env.SOURCE_SHA }}
           path: ${{ runner.temp }}/proctoring-npm-bootstrap-report/*
           if-no-files-found: error
           retention-days: 90

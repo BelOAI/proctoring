@@ -198,7 +198,7 @@ jobs:
         run: |
           set -euo pipefail
           for package in proctoring-sdk proctoring-review; do
-            archive="dist/beloai-${package}-${VERSION}.tgz"
+            archive="$GITHUB_WORKSPACE/dist/beloai-${package}-${VERSION}.tgz"
             name="@beloai/${package}"
             if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
               npm publish "$archive" --registry=https://npm.pkg.github.com
