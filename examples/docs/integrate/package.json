@@ -1,0 +1,25 @@
+{
+  "name": "proctoring-host-review-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && tsc --noEmit false --outDir .server-build",
+    "typecheck": "tsc --noEmit",
+    "start": "node server.mjs",
+    "smoke": "npm run typecheck && npm run build && node smoke.mjs"
+  },
+  "dependencies": {
+    "@beloai/proctoring-review": "https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai-proctoring-review-0.1.4.tgz",
+    "@beloai/proctoring-sdk": "https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai-proctoring-sdk-0.1.4.tgz",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.28",
+    "@types/react-dom": "18.3.7",
+    "@types/node": "22.15.30",
+    "@vitejs/plugin-react": "4.7.0",
+    "typescript": "5.8.3",
+    "vite": "6.4.6"
+  }
+}

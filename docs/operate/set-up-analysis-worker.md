@@ -1,0 +1,83 @@
+# Set up the analysis worker
+
+The optional queue worker processes eligible post-session analysis jobs. It
+uses a server-issued, task-scoped credential and writes results through the
+server API. It does not connect directly to PostgreSQL or object storage.
+
+## Prepare the shared secret
+
+The API and worker must receive the same `ANALYSIS_WORKER_SECRET`, at least 32
+bytes long. The API needs this secret even while the worker is disabled. If it
+was already configured during [server deployment](deploy-with-helm.md), reuse
+it. Do not rotate it independently on only one side.
+
+Create a worker Secret env file outside the checkout:
+
+```dotenv
+ANALYSIS_WORKER_SECRET=REUSE_THE_SERVER_VALUE
+PROCTORING_API_BASE=https://proctoring.example.com
+```
+
+`PROCTORING_API_BASE` is the trusted HTTPS API origin without `/v1`. Use an
+internal HTTPS Service origin when available. Keep this Secret separate from
+the database and migration Secrets.
+
+```sh
+kubectl -n proctoring create secret generic proctoring-analysis-worker-secrets \
+  --from-env-file=/secure/path/analysis-worker.env
+```
+
+## Enable queue processing
+
+Set the following in the Helm values file:
+
+```yaml
+analysisWorker:
+  enabled: true
+  replicaCount: 1
+  concurrency: 1
+  existingSecret: proctoring-analysis-worker-secrets
+  state:
+    size: 5Gi
+```
+
+Keep concurrency at one. The chart rejects other values. Each replica needs
+its own persistent SQLite WAL state volume. Do not share that volume between
+replicas. `PROCTORING_API_BASE` and `ANALYSIS_WORKER_SECRET` are required in
+the worker Secret. Apply the values change with the same pinned chart version
+and confirm the StatefulSet pod becomes Ready:
+
+```sh
+helm upgrade --install proctoring oci://ghcr.io/beloai/charts/proctoring \
+  --version 0.1.4 --namespace proctoring --values /secure/path/proctoring-values.yaml \
+  --wait --timeout 10m
+kubectl -n proctoring rollout status statefulset/proctoring-analysis-worker --timeout=5m
+```
+
+## Configure approved models
+
+The worker does not download or bundle model weights. Keep the worker disabled
+until the selected model and inference runtime are available and approved for
+your deployment. Configure model bytes through a read-only PVC, then pin the
+model ID and SHA-256 in the values file. For Whisper transcription:
+
+```yaml
+analysisWorker:
+  models:
+    existingClaim: approved-analysis-models
+    mountPath: /models
+    whisper:
+      enabled: true
+      fileName: approved-whisper.bin
+      id: host-approved-model-id
+      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+Replace every sample with the host-approved artifact name, identifier, and
+exact digest from the deployment's [model manifest](../model-manifest.json)
+and [provenance record](../reference/analysis-capabilities.md). The chart verifies required
+fields and digest syntax, while the runtime verifies model bytes. The
+speech-overlap adapter currently reports unavailable. Loading a pinned file
+does not imply model inference or validated detector accuracy. See
+[analysis results](../reference/analysis-capabilities.md) for the worker's processing and
+result contracts.

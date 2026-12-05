@@ -2,50 +2,50 @@
 layout: home
 hero:
   name: Proctoring Toolkit
-  text: Record and review supervised sessions
-  tagline: Deploy the API, connect your identity provider, and review submitted evidence in your own platform.
+  text: Run a supervised session
+  tagline: Deploy the API, connect your assessment platform, and record and review evidence.
   actions:
     - theme: brand
-      text: Get started
-      link: /start
+      text: Run your first session
+      link: /start/first-session
     - theme: alt
-      text: View downloads
-      link: /releases
+      text: Download the toolkit
+      link: /reference/downloads
 ---
 
-## Find your guide
+## Choose a task
 
 <div class="role-links">
-  <section>
+<section>
 
-[Deploy and operate](deploying.md)
+[Deploy the API with Helm](operate/deploy-with-helm.md)
 
-Install the API with Helm and verify its dependencies.
+Install the server and verify readiness.
 
-  </section>
-  <section>
+</section>
+<section>
 
-[Integrate your platform](platform-integration.md)
+[Connect your identity provider](integrate/connect-identity-provider.md)
 
-Issue scoped access and connect your assessment workflow.
+Configure sign-in and issue grants for each role.
 
-  </section>
-  <section>
+</section>
+<section>
 
-[Record a session](desktop.md)
+[Record and submit a session](record/record-and-submit.md)
 
-Install, sign in, record, and confirm submission.
+Choose capture sources, send evidence, and confirm submission.
 
-  </section>
-  <section>
+</section>
+<section>
 
-[Review evidence](review.md)
+[Review a recording](record/review-recording.md)
 
-Play back validated media and add review notes.
+Play back validated media and add an annotation.
 
-  </section>
+</section>
 </div>
 
-## Try the complete workflow
+## Who owns each part of a session
 
-Use the [disposable Hydra example](examples/index.md) to sign in, submit synthetic evidence, and verify playback.
+Your assessment platform manages identity, consent, eligibility, review assignments, and decisions. The toolkit records and transfers evidence, verifies storage and media, and serves evidence to authorized reviewers.

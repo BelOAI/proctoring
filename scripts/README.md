@@ -29,7 +29,7 @@ checksum confirmation separately from API control latency. The default run
 does not measure capture coverage, full archive throughput, database failover,
 or live-media latency. The report marks these omissions and never marks a
 capacity gate qualified. Use the full
-qualification procedure in [`../docs/qualification.md`](../docs/qualification.md)
+qualification procedure in [`https://beloai.github.io/proctoring/reference/verification.html`](https://beloai.github.io/proctoring/reference/verification.html)
 and independently reconcile server metrics and durable event cursors.
 
 ## Run against a disposable local server

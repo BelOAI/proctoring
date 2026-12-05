@@ -196,7 +196,7 @@ class Bench:
             SELECT json_build_object(
               'observedAt', clock_timestamp(),
               'session', (SELECT json_build_object('id', id, 'status', status,
-                             'hostReference', host_reference) FROM sessions WHERE id = '{session}'),
+                             'hostReference', host_reference, 'collectionId', collection_id) FROM sessions WHERE id = '{session}'),
               'objects', COALESCE((SELECT json_agg(json_build_object(
                 'id', object_id, 'source', source_id, 'sha256', sha256, 'size', size_bytes,
                 'verifiedAt', verified_at, 'mediaStatus', media_validation_status) ORDER BY source_id, segment_index)

@@ -24,3 +24,6 @@ __pycache__/
 /docs/.vitepress/cache/
 /docs/public/generated/
 /docs/.vitepress/release.generated.md
+/docs/.vitepress/sdk-install.generated.md
+/docs/.vitepress/python-install.generated.md
+/examples/docs/integrate/.server-build/

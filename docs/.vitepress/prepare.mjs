@@ -52,3 +52,9 @@ writeFileSync(new URL('./release.generated.md', import.meta.url), [
   `| Verification | ${asset('SHA256SUMS')} · ${asset('build-manifest.json', 'Build manifest')} · ${asset('compatibility.json', 'Compatibility manifest')} |`,
   '',
 ].join('\n'))
+
+const [typescript, react, python] = packages.map(({ file }) => downloadUrl(file))
+writeFileSync(new URL('./sdk-install.generated.md', import.meta.url),
+  ['```sh', 'npm install \\', `  ${typescript} \\`, `  ${react}`, '```', ''].join('\n'))
+writeFileSync(new URL('./python-install.generated.md', import.meta.url),
+  ['```sh', 'python -m pip install \\', `  ${python}`, '```', ''].join('\n'))

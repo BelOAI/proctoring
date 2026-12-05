@@ -272,6 +272,13 @@ suite("installed desktop with Hydra and the Kind demo API", function () {
         qualification: "virtual-source", locale, admission: online.session, beforeStop: onlineBeforeStop,
         stop: onlineStop, ...during,
       }, null, 2));
+      const reviewResult = JSON.parse(execFileSync("node", [
+        "../scripts/demo-bench/reviewer-browser.mjs", offlineId,
+        after.server.session.collectionId, onlineId, report,
+      ], { encoding: "utf8", timeout: 120_000, env: process.env }));
+      assert.equal(reviewResult.result, "pass");
+      assert.equal(reviewResult.out_of_scope_session_status, 403);
+      assert.equal(reviewResult.wrong_collection_status, 403);
     } catch (error) {
       await screenshot("failed").catch(() => {});
       throw error;

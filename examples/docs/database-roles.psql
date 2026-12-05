@@ -1,0 +1,17 @@
+\set ON_ERROR_STOP on
+
+CREATE ROLE proctoring_migrator LOGIN;
+CREATE ROLE proctoring_runtime LOGIN;
+\password proctoring_migrator
+\password proctoring_runtime
+CREATE DATABASE proctoring;
+REVOKE CONNECT ON DATABASE proctoring FROM PUBLIC;
+GRANT CONNECT ON DATABASE proctoring TO proctoring_migrator, proctoring_runtime;
+\connect proctoring
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA public TO proctoring_migrator;
+GRANT USAGE ON SCHEMA public TO proctoring_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE proctoring_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO proctoring_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE proctoring_migrator IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO proctoring_runtime;
