@@ -110,6 +110,6 @@ jobs:
         env:
           SITE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
-          for route in '' start/first-session.html reference/downloads.html reference/api.html generated/openapi.yaml images/submission-receipt.png; do
+          for route in '' start/first-session.html reference/downloads.html reference/api.html generated/openapi.yaml images/submission-receipt.png images/review-annotation.png; do
             curl --fail --silent --show-error --retry 4 --retry-all-errors "${SITE_URL%/}/$route" >/dev/null
           done

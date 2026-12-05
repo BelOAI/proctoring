@@ -44,4 +44,4 @@ or the client falls behind, call the HTTP feed using your last committed cursor
 and resume from that cursor. Do not put the service token in a WebSocket URL.
 
 See [API reference](../reference/api.md) for page shape and limits.
-Run the same transaction and restart checks with the [host example smoke](../../examples/docs/integrate/README.md#repeatable-clean-smoke).
+Run the same transaction and restart checks with the [host example smoke](../../examples/docs/integrate/smoke.sh).

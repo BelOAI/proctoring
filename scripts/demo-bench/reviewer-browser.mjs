@@ -7,8 +7,9 @@ import { resolve } from "node:path";
 
 const [sessionId, collectionId, otherSessionId, reportDir] = process.argv.slice(2);
 const password = process.env.PROCTORING_DEMO_PASSWORD;
-if (![sessionId, collectionId, otherSessionId, reportDir, password].every(Boolean)) {
-  throw new Error("usage: reviewer-browser.mjs SESSION COLLECTION OTHER_SESSION REPORT_DIR (password from environment)");
+const stateDirectory = process.env.PROCTORING_DEMO_STATE;
+if (![sessionId, collectionId, otherSessionId, reportDir, password, stateDirectory].every(Boolean)) {
+  throw new Error("usage: reviewer-browser.mjs SESSION COLLECTION OTHER_SESSION REPORT_DIR (demo state and password from environment)");
 }
 const origin = "http://127.0.0.1:18080";
 const reviewerClient = "proctoring-bench-reviewer";
@@ -83,7 +84,8 @@ try {
 
   const reviewRoot = resolve("../scripts/demo-bench");
   const server = await createServer({
-    root: reviewRoot, configFile: false, logLevel: "error",
+    root: reviewRoot, cacheDir: resolve(stateDirectory, "review-vite"),
+    configFile: false, logLevel: "error",
     resolve: { alias: [
       { find: /^react-dom\/client$/, replacement: resolve("node_modules/react-dom/client.js") },
       { find: /^react\/(.*)$/, replacement: `${resolve("node_modules/react")}/$1` },

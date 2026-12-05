@@ -39,20 +39,25 @@ The bench creates or uses the named KinD cluster, deploys separate test
 services, and port-forwards them only on loopback while the app test runs. A
 browser window completes the local Hydra demo sign-in and consent. The test
 then opens an admitted session, records deterministic virtual sources, stops,
-submits, and waits for server validation. Keep the bench running until it
-reports success.
+submits, and waits for server validation. The reviewer then signs in through
+Hydra, plays the first session in React Review, and saves a note.
 
 ## Verify the result
 
-Review `/tmp/proctoring-demo-report`. Check the two session reports and build
-metadata. A successful run records the session IDs, confirms evidence receipts,
-and reconciles the local and server manifests. The qualification report notes
-explain what the virtual-source run covers and what it does not qualify.
+Open `/tmp/proctoring-demo-report` and inspect the reports.
 
-The bench is for a synthetic end-to-end participant flow. For reviewer playback
-and annotation behavior, follow [Review a recording](../record/review-recording.md)
-with an authorized reviewer token, or run the installed review workflow
-referenced by the [installed-app qualification workflow](https://github.com/BelOAI/proctoring/actions/workflows/installed-tauri-e2e.yml) with **demo** enabled and **profile** set to **short**. Confirm both the Linux recovery and review reports show a pass for the same session ID.
+1. In `upload-after-stop.json`, confirm the evidence was queued before
+   storage became available. Verify the local and server manifest checksums
+   and object inventories match after uploading.
+2. In `review-verification.json`, check that `result` is `pass` and
+   `session_id` matches the admission ID in `upload-after-stop.json`.
+3. Open `review-annotation.png`. Check that React Review displays playable
+   synthetic media and the saved note.
+4. Confirm the report records HTTP 403 for a different session and for a
+   reviewer grant scoped to a different collection.
+
+Use the [release verification record](../reference/verification.md) to see
+what the virtual-source fixture exercises and which environments were tested.
 
 ## Remove the disposable environment
 

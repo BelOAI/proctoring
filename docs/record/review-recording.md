@@ -42,6 +42,10 @@ You need the `review:annotate` scope to save a note. In React Review:
 3. Verify that **Note saved.** appears and the entry is in **Review log**.
    Select the entry to return to its point or interval.
 
+![React Review shows synthetic video, the session timeline, and a saved human note](/images/review-annotation.png)
+
+*The reviewer saved a note in the same synthetic session used in the recording walkthrough.*
+
 Saved notes are immutable. To correct a note, add a new one. See [embed evidence
 review](../integrate/embed-review.md) for host-side authorization and retry
 behavior.

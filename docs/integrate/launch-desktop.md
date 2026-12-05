@@ -32,4 +32,4 @@ identity provider](connect-identity-provider.md), then follow the [desktop
 installation guide](../record/install-desktop.md).
 
 For a test deployment, use the [recording walkthrough](../record/record-and-submit.md).
-Then try the [runnable host review app](../../examples/docs/integrate/README.md) to load that session as a reviewer.
+Then try the [runnable host review app](embed-review.md#run-the-example-against-a-test-deployment) to load that session as a reviewer.
