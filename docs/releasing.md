@@ -24,15 +24,6 @@ the manual `CI` run with `extended=true`. The main push must also publish
 the test-build manifest. The release verifies both runs through GitHub Actions. The release workflow refuses to replace an existing
 GitHub Release and publishes only from that tagged source commit.
 
-Before the first full toolkit release, run `Bootstrap first public npm SDKs`
-with the planned `X.Y.Z` release version and run `Bootstrap public OCI packages`
-from the same checked `main` SHA.
-Make the resulting GHCR image packages and `charts/proctoring` chart package
-Public in organization package settings. Make both npm SDK packages Public as
-well. Verify the anonymous digest-pull workflow succeeds before tagging. The
-release workflow then reuses the immutable npm tarballs for that version and verifies
-anonymous image/chart pulls for its exact release digests.
-
 ## Release contents
 
 - Six unsigned desktop installers: Linux `.deb` for Ubuntu 22.04 and 24.04,
@@ -69,19 +60,7 @@ The release workflow checks hosted-runner builds, installer smoke starts,
 artifact checksums, and anonymous digest pulls. This does not qualify physical
 devices, signing or notarization, production parity, or operational readiness.
 
-## First npm package publication
-
-GitHub Packages creates npm packages as private by default, even when the
-source repository is public. The bootstrap workflow publishes the initial SDK
-packages for the planned release version from a commit that already passed
-`proctoring-ci` and retains its SHA-256
-report. An organization package administrator must set both packages to Public
-before creating the tag. The workflow verifies public visibility and compares
-authenticated registry downloads with the built tarballs. The public GitHub
-Release provides both tarballs for download without a token.
-GitHub documents this as a one-way change: a public package cannot later be
-made private. Later versions publish through `GITHUB_TOKEN` with
-`packages: write`.
+## Recover SDK publication
 
 If npm publication fails before the chart or images are pushed, the bootstrap
 workflow can publish the SDKs for the existing tag. Dispatch it from `main`

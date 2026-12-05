@@ -19,7 +19,7 @@ function loadPage(file) {
 
 for (const file of pages) {
   const page = loadPage(join(dist, file))
-  for (const node of page('a[href], img[src], script[src], link[rel="stylesheet"][href]').get()) {
+  for (const node of page('a[href], img[src], script[src], link[rel="stylesheet"][href], link[rel="icon"][href]').get()) {
     const raw = node.attribs.href ?? node.attribs.src
     const location = new URL(raw, new URL(file, site))
     if (location.origin !== site.origin) continue

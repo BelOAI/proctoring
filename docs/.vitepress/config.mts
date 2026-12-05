@@ -14,6 +14,7 @@ export default defineConfig({
   lang: 'en',
   base,
   lastUpdated: true,
+  head: [['link', { rel: 'icon', type: 'image/png', href: `${base}generated/favicon.png` }]],
   sitemap: { hostname: 'https://beloai.github.io/proctoring/' },
   markdown: {
     config(md) {

@@ -5,6 +5,7 @@ import { compatibility, downloadUrl, installers, packages, releaseUrl, tag } fro
 
 const generated = new URL('../public/generated/', import.meta.url)
 mkdirSync(generated, { recursive: true })
+copyFileSync(new URL('../../desktop/src-tauri/icons/32x32.png', import.meta.url), new URL('favicon.png', generated))
 
 for (const [source, name] of [
   ['openapi.yaml', 'http-api'],
