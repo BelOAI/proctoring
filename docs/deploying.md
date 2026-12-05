@@ -316,8 +316,9 @@ references the bearer-token Secret and key configured under
 `networkPolicy.enabled=true` restricts API ingress to pods in the release
 namespace and explicitly listed `networkPolicy.ingressNamespaces`. Egress
 stays open so the API can reach its configured PostgreSQL, OIDC,
-object-storage, and LiveKit endpoints; apply provider-specific egress policy
-in the cluster layer.
+object-storage, and LiveKit endpoints. The [network paths runbook](operations.md#network-paths)
+lists the client, provider, and optional component flows to allow in your
+cluster and external firewalls.
 
 ### Upgrade and rollback
 
@@ -328,13 +329,14 @@ pod stops accepting new connections and drains active HTTP requests before the
 container exits. WebSocket clients should reconnect and continue from their
 durable cursor; do not rely on a connection surviving a rollout.
 
-Database migrations run in a dedicated Helm hook Job before API rollout. Keep migrations additive while
-old and new replicas overlap, and verify that compatibility window in staging
-before rollout. Helm rollback changes the workload/chart; it does not undo
-PostgreSQL migrations or object-store changes. Before each release, retain a
-PostgreSQL backup and verify restore into an isolated database. If a rollout
-fails, inspect the current release and migration state, then roll back only to
-an application version compatible with the schema already applied:
+Database migrations run in a dedicated Helm hook Job before API rollout. Keep
+migrations additive while old and new replicas overlap, and verify that
+compatibility window in staging before rollout. Helm rollback changes the
+workload/chart; it does not undo PostgreSQL migrations or object-store changes.
+Follow [Backup and restore](operations.md#backup-and-restore) before each
+release and verify recovery in an isolated environment. If a rollout fails,
+inspect the current release and migration state, then roll back only to an
+application version compatible with the schema already applied:
 
 ```sh
 helm history proctoring --namespace proctoring
@@ -343,8 +345,8 @@ helm rollback proctoring "$REVISION" --namespace proctoring --wait --timeout 10m
 
 The [Helm KinD smoke workflow](../.github/workflows/chart-k8s-smoke.yml)
 exercises install, upgrade, and rollback on disposable infrastructure.
-Exercise backup restoration, rolling schema compatibility, and dependency
-behavior in staging with your own data and infrastructure.
+Exercise rolling schema compatibility and dependency behavior in staging with
+your own data and infrastructure.
 
 The chart defaults to 512 active API requests per pod and 20 PostgreSQL
 connections per pod. Requests unable to acquire an API slot within 100 ms
