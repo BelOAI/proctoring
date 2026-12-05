@@ -1,0 +1,104 @@
+name: Documentation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      restore_run_id:
+        description: Successful Documentation run ID to redeploy
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    name: Build and validate docs
+    if: inputs.restore_run_id == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci --prefix docs
+      - run: npm run check:release --prefix docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: npm run build --prefix docs
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: documentation-preview
+          path: docs/.vitepress/dist
+          retention-days: 7
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: docs/.vitepress/dist
+          retention-days: 30
+
+  restore:
+    if: github.ref == 'refs/heads/main' && inputs.restore_run_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify the previous deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.restore_run_id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .head_branch == "main" and .head_repository.full_name == $repo
+            and .path == ".github/workflows/docs.yml" and .conclusion == "success"
+          '
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" | jq -e '
+            any(.jobs[]; .name == "Publish docs" and .conclusion == "success")
+          '
+      - uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: site
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.restore_run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: github-pages
+          path: site/artifact.tar
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    name: Publish docs
+    if: |
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.build.result == 'success' || needs.restore.result == 'success')
+    needs: [build, restore]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify published routes
+        env:
+          SITE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          for route in '' start.html releases.html reference.html generated/openapi.yaml; do
+            curl --fail --silent --show-error --retry 4 --retry-all-errors "${SITE_URL%/}/$route" >/dev/null
+          done

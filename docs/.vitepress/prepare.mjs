@@ -1,0 +1,54 @@
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { compatibility, downloadUrl, installers, packages, releaseUrl, tag } from './release.mjs'
+
+const generated = new URL('../public/generated/', import.meta.url)
+mkdirSync(generated, { recursive: true })
+copyFileSync(new URL('../../desktop/src-tauri/icons/32x32.png', import.meta.url), new URL('favicon.png', generated))
+
+for (const [source, name] of [
+  ['openapi.yaml', 'http-api'],
+  ['platform-entitlements.openapi.yaml', 'platform-entitlements'],
+]) {
+  copyFileSync(new URL(`../${source}`, import.meta.url), new URL(source, generated))
+  execFileSync('redocly', ['build-docs', source, '--inlineBundle', '--output',
+    fileURLToPath(new URL(`${name}.html`, generated))], {
+    env: { ...process.env, REDOCLY_TELEMETRY: 'off' },
+    stdio: 'inherit',
+  })
+}
+
+const targets = {
+  'linux-deb-ubuntu-22.04': 'Ubuntu 22.04 x64',
+  'linux-deb-ubuntu-24.04': 'Ubuntu 24.04 x64',
+  'linux-rpm': 'RPM-based Linux x64',
+  'linux-appimage': 'Linux x64 (AppImage)',
+  'windows-nsis-x64': 'Windows x64',
+  'macos-dmg-arm64': 'macOS 13+ (Apple Silicon)',
+}
+
+const table = [
+  '| Platform | Installer | SHA-256 |',
+  '| --- | --- | --- |',
+  ...installers.map(({ artifact, file, sha256 }) => {
+    const target = targets[artifact.replace(/^desktop-release-/, '')]
+    if (!target) throw new Error(`Missing installer platform label for ${artifact}`)
+    return `| ${target} | [${file}](${downloadUrl(file)}) | \`${sha256}\` |`
+  }),
+]
+const asset = (file, label = file) => `[${label}](${downloadUrl(file)})`
+writeFileSync(new URL('./release.generated.md', import.meta.url), [
+  `These downloads are from [${tag}](${releaseUrl}), built from [\`${compatibility.desktop.source_commit.slice(0, 7)}\`](https://github.com/BelOAI/proctoring/commit/${compatibility.desktop.source_commit}).`,
+  '',
+  ...table,
+  '',
+  '| Component | Version or download |',
+  '| --- | --- |',
+  `| Helm chart | \`${compatibility.chart.oci}:${compatibility.chart.version}\` · ${asset(`proctoring-${compatibility.chart.version}.tgz`, 'Chart archive')} |`,
+  `| Server image | \`${compatibility.server.image}@${compatibility.server.digest}\` |`,
+  ...packages.map(({ name, file }) => `| ${name} | ${asset(file)} |`),
+  `| Desktop source toolkit | ${asset(compatibility.desktop.toolkit_artifact)} |`,
+  `| Verification | ${asset('SHA256SUMS')} · ${asset('build-manifest.json', 'Build manifest')} · ${asset('compatibility.json', 'Compatibility manifest')} |`,
+  '',
+].join('\n'))

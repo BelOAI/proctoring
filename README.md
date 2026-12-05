@@ -6,6 +6,8 @@ provider, and review recorded evidence in your own platform. The toolkit
 includes a Rust API, a Tauri desktop recorder, TypeScript and Python SDKs, and
 React components for synchronized evidence review.
 
+[Read the documentation](https://beloai.github.io/proctoring/)
+
 ## Run your first session
 
 1. [Deploy the Helm release](docs/deploying.md#kubernetes-quickstart). Connect
@@ -38,8 +40,7 @@ credential for admitted participant operations.
 
 - [Desktop development](desktop/README.md#development) and
   [deployment operations](docs/deploying.md#deployment-reference)
-- [Release artifacts and publishing](docs/releasing.md) and
-  [v0.1.0 desktop demo](docs/demo-v0.1.0.md)
+- [Current downloads and compatibility](docs/releases.md) and [release publishing](docs/releasing.md)
 - [Qualification matrix](docs/qualification.md), including the evidence
   available for virtual sources, physical devices, and deployment readiness
 

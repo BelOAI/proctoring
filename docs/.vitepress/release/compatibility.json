@@ -1,0 +1,115 @@
+{
+  "version": "0.1.4",
+  "qualification_scope": "virtualized-ci-only",
+  "api": "/v1",
+  "openapi": "openapi.yaml",
+  "server": {
+    "version": "0.1.4",
+    "image": "ghcr.io/beloai/proctoring-server",
+    "digest": "sha256:879d6d56e43c5c86787447fd246f70ce2397a4f4393a5946d356b7c8d729682a"
+  },
+  "platform_entitlements": {
+    "version": "0.1.4",
+    "image": "ghcr.io/beloai/proctoring-platform-entitlements",
+    "digest": "sha256:53778c226a4c48559a5c624e4dac5b64bd8cd6f8e0eebbd264cc007759acb1c4",
+    "role": "trusted Hydra consent entitlement preparation; requires the host eligibility and season-retention projector"
+  },
+  "analysis_worker": {
+    "version": "0.1.4",
+    "image": "ghcr.io/beloai/proctoring-analysis-worker",
+    "digest": "sha256:d5d08363014d8ec6695f515c30f7d8f9e83082b880fb434614c0be4e8b3cfc73",
+    "queue": "PostgreSQL-backed system queue; tasks are enqueued on completed sessions"
+  },
+  "chart": {
+    "version": "0.1.4",
+    "oci": "oci://ghcr.io/beloai/charts/proctoring",
+    "digest": "sha256:3ac40ba57c433aa2d920a10a2d58e9535e65e2316a77447519e656d2fad9e7cd"
+  },
+  "sdks": {
+    "typescript": "@beloai/proctoring-sdk@0.1.4",
+    "python": "beloai-proctoring-sdk==0.1.4",
+    "react-review": "@beloai/proctoring-review@0.1.4"
+  },
+  "rust_libraries": {
+    "status": "versioned-source-bundle",
+    "version": "0.1.4",
+    "artifact": "proctoring-rust-libraries-0.1.4.tar.gz",
+    "sha256": "1f487e99513ea83af16106e492c881fc6f8b26f60f21c327261f93b09598857a",
+    "source_commit": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "packages": [
+      "proctoring-contracts",
+      "proctoring-client-core",
+      "proctoring-entitlements",
+      "proctoring-analysis-runtime"
+    ],
+    "consumption": "Extract outside the host repository and depend on its exact-version crate paths; keep the host Cargo.lock for third-party dependencies."
+  },
+  "desktop": {
+    "status": "unsigned-installers",
+    "qualification_scope": "virtualized-ci-only",
+    "packaged_client": true,
+    "signed": false,
+    "updater_feed_published": false,
+    "installers": [
+      {
+        "artifact": "desktop-release-linux-appimage",
+        "file": "desktop-release-linux-appimage-0.1.4.AppImage",
+        "sha256": "b18d4a2853998a7fe4039301f6603eca1871c134fab9179a8150e1fd5f5af8e5",
+        "runner": "ubuntu-22.04",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "appimage"
+      },
+      {
+        "artifact": "desktop-release-linux-deb-ubuntu-22.04",
+        "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.4.deb",
+        "sha256": "5c8b98ffcf6b695511dc0abdc0b995317b52602b656d5bd4e110f2e525edb14d",
+        "runner": "ubuntu-22.04",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "deb"
+      },
+      {
+        "artifact": "desktop-release-linux-deb-ubuntu-24.04",
+        "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.4.deb",
+        "sha256": "1a767ab55476fd76c156d922294822c77605fe0ea3a9c0f166f373cd5d1ff098",
+        "runner": "ubuntu-24.04",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "deb"
+      },
+      {
+        "artifact": "desktop-release-linux-rpm",
+        "file": "desktop-release-linux-rpm-0.1.4.rpm",
+        "sha256": "a0ef4f386f5527f561c8c7d1d4f1e6591bbfb27a7bfb66d33501a29b69b6c7ae",
+        "runner": "ubuntu-22.04",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "rpm"
+      },
+      {
+        "artifact": "desktop-release-macos-dmg-arm64",
+        "file": "desktop-release-macos-dmg-arm64-0.1.4.dmg",
+        "sha256": "2964f6f1384b5476d22d466a2dccddef733f17310035ccd869a485028d28f75c",
+        "runner": "macos-15",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "dmg"
+      },
+      {
+        "artifact": "desktop-release-windows-nsis-x64",
+        "file": "desktop-release-windows-nsis-x64-0.1.4.exe",
+        "sha256": "1d59a74bf81c15871773cba07aaecf7bd3c2c89d31fe86dd879c25184ff36be3",
+        "runner": "windows-latest",
+        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+        "format": "nsis"
+      }
+    ],
+    "toolkit_artifact": "proctoring-desktop-toolkit-0.1.4.tar.gz",
+    "toolkit_sha256": "8c6255c87f3a1a5158577f8b90ccdcd28a6d4dc95384cbb377927bb8500ba2d0",
+    "toolkit_version": "0.1.4",
+    "source_commit": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
+    "reason": "Installers are built and cold-start checked; code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates."
+  },
+  "models": {
+    "status": "not-published",
+    "manifest": "model-manifest.json",
+    "reason": "Manifest records legacy SHA-256 pins only; licenses, export provenance, redistribution, and target qualification are not approved. No model bytes are bundled."
+  }
+}

@@ -42,7 +42,13 @@ def main():
         "signed": False,
         "installers": installers,
     }, indent=2) + "\n", encoding="utf-8")
-    shutil.copyfile("docs/demo-v0.1.0.md", output / "README.md")
+    (output / "README.md").write_text(
+        "# Proctoring v0.1.0\n\n"
+        "Unsigned evaluation installers built and checked on virtual sources in GitHub Actions. "
+        "These installers ship without host connection settings. Use SHA256SUMS to verify "
+        "the package and build-manifest.json to identify its source commit and CI run.\n",
+        encoding="utf-8",
+    )
     for name in ("build-manifest.json", "README.md"):
         digest = hashlib.sha256((output / name).read_bytes()).hexdigest()
         checksums.append(f"{digest}  {name}\n")

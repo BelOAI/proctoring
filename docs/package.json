@@ -1,0 +1,20 @@
+{
+  "name": "proctoring-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run prepare:site && vitepress dev",
+    "prepare:site": "node .vitepress/prepare.mjs",
+    "build": "npm run prepare:site && vitepress build && node .vitepress/check-links.mjs",
+    "preview": "vitepress preview",
+    "check:release": "node .vitepress/release.mjs --remote"
+  },
+  "devDependencies": {
+    "@redocly/cli": "2.87.0",
+    "cheerio": "1.2.0",
+    "vitepress": "1.6.4"
+  },
+  "overrides": {
+    "vite": "6.4.6"
+  }
+}

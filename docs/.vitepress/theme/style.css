@@ -1,0 +1,33 @@
+:root {
+  --vp-c-brand-1: #176244;
+  --vp-c-brand-2: #207959;
+  --vp-c-brand-3: #176244;
+  --vp-c-brand-soft: #17624418;
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
+}
+
+.dark {
+  --vp-c-brand-1: #7fdeb3;
+  --vp-c-brand-2: #99e6c3;
+  --vp-c-brand-3: #26815e;
+  --vp-c-brand-soft: #7fdeb321;
+}
+
+.VPHome .VPHero {
+  margin-bottom: 0;
+  padding-bottom: 72px;
+  background: var(--vp-c-bg-soft);
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.VPHome .VPHero .text { max-width: 14ch; }
+.VPHome .vp-doc { max-width: 1040px; margin: auto; padding: 0 24px 56px; }
+.VPHome .vp-doc h2 { border-top: 0; }
+.role-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 24px; }
+.role-links section { border-top: 1px solid var(--vp-c-divider); padding-top: 16px; }
+.role-links p { margin: 8px 0; color: var(--vp-c-text-2); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .VPHome .VPHero .main { animation: reveal 350ms ease-out both; }
+  @keyframes reveal { from { opacity: 0; transform: translateY(6px); } }
+}
