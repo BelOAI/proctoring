@@ -48,9 +48,16 @@ jobs:
     permissions:
       contents: read
 
+  release-images:
+    needs: [release-evidence]
+    uses: ./.github/workflows/release-image-builds.yml
+    permissions:
+      contents: read
+      packages: write
+
   release:
-    needs: [validate, release-installers]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.release-installers.result == 'success' }}
+    needs: [validate, release-installers, release-images]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.release-installers.result == 'success' && needs.release-images.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       # Use the same bundled Whisper bindings as the Linux CI and worker image.
@@ -90,9 +97,6 @@ jobs:
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
 
       - name: Validate release tag
         id: version
@@ -256,13 +260,6 @@ jobs:
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
           PY
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Refuse existing immutable OCI version tags
         env:
           OWNER: ${{ steps.version.outputs.owner }}
@@ -271,87 +268,67 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          owner="${OWNER,,}"
-          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          for image in proctoring-server proctoring-analysis-worker proctoring-platform-entitlements; do
-            reference="ghcr.io/${owner}/${image}:${VERSION}"
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "Refusing to overwrite existing release image tag ${reference}" >&2
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for package in proctoring-server proctoring-analysis-worker proctoring-platform-entitlements charts/proctoring; do
+            reference="ghcr.io/$OWNER/$package:$VERSION"
+            if oras resolve "$reference" >/dev/null 2>"$RUNNER_TEMP/oci-version-lookup.log"; then
+              echo "Refusing to overwrite existing release tag $reference" >&2
+              exit 1
+            elif ! grep -Eqi 'manifest unknown|not found|404' "$RUNNER_TEMP/oci-version-lookup.log"; then
+              cat "$RUNNER_TEMP/oci-version-lookup.log" >&2
               exit 1
             fi
           done
-          chart_ref="oci://ghcr.io/${owner}/charts/proctoring"
-          if helm show chart "$chart_ref" --version "$VERSION" >/dev/null 2>&1; then
-            echo "Refusing to overwrite existing Helm chart ${chart_ref}:${VERSION}" >&2
-            exit 1
-          fi
 
-      - name: Publish server image
-        id: image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: services/server/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-server:${{ steps.version.outputs.version }}
-          provenance: true
-          sbom: true
+      - name: Publish the verified native image indexes
+        env:
+          OWNER: ${{ steps.version.outputs.owner }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SERVER_DIGEST: ${{ needs.release-images.outputs.server }}
+          PLATFORM_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
+          WORKER_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for component in server platform-entitlements analysis-worker; do
+            case "$component" in
+              server) digest="$SERVER_DIGEST" ;;
+              platform-entitlements) digest="$PLATFORM_DIGEST" ;;
+              analysis-worker) digest="$WORKER_DIGEST" ;;
+            esac
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            image="ghcr.io/$OWNER/proctoring-$component"
+            oras tag "$image@$digest" "$VERSION"
+            test "$(oras resolve "$image:$VERSION")" = "$digest"
+          done
 
       - name: Attest server image digest
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-server
-          subject-digest: ${{ steps.image.outputs.digest }}
+          subject-digest: ${{ needs.release-images.outputs.server }}
           push-to-registry: true
-
-      - name: Publish Platform entitlement API image
-        id: platform_image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: services/platform-entitlements/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-platform-entitlements:${{ steps.version.outputs.version }}
-          provenance: true
-          sbom: true
 
       - name: Attest Platform entitlement API image digest
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-platform-entitlements
-          subject-digest: ${{ steps.platform_image.outputs.digest }}
+          subject-digest: ${{ needs.release-images.outputs.platform_entitlements }}
           push-to-registry: true
-
-      - name: Publish post-session analysis worker image
-        id: analysis_worker_image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: services/analysis-worker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ steps.version.outputs.owner }}/proctoring-analysis-worker:${{ steps.version.outputs.version }}
-          provenance: true
-          sbom: true
 
       - name: Attest analysis worker image digest
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-analysis-worker
-          subject-digest: ${{ steps.analysis_worker_image.outputs.digest }}
+          subject-digest: ${{ needs.release-images.outputs.analysis_worker }}
           push-to-registry: true
 
       - name: Package chart pinned to the published image digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
-          PLATFORM_IMAGE_DIGEST: ${{ steps.platform_image.outputs.digest }}
+          IMAGE_DIGEST: ${{ needs.release-images.outputs.server }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
+          PLATFORM_IMAGE_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
           OWNER: ${{ steps.version.outputs.owner }}
         shell: bash
         run: |
@@ -397,9 +374,9 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           OWNER: ${{ steps.version.outputs.owner }}
-          SERVER_DIGEST: ${{ steps.image.outputs.digest }}
-          PLATFORM_DIGEST: ${{ steps.platform_image.outputs.digest }}
-          WORKER_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
+          SERVER_DIGEST: ${{ needs.release-images.outputs.server }}
+          PLATFORM_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
+          WORKER_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |
@@ -439,9 +416,9 @@ jobs:
       - name: Write compatibility and build manifests
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          PLATFORM_IMAGE_DIGEST: ${{ steps.platform_image.outputs.digest }}
-          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.analysis_worker_image.outputs.digest }}
+          IMAGE_DIGEST: ${{ needs.release-images.outputs.server }}
+          PLATFORM_IMAGE_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |

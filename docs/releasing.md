@@ -49,6 +49,8 @@ anonymous image/chart pulls for its exact release digests.
   and release checksums as GitHub Release assets.
 - Multi-architecture GHCR images for the server, analysis worker, and optional
   Platform entitlement API; an OCI Helm chart pinned to those exact digests.
+  The release builds each architecture on a native runner and verifies the
+  combined image indexes before promoting them to the release version.
   The build manifest records the source SHA and image/chart digests, and the
   workflow verifies anonymous pulls of every image and the chart by digest.
   GHCR supports anonymous pulls for public Container registry packages. New

@@ -1,0 +1,146 @@
+name: Build native release images
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      server:
+        value: ${{ jobs.assemble.outputs.server }}
+      analysis_worker:
+        value: ${{ jobs.assemble.outputs.analysis_worker }}
+      platform_entitlements:
+        value: ${{ jobs.assemble.outputs.platform_entitlements }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.component }} (linux/${{ matrix.arch }})
+    if: github.repository == 'BelOAI/proctoring' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [server, analysis-worker, platform-entitlements]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      IMAGE: ghcr.io/beloai/proctoring-${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the native candidate
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/${{ matrix.component }}/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ${{ env.IMAGE }}:release-build-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: true
+          sbom: true
+      - name: Record the checked image digest
+        env:
+          COMPONENT: ${{ matrix.component }}
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          digest="$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -er --arg arch "$ARCH" '
+            [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+            | if length == 1 then .[0].digest else error("expected exactly one native manifest") end
+          ')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ "$COMPONENT" == analysis-worker ]]; then
+            docker run --rm "$IMAGE@$digest" --self-test \
+              | jq -e '.result == "pass" and .audio_decode == "pass" and .model_status == "model_unavailable"'
+          fi
+          jq -n --arg source "$GITHUB_SHA" --arg component "$COMPONENT" --arg arch "$ARCH" \
+            --arg index "$DIGEST" --arg digest "$digest" \
+            '{source: $source, component: $component, arch: $arch, index: $index, digest: $digest}' \
+            > "$RUNNER_TEMP/$COMPONENT-$ARCH.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.component }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.component }}-${{ matrix.arch }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  assemble:
+    name: Assemble and verify native image indexes
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      server: ${{ steps.indexes.outputs.server }}
+      analysis_worker: ${{ steps.indexes.outputs.analysis_worker }}
+      platform_entitlements: ${{ steps.indexes.outputs.platform_entitlements }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-image-*
+          path: ${{ runner.temp }}/release-images
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - name: Merge the checked platform digests
+        id: indexes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for component in server analysis-worker platform-entitlements; do
+            image="ghcr.io/beloai/proctoring-$component"
+            references=()
+            manifests=()
+            for arch in amd64 arm64; do
+              input="$RUNNER_TEMP/release-images/$component-$arch.json"
+              jq -e --arg source "$GITHUB_SHA" --arg component "$component" --arg arch "$arch" '
+                .source == $source and .component == $component and .arch == $arch
+                and (.index | test("^sha256:[0-9a-f]{64}$"))
+                and (.digest | test("^sha256:[0-9a-f]{64}$"))
+              ' "$input" >/dev/null
+              references+=("$image@$(jq -r '.index' "$input")")
+              manifests+=("$(jq -r '.digest' "$input")")
+            done
+            candidate="$image:release-index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            docker buildx imagetools create --tag "$candidate" "${references[@]}"
+            digest="$(oras resolve "$candidate")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect --raw "$image@$digest" \
+              | jq -e --arg amd64 "${manifests[0]}" --arg arm64 "${manifests[1]}" '
+                any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64)
+                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
+                and any(.manifests[]; .annotations["vnd.docker.reference.digest"] == $amd64)
+                and any(.manifests[]; .annotations["vnd.docker.reference.digest"] == $arm64)
+              '
+            echo "${component//-/_}=$digest" >> "$GITHUB_OUTPUT"
+          done
