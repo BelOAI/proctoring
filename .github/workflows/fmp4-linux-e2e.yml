@@ -58,6 +58,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fmp4-linux-e2e-${{ github.run_id }}
-          path: artifacts/fmp4-linux-e2e/*.json
+          path: |
+            artifacts/fmp4-linux-e2e/*.json
+            artifacts/fmp4-linux-e2e/review-annotation.png
           if-no-files-found: warn
           retention-days: 14

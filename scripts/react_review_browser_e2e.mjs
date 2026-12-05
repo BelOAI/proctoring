@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { createServer } from "/opt/review-browser/node_modules/vite/dist/node/index.js";
 import { chromium } from "/opt/review-browser/node_modules/playwright/index.mjs";
 
@@ -6,6 +7,7 @@ const [fixturePath, reportPath] = process.argv.slice(2);
 if (!fixturePath || !reportPath) throw new Error("usage: node react_review_browser_e2e.mjs FIXTURE REPORT");
 const fixture = JSON.parse(await fs.readFile(fixturePath, "utf8"));
 const appRoot = "/opt/review-browser";
+const { duration_ms, playback_items, coverage } = fixture;
 const server = await createServer({
   root: appRoot,
   configFile: false,
@@ -20,7 +22,7 @@ const server = await createServer({
       vite.middlewares.use((request, response, next) => {
         if (request.url === "/fixture") {
           response.setHeader("Content-Type", "application/json");
-          response.end(JSON.stringify(fixture));
+          response.end(JSON.stringify({ duration_ms, playback_items, coverage }));
           return;
         }
         next();
@@ -115,6 +117,10 @@ async function verifyReviewFixture() {
       Math.abs(element.currentTime - clipTime) < 0.12;
   }, { clipId: cameraClips[0].object_id, clipTime: (persisted.at_ms - cameraClips[0].started_at_ms) / 1000 },
   { timeout: 8_000 });
+  await page.locator(".proctor-review").screenshot({
+    path: join(dirname(reportPath), "review-annotation.png"),
+    animations: "disabled",
+  });
   await fs.writeFile(reportPath, JSON.stringify({
     schema_version: 1,
     result: "pass",
