@@ -45,6 +45,11 @@ jobs:
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: release
+      proctoring_api_base: https://api.beloai.by/proctoring/v1
+      oidc_issuer: https://auth.beloai.by/ory/hydra/public
+      oidc_client_id: proctoring-client
+      oidc_audience: beloai-api
+      proctoring_claim_path: ext.proctoring
     permissions:
       contents: read
 
@@ -228,6 +233,12 @@ jobs:
           pattern: desktop-release-*
           path: ${{ runner.temp }}/proctoring-desktop-installers
 
+      - name: Download portable workstation client
+        uses: actions/download-artifact@v4
+        with:
+          name: workstation-client-linux
+          path: ${{ runner.temp }}/proctoring-workstation-client
+
       - name: Attach desktop installers to the release bundle
         env:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
@@ -258,6 +269,42 @@ jobs:
               shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
               package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"])
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
+          PY
+
+      - name: Attach verified workstation client source artifact
+        env:
+          WORKSTATION_CLIENT_DIR: ${{ runner.temp }}/proctoring-workstation-client
+          VERSION: ${{ steps.version.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil
+          from pathlib import Path
+
+          source = Path(os.environ["WORKSTATION_CLIENT_DIR"])
+          manifest_path = source / "CLIENT_BUILD.json"
+          manifest = json.loads(manifest_path.read_text())
+          archive_name = f"beloai-proctoring-{os.environ['VERSION']}-linux-x64.tar.gz"
+          if (manifest.get("schemaVersion") != 1 or manifest.get("version") != os.environ["VERSION"]
+                  or manifest.get("platforms") != ["linux"]
+                  or manifest.get("sourceProject") != "BelOAI/proctoring"
+                  or manifest.get("sourceTag") != os.environ["SOURCE_TAG"]
+                  or manifest.get("sourceCommit") != os.environ["SOURCE_SHA"]
+                  or not re.fullmatch(r"https://github\.com/BelOAI/proctoring/actions/runs/[0-9]+",
+                                      manifest.get("sourceWorkflow", ""))):
+              raise SystemExit("Workstation client provenance does not match this protected release tag")
+          files = manifest.get("files")
+          if not isinstance(files, list) or len(files) != 1 or files[0].get("name") != archive_name:
+              raise SystemExit("Workstation artifact manifest does not name one Linux portable archive")
+          archive = source / archive_name
+          record = files[0]
+          if (record.get("kind") != "installer" or record.get("platform") != "linux"
+                  or archive.stat().st_size != record.get("bytes")
+                  or hashlib.sha256(archive.read_bytes()).hexdigest() != record.get("sha256")):
+              raise SystemExit("Portable workstation archive differs from its verified build manifest")
+          shutil.copyfile(archive, Path("dist") / archive_name)
+          shutil.copyfile(manifest_path, Path("dist") / "CLIENT_BUILD.json")
           PY
 
       - name: Refuse existing immutable OCI version tags

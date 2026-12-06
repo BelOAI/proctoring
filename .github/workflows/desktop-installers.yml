@@ -7,6 +7,26 @@ on:
         description: "test builds use an isolated CI identifier; release builds use the production identifier"
         required: true
         type: string
+      proctoring_api_base:
+        required: false
+        type: string
+        default: ""
+      oidc_issuer:
+        required: false
+        type: string
+        default: ""
+      oidc_client_id:
+        required: false
+        type: string
+        default: ""
+      oidc_audience:
+        required: false
+        type: string
+        default: ""
+      proctoring_claim_path:
+        required: false
+        type: string
+        default: "ext.proctoring"
 
 permissions:
   contents: read
@@ -131,9 +151,21 @@ jobs:
         env:
           BUNDLE: ${{ matrix.bundle }}
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
+          BUILD_IDENTITY: ${{ inputs.identity }}
+          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
+          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
+          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
+          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
+          if [[ "$BUILD_IDENTITY" == release ]]; then
+            [[ -n "$PROCTORING_API_BASE" && -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
+            [[ "$PROCTORING_API_BASE" == https://*/*/v1 || "$PROCTORING_API_BASE" == https://*/v1 ]]
+          else
+            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
+          fi
           bash scripts/tauri-linux-build-retry.sh --bundles "$BUNDLE" --config "$CONFIG_PATH"
       - name: Build macOS DMG
         if: runner.os == 'macOS'
@@ -141,9 +173,21 @@ jobs:
         working-directory: desktop
         env:
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
+          BUILD_IDENTITY: ${{ inputs.identity }}
+          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
+          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
+          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
+          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
+          if [[ "$BUILD_IDENTITY" == release ]]; then
+            [[ -n "$PROCTORING_API_BASE" && -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
+            [[ "$PROCTORING_API_BASE" == https://*/*/v1 || "$PROCTORING_API_BASE" == https://*/v1 ]]
+          else
+            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
+          fi
           bash scripts/tauri-dmg-build-retry.sh --config "$CONFIG_PATH"
       - name: Build Windows NSIS installer
         if: runner.os == 'Windows'
@@ -152,8 +196,19 @@ jobs:
         env:
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
           BUILD_IDENTITY: ${{ inputs.identity }}
+          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
+          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
+          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
+          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
+          if ($env:BUILD_IDENTITY -eq 'release') {
+            if (!$env:PROCTORING_API_BASE -or !$env:PROCTORING_OIDC_ISSUER -or !$env:PROCTORING_OIDC_CLIENT_ID -or !$env:PROCTORING_OIDC_AUDIENCE) { throw 'Release builds require BelOAI API and OIDC configuration.' }
+            if ($env:PROCTORING_API_BASE -notmatch '^https://[^/]+/.+/v1$|^https://[^/]+/v1$') { throw 'PROCTORING_API_BASE must be a public HTTPS /v1 endpoint.' }
+          } else {
+            Remove-Item Env:PROCTORING_API_BASE, Env:PROCTORING_OIDC_ISSUER, Env:PROCTORING_OIDC_CLIENT_ID, Env:PROCTORING_OIDC_AUDIENCE, Env:OIDC_PROCTORING_CLAIM_PATH -ErrorAction SilentlyContinue
+          }
           npx tauri build --bundles nsis --config $env:CONFIG_PATH
       - name: Reject CI automation in ordinary packages
         shell: bash
@@ -245,12 +300,13 @@ jobs:
           BUILD_IDENTITY: ${{ inputs.identity }}
           FORMAT: ${{ matrix.format }}
           SOURCE_SHA: ${{ github.sha }}
+          SOURCE_TAG: ${{ github.ref_name }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUNNER_LABEL: ${{ matrix.runner }}
           OUTPUT_DIR: ${{ runner.temp }}/proctoring-installer
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, shutil
+          import hashlib, json, os, shutil, subprocess, tarfile
           from pathlib import Path
 
           fmt = os.environ["FORMAT"]
@@ -275,6 +331,11 @@ jobs:
               "source_sha": os.environ["SOURCE_SHA"],
               "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
               "runner": os.environ["RUNNER_LABEL"],
+              "version": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text())["version"],
+              "toolchain": {
+                  "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+                  "node": subprocess.check_output(["node", "--version"], text=True).strip(),
+              },
               "format": fmt,
               "application_identifier": expected_identifier,
               "signed": False,
@@ -283,6 +344,45 @@ jobs:
               "sha256": digest,
           }
           (output / "build.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          if fmt == "appimage" and build_identity == "release":
+              version = metadata["version"]
+              if os.environ["SOURCE_TAG"] != f"v{version}":
+                  raise SystemExit("Configured desktop source tag does not match its version")
+              archive_name = f"beloai-proctoring-{version}-linux-x64.tar.gz"
+              portable = output / "portable"
+              (portable / "resources").mkdir(parents=True, exist_ok=True)
+              appimage_name = "beloai-proctoring.AppImage"
+              shutil.copy2(target, portable / appimage_name)
+              launcher = portable / "beloai-proctoring"
+              launcher.write_text(
+                  "#!/bin/sh\nset -eu\n"
+                  "directory=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+                  "exec \"$directory/beloai-proctoring.AppImage\" --appimage-extract-and-run \"$@\"\n",
+                  encoding="utf-8",
+              )
+              launcher.chmod(0o755)
+              (portable / "resources/portable").write_text("1\n", encoding="utf-8")
+              archive_path = output / archive_name
+              with tarfile.open(archive_path, "w:gz") as archive:
+                  for path in sorted(portable.rglob("*")):
+                      archive.add(path, arcname=path.relative_to(portable))
+              build = {
+                  "schemaVersion": 1,
+                  "version": version,
+                  "platforms": ["linux"],
+                  "sourceProject": os.environ["GITHUB_REPOSITORY"],
+                  "sourceTag": os.environ["SOURCE_TAG"],
+                  "sourceCommit": os.environ["SOURCE_SHA"],
+                  "sourceWorkflow": os.environ["WORKFLOW_RUN_URL"],
+                  "files": [{
+                      "name": archive_name,
+                      "kind": "installer",
+                      "platform": "linux",
+                      "bytes": archive_path.stat().st_size,
+                      "sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+                  }],
+              }
+              (output / "CLIENT_BUILD.json").write_text(json.dumps(build, indent=2) + "\n", encoding="utf-8")
           PY
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -291,6 +391,16 @@ jobs:
           path: ${{ runner.temp }}/proctoring-installer
           if-no-files-found: error
           retention-days: ${{ inputs.identity == 'test' && github.ref == 'refs/heads/main' && 30 || 5 }}
+      - name: Upload portable workstation client
+        if: inputs.identity == 'release' && runner.os == 'Linux' && matrix.format == 'appimage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workstation-client-linux
+          path: |
+            ${{ runner.temp }}/proctoring-installer/beloai-proctoring-*-linux-x64.tar.gz
+            ${{ runner.temp }}/proctoring-installer/CLIENT_BUILD.json
+          if-no-files-found: error
+          retention-days: 5
       - name: Retain installer smoke diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
