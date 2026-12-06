@@ -171,6 +171,7 @@ jobs:
           chmod +x "$script"
           sudo "$script" 22
           sudo apt-get install -y clang-22 lld-22 llvm-22 nsis nsis-pluginapi wine64 xvfb file xauth
+          sudo ln -sf "$(command -v llvm-ar-22)" /usr/local/bin/llvm-ar
           echo "CC=clang-cl-22" >> "$GITHUB_ENV"
           echo "CXX=clang-cl-22" >> "$GITHUB_ENV"
           rustup target add x86_64-pc-windows-msvc
