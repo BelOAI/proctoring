@@ -158,6 +158,7 @@ jobs:
       FMP4_E2E_REPO: ${{ github.workspace }}
       FMP4_E2E_KEY_DIR: ${{ github.workspace }}/.synthetic-oidc-keys
       FMP4_E2E_REPORT_DIR: ${{ github.workspace }}/nightly-companion-raw
+      FMP4_E2E_METRICS_ENABLED: "true"
       FMP4_E2E_API_PORT: "18080"
     steps:
       - uses: actions/checkout@v4
@@ -196,9 +197,9 @@ jobs:
       - name: Run five-minute synthetic API workload
         continue-on-error: true
         run: >-
-          python3 scripts/synthetic_control_load.py run
-          --key-dir "$FMP4_E2E_KEY_DIR"
-          --base-url http://127.0.0.1:18080
+          docker compose -f scripts/fmp4_linux_e2e_compose.yml run --rm --no-deps control-load run
+          --key-dir /keys
+          --base-url http://127.0.0.1:8080
           --issuer http://oidc:8765
           --audience proctoring-synthetic
           --sessions 50
@@ -207,7 +208,15 @@ jobs:
           --interval-seconds 30
           --upload-control-interval-seconds 30
           --allow-local-target
-          --report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
+          --report /reports/synthetic-api-load.json
+      - name: Retain server-side latency evidence
+        if: always()
+        shell: bash
+        run: |
+          curl --fail --silent --show-error \
+            -H 'Authorization: Bearer disposable-e2e-metrics-token-0123456789' \
+            http://127.0.0.1:18080/metrics > "$FMP4_E2E_REPORT_DIR/server-metrics.prom"
+          grep 'proctoring_http_request_duration_seconds_.*sessions/admit' "$FMP4_E2E_REPORT_DIR/server-metrics.prom"
       - name: Build no-model analysis worker image
         continue-on-error: true
         run: docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .

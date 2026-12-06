@@ -15,7 +15,9 @@ docker run --rm --platform linux/amd64 --name proctoring-nsis-build \
     printf "1 RCDATA { 1, 2, 3 }\n" > /tmp/probe.rc
     llvm-rc /fo /tmp/probe.res /tmp/probe.rc
     file /tmp/probe.res | grep -F "MSVC .res"
+    bash /workspace/scripts/check-wine-nsis.sh
     npm ci
+    export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib"
     npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.ci-test.conf.json
     installer=$(find /build/x86_64-pc-windows-msvc/release/bundle/nsis -name "*.exe" -type f -print -quit)
     test -n "$installer"

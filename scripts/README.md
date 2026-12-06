@@ -223,3 +223,8 @@ The run uses no physical camera, microphone, or display devices. It writes
 `live-view-linux-e2e.json` and the virtual capture JSON/XML reports to the
 output directory. The standalone reusable workflow is
 `.github/workflows/live-view-linux-e2e.yml`.
+
+The extended CI load driver runs in the server's Docker network namespace
+through `control-load`, with the same 50 sessions, 64 workers and five-minute
+workload. Its raw reports also retain `server-metrics.prom`, allowing client
+latency to be compared with handler latency without changing the thresholds.

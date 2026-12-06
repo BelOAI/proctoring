@@ -67,3 +67,10 @@ installation under Wine. The unsigned installer is copied to
 retain dependencies and build outputs for retries. On Apple Silicon this runs
 under amd64 emulation; stop competing workloads to make memory available.
 Wine does not qualify WebView2 or physical Windows capture.
+
+The cross build explicitly selects static VC runtime with the Windows system
+UCRT, matching Tauri's default linkage. Both `wine64` and `wine32:i386` are
+required: the NSIS bootstrapper is 32-bit even when it installs an x64 payload.
+A minimal installer probe checks that Wine can execute NSIS before the full
+application build. Apple Silicon's amd64 emulation must also support Wine's
+address-space requirements; hosted CI performs this check on native amd64.

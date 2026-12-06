@@ -47,6 +47,8 @@ services:
       OIDC_JWKS_URL: http://oidc:8765/jwks
       OIDC_AUDIENCE: proctoring-synthetic
       OIDC_ALLOWED_ALGORITHMS: RS256
+      METRICS_ENABLED: ${FMP4_E2E_METRICS_ENABLED:-false}
+      METRICS_BEARER_TOKEN: disposable-e2e-metrics-token-0123456789
       S3_ENDPOINT: http://s3:9090
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: e2e-access-key

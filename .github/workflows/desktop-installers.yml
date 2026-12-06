@@ -178,7 +178,10 @@ jobs:
           wget -O "$script" https://apt.llvm.org/llvm.sh
           chmod +x "$script"
           sudo "$script" 22
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
           sudo apt-get install -y clang-22 lld-22 llvm-22 nsis nsis-pluginapi wine64 xvfb file xauth
+          sudo apt-get install -y --no-install-recommends wine32:i386
           sudo ln -sf "$(command -v llvm-ar-22)" /usr/local/bin/llvm-ar
           sudo ln -sf "$(command -v clang-cl-22)" /usr/local/bin/clang-cl
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
@@ -189,6 +192,7 @@ jobs:
           file "$RUNNER_TEMP/resource-probe.res" | grep -F 'MSVC .res'
           rustup target add x86_64-pc-windows-msvc
           cargo install --locked --version 0.24.2 cargo-xwin
+          bash scripts/check-wine-nsis.sh
       - name: Build Windows NSIS installer
         if: matrix.format == 'nsis'
         shell: bash
@@ -210,6 +214,9 @@ jobs:
           else
             unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
           fi
+          # Tauri links static VC runtime with the system UCRT. Tell xwin
+          # to select that hybrid mode instead of excluding ucrt.lib.
+          export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib"
           npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --config "$CONFIG_PATH"
       - name: Build unsigned macOS DMG
         if: runner.os == 'macOS'
