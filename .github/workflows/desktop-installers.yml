@@ -174,8 +174,6 @@ jobs:
           sudo ln -sf "$(command -v llvm-ar-22)" /usr/local/bin/llvm-ar
           sudo ln -sf "$(command -v clang-cl-22)" /usr/local/bin/clang-cl
           clang-cl --version
-          echo "CC=clang-cl-22" >> "$GITHUB_ENV"
-          echo "CXX=clang-cl-22" >> "$GITHUB_ENV"
           rustup target add x86_64-pc-windows-msvc
           cargo install --locked --version 0.24.2 cargo-xwin
       - name: Build Windows NSIS installer
