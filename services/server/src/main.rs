@@ -387,6 +387,31 @@ impl OidcVerifier {
             .map(|(_, keys)| keys.clone())
     }
 
+    async fn current_jwks(&self) -> Result<Vec<Jwk>, ApiError> {
+        if let Some(keys) = self.cached_jwks().await {
+            return Ok(keys);
+        }
+        // Coalesce concurrent cache misses, and never hold the read lock over
+        // an identity-provider request.
+        let _refresh = self.keys_refresh.lock().await;
+        if let Some(keys) = self.cached_jwks().await {
+            return Ok(keys);
+        }
+        let response = self
+            .client
+            .get(&self.jwks_url)
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let set = response.json::<JwkSet>().await.map_err(|_| unavailable())?;
+        let keys = set.keys;
+        *self.keys.write().await = Some((std::time::Instant::now(), keys.clone()));
+        Ok(keys)
+    }
+
     fn proctoring_entitlements(&self, claims: &HostClaims) -> Result<Vec<Entitlement>, ApiError> {
         let mut value = serde_json::Value::Object(claims.additional.clone());
         for segment in &self.proctoring_claim_path {
@@ -424,31 +449,7 @@ impl OidcVerifier {
             return Err(unauthorized());
         }
         let kid = header.kid.ok_or_else(unauthorized)?;
-        let keys = if let Some(keys) = self.cached_jwks().await {
-            keys
-        } else {
-            // Refresh the remote JWKS outside the read lock, but coalesce
-            // concurrent cache misses so an admission burst performs one
-            // network request instead of serializing behind a write lock.
-            let _refresh = self.keys_refresh.lock().await;
-            if let Some(keys) = self.cached_jwks().await {
-                keys
-            } else {
-                let response = self
-                    .client
-                    .get(&self.jwks_url)
-                    .send()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if !response.status().is_success() {
-                    return Err(unavailable());
-                }
-                let set = response.json::<JwkSet>().await.map_err(|_| unavailable())?;
-                let keys = set.keys;
-                *self.keys.write().await = Some((std::time::Instant::now(), keys.clone()));
-                keys
-            }
-        };
+        let keys = self.current_jwks().await?;
         let algorithm_name = match header.alg {
             Algorithm::RS256 => "RS256",
             Algorithm::RS384 => "RS384",
@@ -673,7 +674,20 @@ async fn admit(
     let live_media_policy_json =
         serde_json::to_value(&live_media_policy).map_err(|_| invalid_request())?;
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let inserted: Option<Uuid> = sqlx::query_scalar("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy,revision) VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14,1) ON CONFLICT(subject,admission_idempotency_key) DO NOTHING RETURNING id")
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "WITH inserted AS ( \
+            INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy,revision) \
+            VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14,1) \
+            ON CONFLICT(subject,admission_idempotency_key) DO NOTHING \
+            RETURNING id \
+        ), outboxed AS ( \
+            INSERT INTO outbox(aggregate_id,revision,event_type,payload) \
+            SELECT id,1,'session.admitted',jsonb_build_object('session_id',id::text,'subject',$2::text,'collection_id',$4::text,'host_reference',$12::text) \
+            FROM inserted \
+            RETURNING aggregate_id \
+        ) \
+        SELECT inserted.id FROM inserted JOIN outboxed ON outboxed.aggregate_id=inserted.id",
+    )
         .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
     if inserted.is_some()
         && !participant_entitlement_is_admissible(ent, chrono::Utc::now().timestamp())
@@ -729,8 +743,6 @@ async fn admit(
             }),
         ));
     }
-    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,1,'session.admitted',jsonb_build_object('session_id',$1::text,'subject',$2::text,'collection_id',$3::text,'host_reference',$4::text))")
-        .bind(session_id).bind(&claims.sub).bind(ent.collection_id).bind(&ent.host_reference).execute(&mut *tx).await.map_err(|_| unavailable())?;
     tx.commit().await.map_err(|_| unavailable())?;
     secret.fill(0);
     Ok((
@@ -3209,6 +3221,12 @@ async fn main() {
         keys: Arc::new(RwLock::new(None)),
         keys_refresh: Arc::new(Mutex::new(())),
     };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(3), oidc.current_jwks()).await,
+        Ok(Ok(_))
+    ) {
+        tracing::warn!("initial OIDC JWKS preload failed; verification will refresh on demand");
+    }
     let s3_endpoint =
         env::var("S3_ENDPOINT").expect("S3_ENDPOINT is required (R2 S3-compatible endpoint)");
     let s3_region = env::var("S3_REGION").unwrap_or_else(|_| "auto".into());
