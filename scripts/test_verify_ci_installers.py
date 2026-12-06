@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,18 +39,23 @@ class VerifyInstallerInventory(unittest.TestCase):
                 "sha256": digest,
             }))
 
-    def test_release_requires_linux_built_macos_installer(self) -> None:
+    def test_release_requires_both_macos_architectures(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.inventory(root, "release", omit="macos-dmg-arm64")
             with self.assertRaisesRegex(ValueError, "missing installer.*macos-dmg-arm64"):
+                verify(root, "release", SHA, RUN)
+            for path in root.iterdir():
+                shutil.rmtree(path)
+            self.inventory(root, "release", omit="macos-dmg-x64")
+            with self.assertRaisesRegex(ValueError, "missing installer.*macos-dmg-x64"):
                 verify(root, "release", SHA, RUN)
 
     def test_checks_release_build_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.inventory(root, "release")
-            self.assertEqual(len(verify(root, "release", SHA, RUN)), 6)
+            self.assertEqual(len(verify(root, "release", SHA, RUN)), 7)
             manifest = root / "desktop-release-windows-nsis-x64" / "build.json"
             manifest.write_text(manifest.read_text().replace("ubuntu-24.04", "windows-latest"))
             with self.assertRaisesRegex(ValueError, "mismatched runner"):
