@@ -21,6 +21,12 @@
 {{- fail "enabled speech overlap requires a basename runtimeFileName and a 64-character runtimeSha256 pin" }}
 {{- end }}
 {{- end }}
+{{- $customState := false }}
+{{- range .Values.analysisWorker.extraEnv }}
+{{- if eq .name "PROCTORING_WORKER_STATE_DIR" }}
+{{- $customState = true }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -83,6 +89,39 @@ spec:
       {{- end }}
       securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.analysisWorker.shutdownGracePeriodSeconds }}
+      {{- if not $customState }}
+      initContainers:
+        - name: prepare-state
+          image: {{ include "proctoring.workerImage" . }}
+          imagePullPolicy: {{ .Values.images.analysisWorker.pullPolicy }}
+          securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          command:
+            - sh
+            - -ec
+            - |
+              root=/var/lib/proctoring-analysis
+              state="$root/worker"
+              mkdir -p "$state"
+              chmod 700 "$state"
+              for source in "$root"/session-*.sqlite3*; do
+                [ -f "$source" ] || continue
+                if [ ! -r "$source" ] || [ ! -w "$source" ]; then
+                  echo 'Legacy worker state is not writable by the worker identity.' >&2
+                  exit 1
+                fi
+                destination="$state/${source##*/}"
+                if [ -e "$destination" ]; then
+                  echo 'Conflicting worker state; refusing to overwrite pending results.' >&2
+                  exit 1
+                fi
+                mv -n "$source" "$destination"
+                test ! -e "$source"
+              done
+          resources: {{- toYaml .Values.analysisWorker.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/proctoring-analysis
+      {{- end }}
       containers:
         - name: analysis-worker
           image: {{ include "proctoring.workerImage" . }}
@@ -94,7 +133,7 @@ spec:
             - name: PROCTORING_ANALYSIS_WORKER_MODE
               value: "queue"
             - name: PROCTORING_WORKER_STATE_DIR
-              value: /var/lib/proctoring-analysis
+              value: /var/lib/proctoring-analysis/worker
             - name: ANALYSIS_WORKER_CONCURRENCY
               value: {{ .Values.analysisWorker.concurrency | quote }}
             {{- with .Values.analysisWorker.models.existingClaim }}

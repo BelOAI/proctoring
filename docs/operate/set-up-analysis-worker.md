@@ -88,3 +88,23 @@ library file so the worker can verify its bytes before loading it.
 Set `speechOverlap.contract` or `PROCTORING_SPEECH_OVERLAP_MODEL_CONTRACT`
 to `overlap-probability-20ms-v1` only for an approved export with that contract.
 See the [speech-overlap model contract](../reference/analysis-capabilities.md#speech-overlap-model-contract).
+
+### Persistent state in Kubernetes
+
+The chart prepares `/var/lib/proctoring-analysis/worker` as UID 10001 with
+mode 0700. A fresh PVC can be owned by root; the worker creates its own private
+subdirectory without requiring a root container. An init container moves
+legacy `session-*.sqlite3` files and their WAL/journal companions from the PVC
+root into that directory using renames on the same volume. It stops on a
+conflicting destination instead of overwriting pending results. Existing
+scratch files are preserved.
+
+When reverting to an older chart, preserve
+`PROCTORING_WORKER_STATE_DIR=/var/lib/proctoring-analysis/worker` through
+`analysisWorker.extraEnv`. Stop the worker before manually resolving a state
+conflict; keep both copies until the pending results have been reconciled.
+
+An explicit `PROCTORING_WORKER_STATE_DIR` in `analysisWorker.extraEnv`
+preserves the operator's existing path and disables automatic migration.
+For that configuration, provision a private directory writable by UID 10001
+before starting the worker.

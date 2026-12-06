@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,6 +63,57 @@ class ChartTemplateTests(unittest.TestCase):
         self.assertIn("claimName: proctoring-models", result.stdout)
         self.assertIn("mountPath: \"/models\"", result.stdout)
         self.assertIn("readOnly: true", result.stdout)
+
+    def test_worker_state_preparation_preserves_pending_results(self):
+        rendered = helm_template("--set", "analysisWorker.enabled=true")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        lines = rendered.stdout.splitlines()
+        start = next(i for i, line in enumerate(lines)
+                     if line.strip() == "root=/var/lib/proctoring-analysis")
+        script_lines = []
+        for line in lines[start:]:
+            if not line.startswith("              "):
+                break
+            script_lines.append(line[14:])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script_lines[0] = "root=" + shlex.quote(str(root))
+            script = "\n".join(script_lines)
+            def prepare():
+                return subprocess.run(["sh", "-ec", script], capture_output=True, text=True)
+            database = root / "session-example.sqlite3"
+            wal = root / "session-example.sqlite3-wal"
+            database.write_bytes(b"unconfirmed database")
+            wal.write_bytes(b"unconfirmed WAL")
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            state = root / "worker"
+            self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((state / database.name).read_bytes(), b"unconfirmed database")
+            self.assertEqual((state / wal.name).read_bytes(), b"unconfirmed WAL")
+            self.assertFalse(database.exists())
+            self.assertFalse(wal.exists())
+            self.assertEqual(prepare().returncode, 0)
+            # Recover an interrupted migration where only the database moved.
+            (state / wal.name).unlink()
+            wal.write_bytes(b"remaining WAL")
+            self.assertEqual(prepare().returncode, 0)
+            self.assertEqual((state / wal.name).read_bytes(), b"remaining WAL")
+            # Conflicting old/new copies must remain untouched.
+            database.write_bytes(b"other pending database")
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertEqual(database.read_bytes(), b"other pending database")
+            self.assertEqual((state / database.name).read_bytes(), b"unconfirmed database")
+
+    def test_explicit_worker_state_path_disables_automatic_migration(self):
+        rendered = helm_template(
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.extraEnv[0].name=PROCTORING_WORKER_STATE_DIR",
+            "--set", "analysisWorker.extraEnv[0].value=/var/lib/proctoring-analysis/custom",
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertNotIn("name: prepare-state", rendered.stdout)
+        self.assertIn("/var/lib/proctoring-analysis/custom", rendered.stdout)
 
     def test_worker_concurrency_is_bounded_to_verified_serial_mode(self):
         result = helm_template(
