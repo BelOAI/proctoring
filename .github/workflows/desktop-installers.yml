@@ -64,6 +64,14 @@ jobs:
             format: nsis
             bundle: nsis
             suffix: windows-nsis-x64
+          - runner: macos-15-intel
+            format: dmg
+            bundle: dmg
+            suffix: macos-dmg-x64
+          - runner: macos-15
+            format: dmg
+            bundle: dmg
+            suffix: macos-dmg-arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -198,6 +206,27 @@ jobs:
             unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
           fi
           npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --config "$CONFIG_PATH"
+      - name: Build unsigned macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: desktop
+        env:
+          CONFIG_PATH: ${{ steps.config.outputs.config_path }}
+          BUILD_IDENTITY: ${{ inputs.identity }}
+          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
+          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
+          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
+          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
+          PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_IDENTITY" == release ]]; then
+            [[ -n "$PROCTORING_API_BASE" && -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
+          else
+            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
+          fi
+          bash scripts/tauri-dmg-build-retry.sh --bundles dmg --config "$CONFIG_PATH"
       - name: Reject CI automation in ordinary packages
         shell: bash
         env:

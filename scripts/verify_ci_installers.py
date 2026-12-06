@@ -13,14 +13,15 @@ MATRIX = {
     "linux-rpm": ("ubuntu-22.04", "rpm", ".rpm"),
     "linux-appimage": ("ubuntu-22.04", "appimage", ".appimage"),
     "windows-nsis-x64": ("ubuntu-24.04", "nsis", ".exe"),
-    "macos-dmg-arm64": ("ubuntu-24.04", "dmg", ".dmg"),
+    "macos-dmg-x64": ("macos-15-intel", "dmg", ".dmg"),
+    "macos-dmg-arm64": ("macos-15", "dmg", ".dmg"),
 }
 
 
 def verify(root, identity, source_sha, run_url):
     expected = {
         f"desktop-{identity}-{target}": spec for target, spec in MATRIX.items()
-        if identity == "release" or target != "macos-dmg-arm64"
+        if identity == "release" or not target.startswith("macos-")
     }
     observed = {path.name for path in root.iterdir()}
     if observed != expected.keys():
