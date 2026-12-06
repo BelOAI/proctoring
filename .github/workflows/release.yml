@@ -1,6 +1,16 @@
 name: Publish immutable release
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing immutable tag version to resume (X.Y.Z)
+        required: true
+        type: string
+      artifact_run_id:
+        description: Original tag workflow with successful qualification and installer jobs
+        required: true
+        type: string
   push:
     tags: ["v*.*.*", "!v0.1.0"]
 
@@ -8,25 +18,76 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version && format('refs/tags/v{0}', inputs.version) || github.ref }}
   cancel-in-progress: false
 
 jobs:
   release-evidence:
     name: Require main qualification and publication evidence
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.source.outputs.tag }}
+      artifact_run_id: ${{ steps.source.outputs.artifact_run_id }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.artifact_run_id && format('v{0}', inputs.version) || github.ref }}
+      - name: Resolve immutable source and checked recovery artifacts
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_INPUT: ${{ inputs.version }}
+          ARTIFACT_RUN_INPUT: ${{ inputs.artifact_run_id }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+
+          sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          tag = os.environ['GITHUB_REF_NAME']
+          artifact_run = os.environ['GITHUB_RUN_ID']
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+              assert os.environ['GITHUB_REF'] == 'refs/heads/main'
+              version = os.environ['VERSION_INPUT']
+              artifact_run = os.environ['ARTIFACT_RUN_INPUT']
+              assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version)
+              assert re.fullmatch(r'[0-9]+', artifact_run)
+              tag = 'v' + version
+              root = 'repos/' + os.environ['GITHUB_REPOSITORY']
+              original = api(f'{root}/actions/runs/{artifact_run}')
+              assert original['head_sha'] == sha and original['event'] == 'push'
+              assert original['status'] == 'completed' and original['head_branch'] == tag
+              assert original['path'] == '.github/workflows/release.yml'
+              jobs = api(f'{root}/actions/runs/{artifact_run}/jobs?filter=latest&per_page=100')['jobs']
+              successful = {job['name'] for job in jobs if job['conclusion'] == 'success'}
+              assert {'verify-release-installers', 'release-images / Verify amd64 image indexes',
+                      'validate / proctoring-ci'} <= successful
+              assert all(job['conclusion'] in ('success', 'skipped') for job in jobs if job['name'] != 'release')
+              publisher = next(job for job in jobs if job['name'] == 'release')
+              passed_steps = {step['name'] for step in publisher['steps'] if step['conclusion'] == 'success'}
+              assert {'Check server and contract', 'Validate Helm chart',
+                      'Package SDKs, contract, and desktop toolkit',
+                      'Smoke-test the exact packaged SDKs'} <= passed_steps
+          assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag)
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as out:
+              out.write(f'sha={sha}\ntag={tag}\nartifact_run_id={artifact_run}\n')
+          PYCODE
       - name: Verify desktop version matches the release tag
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
         run: |
           python3 - <<'PY'
           import json, os, tomllib
           from pathlib import Path
 
-          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          version = os.environ["RELEASE_TAG"].removeprefix("v")
           configs = {
               "Tauri": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text())["version"],
               "Cargo": tomllib.loads(Path("desktop/src-tauri/Cargo.toml").read_text())["package"]["version"],
@@ -39,7 +100,7 @@ jobs:
       - name: Verify successful workflows for this source SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
+        run: GITHUB_SHA="${{ steps.source.outputs.sha }}" GITHUB_REF_NAME="${{ steps.source.outputs.tag }}" python3 scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
       - uses: actions/upload-artifact@v4
         with:
           name: release-ci-evidence
@@ -48,6 +109,7 @@ jobs:
           overwrite: true
 
   validate:
+    if: github.event_name != 'workflow_dispatch'
     needs: [release-evidence]
     uses: ./.github/workflows/ci.yml
     permissions:
@@ -57,7 +119,7 @@ jobs:
 
   release-installers:
     needs: [validate]
-    if: ${{ !cancelled() && needs.validate.result == 'success' }}
+    if: ${{ !cancelled() && needs.validate.result == 'success' && github.event_name != 'workflow_dispatch' }}
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: release
@@ -70,6 +132,7 @@ jobs:
       contents: read
 
   release-images:
+    if: github.event_name != 'workflow_dispatch'
     needs: [release-evidence]
     uses: ./.github/workflows/release-image-builds.yml
     permissions:
@@ -77,6 +140,7 @@ jobs:
       packages: write
 
   verify-release-installers:
+    if: github.event_name != 'workflow_dispatch'
     needs: [release-installers]
     runs-on: ubuntu-latest
     steps:
@@ -93,12 +157,21 @@ jobs:
           --output "$RUNNER_TEMP/verified-release-installers.json"
 
   release:
-    needs: [verify-release-installers, release-images]
+    needs: [release-evidence, verify-release-installers, release-images]
+    if: >-
+      ${{ !cancelled() && needs.release-evidence.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (needs.verify-release-installers.result == 'success' && needs.release-images.result == 'success')) }}
     runs-on: ubuntu-latest
     env:
       # Use the same bundled Whisper bindings as the Linux CI and worker image.
       WHISPER_DONT_GENERATE_BINDINGS: "1"
+      RELEASE_SOURCE_SHA: ${{ needs.release-evidence.outputs.source_sha }}
+      RELEASE_TAG: ${{ needs.release-evidence.outputs.tag }}
+      RELEASE_ARTIFACT_RUN_ID: ${{ needs.release-evidence.outputs.artifact_run_id }}
+      PUBLISHER_SOURCE_SHA: ${{ github.sha }}
     permissions:
+      actions: read
       contents: write
       packages: write
       attestations: write
@@ -107,7 +180,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ needs.release-evidence.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
@@ -134,15 +207,47 @@ jobs:
         with:
           version: 1.4.0
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
+          pattern: release-image-*
+          path: ${{ runner.temp }}/checked-release-images
+          merge-multiple: true
+      - name: Resolve the previously checked native image indexes
+        id: image-digests
+        run: |
+          python3 - <<'PYCODE'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP']) / 'checked-release-images'
+          owner = os.environ['GITHUB_REPOSITORY'].split('/')[0].lower()
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as out:
+              for component in ('server', 'analysis-worker', 'platform-entitlements'):
+                  record = json.loads((root / f'{component}-amd64.json').read_text())
+                  assert record['source'] == os.environ['RELEASE_SOURCE_SHA']
+                  assert record['arch'] == 'amd64' and record['component'] == component
+                  assert re.fullmatch(r'sha256:[0-9a-f]{64}', record['index'])
+                  raw = subprocess.check_output(['oras', 'manifest', 'fetch',
+                      f'ghcr.io/{owner}/proctoring-{component}@{record["index"]}'])
+                  assert 'sha256:' + hashlib.sha256(raw).hexdigest() == record['index']
+                  native = [entry for entry in json.loads(raw)['manifests']
+                            if entry.get('platform', {}).get('os') == 'linux']
+                  assert len(native) == 1 and native[0]['platform']['architecture'] == 'amd64'
+                  assert native[0]['digest'] == record['digest']
+                  out.write(f'{component.replace("-", "_")}={record["index"]}\n')
+          PYCODE
+
       - name: Validate release tag
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists; refusing to replace it." >&2
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to replace it." >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -156,6 +261,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
       - name: Check server and contract
+        if: github.event_name != 'workflow_dispatch'
         run: |
           cargo test --locked --workspace
           cargo build --locked --release -p proctoring-server
@@ -212,7 +318,7 @@ jobs:
           tar -czf "dist/proctoring-rust-sources-$VERSION.tar.gz" \
             Cargo.toml Cargo.lock crates services
           python scripts/package-rust-libraries.py \
-            "$VERSION" "$GITHUB_SHA" dist
+            "$VERSION" "$RELEASE_SOURCE_SHA" dist
           bundle_check="$RUNNER_TEMP/proctoring-rust-libraries-check"
           mkdir -p "$bundle_check"
           tar -xzf "dist/proctoring-rust-libraries-$VERSION.tar.gz" -C "$bundle_check"
@@ -220,7 +326,7 @@ jobs:
             cargo test --manifest-path \
               "$bundle_check/proctoring-rust-libraries/Cargo.toml"
           python scripts/package-desktop-toolkit.py \
-            "$VERSION" "$GITHUB_SHA" dist
+            "$VERSION" "$RELEASE_SOURCE_SHA" dist
           desktop_check="$RUNNER_TEMP/proctoring-desktop-toolkit-check"
           mkdir -p "$desktop_check"
           tar -xzf "dist/proctoring-desktop-toolkit-$VERSION.tar.gz" -C "$desktop_check"
@@ -270,24 +376,28 @@ jobs:
       - name: Download checked desktop installers
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
           pattern: desktop-release-*
           path: ${{ runner.temp }}/proctoring-desktop-installers
 
       - name: Download portable workstation client
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
           name: workstation-client-linux
           path: ${{ runner.temp }}/proctoring-workstation-client
 
       - name: Attach desktop installers to the release bundle
         env:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
-          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ needs.release-evidence.outputs.source_sha }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           python3 scripts/verify_ci_installers.py "$INSTALLERS_DIR" \
             --identity release --source-sha "$SOURCE_SHA" \
-            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RELEASE_ARTIFACT_RUN_ID" \
             --output "$RUNNER_TEMP/release-installers.json"
           python3 - <<'PY'
           import json, os, shutil
@@ -310,7 +420,7 @@ jobs:
               shutil.copyfile(folder / package["file"], dist / filename)
               shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
               package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"],
-                             architecture=metadata["architecture"], version=version)
+                             architecture=metadata.get("architecture", "arm64" if metadata["runner"] == "macos-15" else "x86_64"), version=version)
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
           PY
 
@@ -318,8 +428,8 @@ jobs:
         env:
           WORKSTATION_CLIENT_DIR: ${{ runner.temp }}/proctoring-workstation-client
           VERSION: ${{ steps.version.outputs.version }}
-          SOURCE_SHA: ${{ github.sha }}
-          SOURCE_TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ needs.release-evidence.outputs.source_sha }}
+          SOURCE_TAG: ${{ needs.release-evidence.outputs.tag }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os, re, shutil
@@ -374,9 +484,9 @@ jobs:
         env:
           OWNER: ${{ steps.version.outputs.owner }}
           VERSION: ${{ steps.version.outputs.version }}
-          SERVER_DIGEST: ${{ needs.release-images.outputs.server }}
-          PLATFORM_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
-          WORKER_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
+          SERVER_DIGEST: ${{ steps.image-digests.outputs.server }}
+          PLATFORM_DIGEST: ${{ steps.image-digests.outputs.platform_entitlements }}
+          WORKER_DIGEST: ${{ steps.image-digests.outputs.analysis_worker }}
         shell: bash
         run: |
           set -euo pipefail
@@ -396,29 +506,29 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-server
-          subject-digest: ${{ needs.release-images.outputs.server }}
+          subject-digest: ${{ steps.image-digests.outputs.server }}
           push-to-registry: true
 
       - name: Attest Platform entitlement API image digest
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-platform-entitlements
-          subject-digest: ${{ needs.release-images.outputs.platform_entitlements }}
+          subject-digest: ${{ steps.image-digests.outputs.platform_entitlements }}
           push-to-registry: true
 
       - name: Attest analysis worker image digest
         uses: actions/attest@v4
         with:
           subject-name: ghcr.io/${{ steps.version.outputs.owner }}/proctoring-analysis-worker
-          subject-digest: ${{ needs.release-images.outputs.analysis_worker }}
+          subject-digest: ${{ steps.image-digests.outputs.analysis_worker }}
           push-to-registry: true
 
       - name: Package chart pinned to the published image digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          IMAGE_DIGEST: ${{ needs.release-images.outputs.server }}
-          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
-          PLATFORM_IMAGE_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
+          IMAGE_DIGEST: ${{ steps.image-digests.outputs.server }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.image-digests.outputs.analysis_worker }}
+          PLATFORM_IMAGE_DIGEST: ${{ steps.image-digests.outputs.platform_entitlements }}
           OWNER: ${{ steps.version.outputs.owner }}
         shell: bash
         run: |
@@ -464,9 +574,9 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           OWNER: ${{ steps.version.outputs.owner }}
-          SERVER_DIGEST: ${{ needs.release-images.outputs.server }}
-          PLATFORM_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
-          WORKER_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
+          SERVER_DIGEST: ${{ steps.image-digests.outputs.server }}
+          PLATFORM_DIGEST: ${{ steps.image-digests.outputs.platform_entitlements }}
+          WORKER_DIGEST: ${{ steps.image-digests.outputs.analysis_worker }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |
@@ -500,15 +610,17 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
           name: release-ci-evidence
           path: dist
 
       - name: Write compatibility and build manifests
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          IMAGE_DIGEST: ${{ needs.release-images.outputs.server }}
-          PLATFORM_IMAGE_DIGEST: ${{ needs.release-images.outputs.platform_entitlements }}
-          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ needs.release-images.outputs.analysis_worker }}
+          IMAGE_DIGEST: ${{ steps.image-digests.outputs.server }}
+          PLATFORM_IMAGE_DIGEST: ${{ steps.image-digests.outputs.platform_entitlements }}
+          ANALYSIS_WORKER_IMAGE_DIGEST: ${{ steps.image-digests.outputs.analysis_worker }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         shell: bash
         run: |
@@ -560,7 +672,7 @@ jobs:
                 "version": version,
                 "artifact": rust_libraries.name,
                 "sha256": hashlib.sha256(rust_libraries.read_bytes()).hexdigest(),
-                "source_commit": os.environ["GITHUB_SHA"],
+                "source_commit": os.environ["RELEASE_SOURCE_SHA"],
                 "packages": [
                   "proctoring-contracts",
                   "proctoring-client-core",
@@ -579,7 +691,7 @@ jobs:
                   "toolkit_artifact": desktop_toolkit.name,
                   "toolkit_sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
                   "toolkit_version": version,
-                  "source_commit": os.environ["GITHUB_SHA"],
+                  "source_commit": os.environ["RELEASE_SOURCE_SHA"],
                   "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
                   "reason": "Linux packages are cold-start checked, Windows NSIS installers are exercised under Wine, and macOS DMGs are checked for integrity, architecture, version and identity. Code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates.",
               },
@@ -592,18 +704,20 @@ jobs:
           Path("dist/compatibility.json").write_text(json.dumps(compatibility, indent=2) + "\n")
           build = {
               "version": version,
-              "source_commit": os.environ["GITHUB_SHA"],
+              "source_commit": os.environ["RELEASE_SOURCE_SHA"],
               "qualification_scope": "virtualized-ci-only",
               "github_actions": json.loads(Path("dist/release-ci-evidence.json").read_text()),
+              "publisher_workflow_source_commit": os.environ["PUBLISHER_SOURCE_SHA"],
+              "artifact_workflow_run_id": os.environ["RELEASE_ARTIFACT_RUN_ID"],
               "release_workflow": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
               "container_image": image,
-              "container_source_commit": os.environ["GITHUB_SHA"],
+              "container_source_commit": os.environ["RELEASE_SOURCE_SHA"],
               "container_digest": digest,
               "platform_entitlements_image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
-              "platform_entitlements_source_commit": os.environ["GITHUB_SHA"],
+              "platform_entitlements_source_commit": os.environ["RELEASE_SOURCE_SHA"],
               "platform_entitlements_digest": platform_digest,
               "analysis_worker_image": f"ghcr.io/{owner}/proctoring-analysis-worker",
-              "analysis_worker_source_commit": os.environ["GITHUB_SHA"],
+              "analysis_worker_source_commit": os.environ["RELEASE_SOURCE_SHA"],
               "analysis_worker_digest": worker_digest,
               "chart": f"oci://ghcr.io/{owner}/charts/proctoring:{version}",
               "chart_digest": chart_digest,
@@ -627,5 +741,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag --prerelease \
+          gh release create "$RELEASE_TAG" dist/* --generate-notes --verify-tag --prerelease \
             --notes 'Documentation and compatibility guides are available at https://beloai.github.io/proctoring/.'
+
+      - name: Retain incomplete release bundle for recovery
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: incomplete-release-bundle-${{ github.run_attempt }}
+          path: dist
+          if-no-files-found: ignore
+          retention-days: 5

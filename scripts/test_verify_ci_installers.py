@@ -1,7 +1,11 @@
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -71,3 +75,39 @@ class VerifyInstallerInventory(unittest.TestCase):
                 {artifact["artifact"] for artifact in artifacts if "macos-dmg" in artifact["artifact"]},
                 {"desktop-test-macos-dmg-arm64", "desktop-test-macos-dmg-x64"},
             )
+
+    def test_publisher_accepts_original_metadata_without_architecture(self) -> None:
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text()
+        step = workflow.split("      - name: Attach desktop installers to the release bundle\n", 1)[1]
+        assembly = textwrap.dedent(step.split("          python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            installers = root / "installers"
+            installers.mkdir()
+            self.inventory(installers, "release")
+            for path in installers.glob("*/build.json"):
+                metadata = json.loads(path.read_text())
+                metadata["version"] = "0.1.5"
+                self.assertNotIn("architecture", metadata)
+                path.write_text(json.dumps(metadata))
+            runner = root / "runner"
+            runner.mkdir()
+            (runner / "release-installers.json").write_text(json.dumps({
+                "installers": verify(installers, "release", SHA, RUN),
+            }))
+            (root / "dist").mkdir()
+            subprocess.run([sys.executable, "-c", assembly], cwd=root, check=True,
+                           env={**os.environ, "INSTALLERS_DIR": str(installers),
+                                "RUNNER_TEMP": str(runner), "VERSION": "0.1.5"})
+            packages = json.loads((root / "dist/desktop-installers.json").read_text())
+            self.assertEqual(len(packages), 7)
+            for package in packages:
+                expected = "arm64" if package["runner"] == "macos-15" else "x86_64"
+                self.assertEqual(package["architecture"], expected)
+                self.assertEqual(package["source_sha"], SHA)
+                self.assertEqual(package["version"], "0.1.5")
+                self.assertEqual(hashlib.sha256((root / "dist" / package["file"]).read_bytes()).hexdigest(),
+                                 package["sha256"])
+                original = installers / package["artifact"] / "build.json"
+                attached = root / "dist" / f"build-{package['artifact']}.json"
+                self.assertEqual(original.read_bytes(), attached.read_bytes())
