@@ -70,7 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
-          key: desktop-${{ runner.os }}-${{ runner.arch }}
+          key: desktop-installer-${{ matrix.runner }}-${{ matrix.format }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
