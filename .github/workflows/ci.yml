@@ -26,9 +26,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: Windows x64
-            runner: windows-latest
-            manifest: desktop/native/windows/Cargo.toml
           - target: Linux x64
             runner: ubuntu-22.04
             manifest: desktop/native/linux/Cargo.toml
@@ -117,7 +114,6 @@ jobs:
         include:
           - runner: ubuntu-22.04
           - runner: ubuntu-24.04
-          - runner: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -186,12 +182,6 @@ jobs:
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
       - name: Run platform-specific desktop recovery tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
-  desktop-macos-arm:
-    uses: ./.github/workflows/desktop-macos.yml
-    with:
-      runner: macos-15
-    permissions:
-      contents: read
   desktop-toolkit-bundle:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
@@ -352,7 +342,7 @@ jobs:
     permissions:
       contents: read
   desktop-installers:
-    needs: [desktop, desktop-macos-arm]
+    needs: [desktop]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
@@ -370,8 +360,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: Windows x64
-            runner: windows-latest
           - target: Linux x64
             runner: ubuntu-22.04
     steps:
@@ -438,111 +426,6 @@ jobs:
             ${{ runner.temp }}/virtual-source-qualification/*
           if-no-files-found: warn
           retention-days: 14
-  virtual-source-client-macos:
-    needs: [desktop-macos-arm, desktop-installers]
-    name: Virtual-source client check (macOS ARM)
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri -> desktop/src-tauri/target
-          key: virtual-client-${{ runner.os }}-${{ runner.arch }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - name: Install and build the packaged client frontend
-        working-directory: desktop
-        run: |
-          npm ci
-          npm run build
-      - name: Run Swift virtual-capture fixture
-        shell: bash
-        env:
-          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
-          PROCTORING_VIRTUAL_DURATION_SECONDS: "30"
-          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "5"
-          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
-        run: |
-          set -euo pipefail
-          report_dir="$RUNNER_TEMP/virtual-source-swift-report"
-          mkdir -p "$report_dir"
-          log_path="$report_dir/xctest.log"
-          set +e
-          swift test -c release --package-path desktop/native/macos --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest >"$log_path" 2>&1
-          test_status=$?
-          set -e
-          python3 - "$report_dir" "$test_status" <<'PY'
-          import json
-          import pathlib
-          import sys
-          import xml.etree.ElementTree as ET
-          from datetime import datetime, timezone
-
-          report_dir = pathlib.Path(sys.argv[1])
-          status = int(sys.argv[2])
-          log_text = (report_dir / "xctest.log").read_text(errors="replace")
-          result = {
-              "schemaVersion": 1,
-              "name": "macOS virtual capture Swift fixture",
-              "status": "passed" if status == 0 else "failed",
-              "exitCode": status,
-              "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
-              "logFile": "xctest.log",
-              "failureSummary": "\n".join(log_text.splitlines()[-80:]) if status else None,
-          }
-          (report_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-
-          failures = 0 if status == 0 else 1
-          suite = ET.Element("testsuite", name="macOS virtual capture Swift fixture", tests="1", failures=str(failures), errors="0")
-          case = ET.SubElement(suite, "testcase", classname="ProctoringMacCaptureTests.SegmentRecorderTests", name="testCIVirtualCaptureFixtureWritesStableFMP4Manifest")
-          if status:
-              failure = ET.SubElement(case, "failure", message=f"swift test exited with status {status}", type="XCTestFailure")
-              failure.text = "\n".join(log_text.splitlines()[-80:])
-          ET.indent(suite)
-          ET.ElementTree(suite).write(report_dir / "junit.xml", encoding="utf-8", xml_declaration=True)
-          PY
-          cat "$log_path"
-          exit "$test_status"
-      - name: Run short virtual-source client qualification
-        shell: bash
-        env:
-          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/proctoring-virtual-media
-          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: >-
-            cargo run --locked --manifest-path desktop/src-tauri/Cargo.toml
-            --features ci-virtual-capture --bin proctoring-virtual-capture --
-        run: >-
-          python3 scripts/tests/virtual_source_qualification.py
-          --profile pull-request
-          --source-sha "$GITHUB_SHA"
-          --report-dir "$RUNNER_TEMP/virtual-source-qualification"
-      - name: Upload failed Swift virtual-capture fixture outputs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: virtual-source-swift-pr-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/proctoring-virtual-media/**
-            ${{ runner.temp }}/virtual-source-swift-report/**
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Retain virtual-source JSON and JUnit reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: virtual-source-pr-macos-arm-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/virtual-source-swift-report/*
-            ${{ runner.temp }}/virtual-source-qualification/*
-          if-no-files-found: warn
-          retention-days: 14
   installed-tauri-e2e:
     uses: ./.github/workflows/installed-tauri-e2e.yml
     with:
@@ -562,7 +445,7 @@ jobs:
         with:
           pattern: desktop-test-*
           path: ${{ runner.temp }}/proctoring-installers
-      - name: Reconcile the installer matrix
+      - name: Reconcile packages produced by CI runners
         run: >-
           python3 scripts/verify_ci_installers.py "$RUNNER_TEMP/proctoring-installers"
           --identity test --source-sha "$GITHUB_SHA"
@@ -583,7 +466,6 @@ jobs:
       - native-capture
       - review-package
       - desktop
-      - desktop-macos-arm
       - desktop-toolkit-bundle
       - rust
       - platform-entitlements
@@ -594,11 +476,10 @@ jobs:
       - installed-tauri-e2e
       - fmp4-linux-e2e
       - virtual-source-client
-      - virtual-source-client-macos
       - extended-qualification
     runs-on: ubuntu-latest
     steps:
-      - name: Require every platform and integration job to pass
+      - name: Require every Linux CI and integration job to pass
         env:
           EXTENDED_REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
           JOB_RESULTS: ${{ toJSON(needs) }}

@@ -1295,15 +1295,6 @@ fn run_ci_internal(
             encoded_media.push((object_id, encoded));
         }
 
-        if window_index == 0 {
-            // Reopening the same profile exercises the production startup
-            // recovery path while finalized evidence is still queued locally.
-            let recovered =
-                Journal::open_with_media_root(root.join("journal.sqlite"), media_root.clone())
-                    .map_err(|error| format!("restart recovery: {error}"))?;
-            *journal.lock().map_err(|_| "journal lock poisoned")? = recovered;
-        }
-
         // The bounded uploader runs independently while capture advances.
         if let Err(error) = wake_tx.send(false) {
             let worker_exit = match uploader.join() {

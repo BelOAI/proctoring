@@ -65,7 +65,7 @@ jobs:
   build:
     name: Build ${{ matrix.component }} (linux/${{ matrix.arch }})
     if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -74,12 +74,7 @@ jobs:
       fail-fast: false
       matrix:
         component: [server, analysis-worker, platform-entitlements]
-        arch: [amd64, arm64]
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        arch: [amd64]
     env:
       ARCH: ${{ matrix.arch }}
       COMPONENT: ${{ matrix.component }}

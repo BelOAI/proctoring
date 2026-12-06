@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-analysis-runtime"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "image",
  "libloading",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-contracts"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-windows-capture"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "proctoring-analysis-runtime",
  "proctoring-contracts",

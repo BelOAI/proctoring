@@ -18,7 +18,7 @@ jobs:
   build:
     name: Build ${{ matrix.component }} (linux/${{ matrix.arch }})
     if: github.repository == 'BelOAI/proctoring' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -27,12 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         component: [server, analysis-worker, platform-entitlements]
-        arch: [amd64, arm64]
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        arch: [amd64]
     env:
       IMAGE: ghcr.io/beloai/proctoring-${{ matrix.component }}
     steps:
@@ -87,7 +82,7 @@ jobs:
           overwrite: true
 
   assemble:
-    name: Assemble and verify native image indexes
+    name: Verify amd64 image indexes
     needs: [build]
     runs-on: ubuntu-24.04
     permissions:
@@ -112,35 +107,27 @@ jobs:
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-      - name: Merge the checked platform digests
+      - name: Verify the checked platform digests
         id: indexes
         shell: bash
         run: |
           set -euo pipefail
           for component in server analysis-worker platform-entitlements; do
             image="ghcr.io/beloai/proctoring-$component"
-            references=()
-            manifests=()
-            for arch in amd64 arm64; do
-              input="$RUNNER_TEMP/release-images/$component-$arch.json"
-              jq -e --arg source "$GITHUB_SHA" --arg component "$component" --arg arch "$arch" '
-                .source == $source and .component == $component and .arch == $arch
-                and (.index | test("^sha256:[0-9a-f]{64}$"))
-                and (.digest | test("^sha256:[0-9a-f]{64}$"))
-              ' "$input" >/dev/null
-              references+=("$image@$(jq -r '.index' "$input")")
-              manifests+=("$(jq -r '.digest' "$input")")
-            done
-            candidate="$image:release-index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            docker buildx imagetools create --tag "$candidate" "${references[@]}"
-            digest="$(oras resolve "$candidate")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            docker buildx imagetools inspect --raw "$image@$digest" \
-              | jq -e --arg amd64 "${manifests[0]}" --arg arm64 "${manifests[1]}" '
-                any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64)
-                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
-                and any(.manifests[]; .annotations["vnd.docker.reference.digest"] == $amd64)
-                and any(.manifests[]; .annotations["vnd.docker.reference.digest"] == $arm64)
+            input="$RUNNER_TEMP/release-images/$component-amd64.json"
+            jq -e --arg source "$GITHUB_SHA" --arg component "$component" '
+              .source == $source and .component == $component and .arch == "amd64"
+              and (.index | test("^sha256:[0-9a-f]{64}$"))
+              and (.digest | test("^sha256:[0-9a-f]{64}$"))
+            ' "$input" >/dev/null
+            digest="$(jq -r .index "$input")"
+            platform_manifest="$(jq -r .digest "$input")"
+            docker buildx imagetools inspect --raw "$image@$digest"               | jq -e --arg target "$platform_manifest" '
+                [.manifests[] | select(.platform.os == "linux")] as $platforms
+                | ($platforms | length) == 1
+                and $platforms[0].platform.architecture == "amd64"
+                and $platforms[0].digest == $target
+                and any(.manifests[]; .annotations["vnd.docker.reference.digest"] == $target)
               '
             echo "${component//-/_}=$digest" >> "$GITHUB_OUTPUT"
           done

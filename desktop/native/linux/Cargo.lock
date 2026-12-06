@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-analysis-runtime"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "image",
  "libloading",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-linux-capture"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "ashpd",
  "cpal",

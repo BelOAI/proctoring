@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${CI:-}" == true || "${GITHUB_ACTIONS:-}" == true ]]; then
+  echo "Run this command manually from FRA1." >&2
+  exit 2
+fi
+
+action=${1:-}
+case "$action" in
+  migrate|deploy) ;;
+  *) echo "Usage: fra1-release migrate|deploy" >&2; exit 2 ;;
+esac
+
+context=${KUBE_CONTEXT:?Set KUBE_CONTEXT to the production Kubernetes context}
+chart=${CHART_PACKAGE:?Set CHART_PACKAGE to the verified local chart package}
+expected=${CHART_SHA256:?Set CHART_SHA256 to the published chart package SHA-256}
+values=${VALUES_FILE:?Set VALUES_FILE to the private FRA1 settings file}
+namespace=${NAMESPACE:-proctoring}
+release=${RELEASE_NAME:-proctoring}
+[[ "$expected" =~ ^[a-f0-9]{64}$ && -f "$chart" && -r "$values" ]]
+actual="$(sha256sum < "$chart")"
+[[ "${actual%% *}" == "$expected" ]] || { echo "Chart checksum mismatch" >&2; exit 1; }
+
+kube=(kubectl --context "$context" --namespace "$namespace")
+helm_options=(--kube-context "$context" --namespace "$namespace" --values "$values"
+  --set image.requireDigest=true --set images.analysisWorker.requireDigest=true
+  --set images.platformEntitlements.requireDigest=true)
+rendered="$(mktemp)"
+trap 'rm -f "$rendered"' EXIT
+helm template "$release" "$chart" "${helm_options[@]}" > "$rendered"
+jobs="$("${kube[@]}" create --dry-run=client --filename "$rendered" --output json | jq -cs '
+  [map(if .kind == "List" then .items else [.] end) | add | .[] | select(.kind == "Job" and .metadata.annotations["helm.sh/hook"] == "pre-install,pre-upgrade")]
+')"
+jq -e 'length >= 1 and all(.[]; .spec.template.spec.containers[0].image | test("@sha256:[a-f0-9]{64}$"))' <<< "$jobs" >/dev/null
+while IFS= read -r spec; do
+  spec_sha="$(jq -Sc . <<< "$spec" | sha256sum)"
+  name="$(jq -r '.metadata.name' <<< "$spec")-${spec_sha:0:12}"
+  if [[ "$action" == migrate ]] && ! "${kube[@]}" get job "$name" >/dev/null 2>&1; then
+    jq --arg name "$name" '
+      .metadata.name = $name
+      | del(.metadata.annotations)
+      | .spec.ttlSecondsAfterFinished = 604800
+    ' <<< "$spec" | "${kube[@]}" create --filename -
+  fi
+  "${kube[@]}" wait --for=condition=complete --timeout=10m "job/$name"
+  "${kube[@]}" logs "job/$name"
+done < <(jq -c '.[]' <<< "$jobs")
+
+if [[ "$action" == deploy ]]; then
+  helm upgrade --install "$release" "$chart" "${helm_options[@]}" --no-hooks --wait --timeout 10m
+  "${kube[@]}" rollout status "deployment/$release" --timeout=2m
+  helm history "$release" --kube-context "$context" --namespace "$namespace"
+  curl --fail --silent --show-error --max-time 10 https://proctoring.beloai.by/healthz
+fi

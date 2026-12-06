@@ -328,6 +328,14 @@ async fn apply_migrations(database_url: &str) -> Result<(), Box<dyn std::error::
         .connect_with(database_url.parse::<PgConnectOptions>()?)
         .await?;
     sqlx::migrate!("./migrations").run(&db).await?;
+    let version: i64 =
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&db)
+            .await?;
+    tracing::info!(
+        schema_version = version,
+        "entitlement database migration verified"
+    );
     db.close().await;
     Ok(())
 }
