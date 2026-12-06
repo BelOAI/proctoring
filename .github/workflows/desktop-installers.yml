@@ -109,8 +109,8 @@ jobs:
           chmod +x "$script"
           sudo "$script" 22
           sudo apt-get install -y clang-22
-          echo "CC=clang-22" >> "$GITHUB_ENV"
-          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          echo "CC=clang-cl-22" >> "$GITHUB_ENV"
+          echo "CXX=clang-cl-22" >> "$GITHUB_ENV"
       - name: Install desktop dependencies
         run: npm ci --prefix desktop
       - name: Select unsigned identity and updater policy
@@ -164,8 +164,15 @@ jobs:
         if: matrix.format == 'nsis'
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm nsis nsis-pluginapi wine64 xvfb file xauth
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22 lld-22 llvm-22 nsis nsis-pluginapi wine64 xvfb file xauth
+          echo "CC=clang-cl-22" >> "$GITHUB_ENV"
+          echo "CXX=clang-cl-22" >> "$GITHUB_ENV"
           rustup target add x86_64-pc-windows-msvc
           cargo install --locked --version 0.24.2 cargo-xwin
       - name: Build Windows NSIS installer
