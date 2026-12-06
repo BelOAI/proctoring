@@ -1374,13 +1374,10 @@ async fn complete_evidence(
     if !valid_sha256(&body.sha256) {
         return Err(invalid_request());
     }
-    // Serialize direct verification with multipart start. `start_upload`
-    // takes this same evidence-row lock before changing object_key, so the
-    // key we HEAD cannot become a retired direct-upload key while verification
-    // is in flight.
-    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let row = sqlx::query_as::<_, (String,String,String,i64,Option<String>,Option<chrono::DateTime<chrono::Utc>>,String)>("SELECT object_key,sha256,content_md5,size_bytes,storage_etag,verified_at,state FROM evidence_objects WHERE session_id=$1 AND object_id=$2 FOR UPDATE")
-        .bind(session_id).bind(object_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(not_found)?;
+    // Read the immutable upload expectations without holding a database
+    // transaction while waiting for the object store.
+    let row = sqlx::query_as::<_, (String,String,String,i64,Option<String>,Option<chrono::DateTime<chrono::Utc>>,String)>("SELECT object_key,sha256,content_md5,size_bytes,storage_etag,verified_at,state FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+        .bind(session_id).bind(object_id).fetch_optional(&state.db).await.map_err(|_| unavailable())?.ok_or_else(not_found)?;
     if row.1 != body.sha256 {
         return Err(conflict());
     }
@@ -1390,7 +1387,7 @@ async fn complete_evidence(
         )
         .bind(session_id)
         .bind(object_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&state.db)
         .await
         .map_err(|_| unavailable())?;
         let integrity_verification = integrity_verification_for_verified_object(
@@ -1400,7 +1397,6 @@ async fn complete_evidence(
                 .as_ref()
                 .map(|(state, etag)| (state.as_str(), etag.as_deref())),
         )?;
-        tx.commit().await.map_err(|_| unavailable())?;
         return Ok(Json(EvidenceReceipt {
             object_id,
             state: EvidenceState::Verified,
@@ -1420,7 +1416,7 @@ async fn complete_evidence(
     )
     .bind(session_id)
     .bind(object_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&state.db)
     .await
     .map_err(|_| unavailable())?;
     if multipart_in_progress {
@@ -1453,14 +1449,45 @@ async fn complete_evidence(
         return Err(integrity_error());
     }
     let etag = head.e_tag().unwrap_or_default().to_owned();
-    let current: (String, String) = sqlx::query_as(
-        "SELECT state,object_key FROM evidence_objects WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
+    // Reacquire the row lock after provider verification and fence against
+    // retries or a multipart upload replacing the direct-upload object key.
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let current: (String, String, Option<chrono::DateTime<chrono::Utc>>, Option<String>) = sqlx::query_as(
+        "SELECT state,object_key,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
     )
     .bind(session_id)
     .bind(object_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
+    if current.0 == "verified" {
+        let multipart = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
+        )
+        .bind(session_id)
+        .bind(object_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+        let integrity_verification = integrity_verification_for_verified_object(
+            &row.1,
+            current.3.as_deref(),
+            multipart
+                .as_ref()
+                .map(|(state, etag)| (state.as_str(), etag.as_deref())),
+        )?;
+        tx.commit().await.map_err(|_| unavailable())?;
+        return Ok(Json(EvidenceReceipt {
+            object_id,
+            state: EvidenceState::Verified,
+            size_bytes: row.3 as u64,
+            integrity_verification,
+            sha256: row.1,
+            verified_at: current.2.map(|at| at.timestamp()),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        }));
+    }
     if current.0 != "uploading" || current.1 != row.0 {
         return Err(conflict());
     }
