@@ -108,3 +108,10 @@ An explicit `PROCTORING_WORKER_STATE_DIR` in `analysisWorker.extraEnv`
 preserves the operator's existing path and disables automatic migration.
 For that configuration, provision a private directory writable by UID 10001
 before starting the worker.
+
+### TLS trust for private API endpoints
+
+The worker loads platform CA roots. For an API signed by a private CA, mount
+an appropriate PEM trust bundle read-only and set `SSL_CERT_FILE` through
+`analysisWorker.extraEnv`. Include every CA needed by the API and storage
+endpoints. HTTPS certificate and hostname verification remain enforced.
