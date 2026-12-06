@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{env, sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 mod analysis;
@@ -192,6 +192,7 @@ struct OidcVerifier {
     allowed_algorithms: Vec<Algorithm>,
     client: reqwest::Client,
     keys: Arc<RwLock<Option<(std::time::Instant, Vec<Jwk>)>>>,
+    keys_refresh: Arc<Mutex<()>>,
 }
 
 struct OidcAnalysisAuthorizer {
@@ -377,6 +378,15 @@ fn admission_binding_matches(
 }
 
 impl OidcVerifier {
+    async fn cached_jwks(&self) -> Option<Vec<Jwk>> {
+        self.keys
+            .read()
+            .await
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() <= Duration::from_secs(300))
+            .map(|(_, keys)| keys.clone())
+    }
+
     fn proctoring_entitlements(&self, claims: &HostClaims) -> Result<Vec<Entitlement>, ApiError> {
         let mut value = serde_json::Value::Object(claims.additional.clone());
         for segment in &self.proctoring_claim_path {
@@ -414,12 +424,16 @@ impl OidcVerifier {
             return Err(unauthorized());
         }
         let kid = header.kid.ok_or_else(unauthorized)?;
-        let keys = {
-            let mut cache = self.keys.write().await;
-            if cache
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(300))
-            {
+        let keys = if let Some(keys) = self.cached_jwks().await {
+            keys
+        } else {
+            // Refresh the remote JWKS outside the read lock, but coalesce
+            // concurrent cache misses so an admission burst performs one
+            // network request instead of serializing behind a write lock.
+            let _refresh = self.keys_refresh.lock().await;
+            if let Some(keys) = self.cached_jwks().await {
+                keys
+            } else {
                 let response = self
                     .client
                     .get(&self.jwks_url)
@@ -430,9 +444,10 @@ impl OidcVerifier {
                     return Err(unavailable());
                 }
                 let set = response.json::<JwkSet>().await.map_err(|_| unavailable())?;
-                *cache = Some((std::time::Instant::now(), set.keys));
+                let keys = set.keys;
+                *self.keys.write().await = Some((std::time::Instant::now(), keys.clone()));
+                keys
             }
-            cache.as_ref().unwrap().1.clone()
         };
         let algorithm_name = match header.alg {
             Algorithm::RS256 => "RS256",
@@ -3192,6 +3207,7 @@ async fn main() {
             .build()
             .unwrap(),
         keys: Arc::new(RwLock::new(None)),
+        keys_refresh: Arc::new(Mutex::new(())),
     };
     let s3_endpoint =
         env::var("S3_ENDPOINT").expect("S3_ENDPOINT is required (R2 S3-compatible endpoint)");
@@ -3756,6 +3772,7 @@ mod playback_tests {
             allowed_algorithms: vec![Algorithm::RS256],
             client: reqwest::Client::new(),
             keys: Arc::new(RwLock::new(None)),
+            keys_refresh: Arc::new(Mutex::new(())),
         }
     }
 
@@ -3811,6 +3828,7 @@ mod playback_tests {
             allowed_algorithms: vec![Algorithm::RS256],
             client: reqwest::Client::new(),
             keys: Arc::new(RwLock::new(None)),
+            keys_refresh: Arc::new(Mutex::new(())),
         }
     }
 
@@ -3827,11 +3845,18 @@ mod playback_tests {
                 "use": "sig"
             }]
         });
+        let jwks_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_jwks_requests = jwks_requests.clone();
         let app = Router::new().route(
             "/jwks",
             get(move || {
                 let jwks = jwks.clone();
-                async move { Json(jwks) }
+                let jwks_requests = handler_jwks_requests.clone();
+                async move {
+                    jwks_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Json(jwks)
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3848,6 +3873,14 @@ mod playback_tests {
             now + 300,
             None,
         ));
+        let validations =
+            futures_util::future::join_all((0..50).map(|_| verifier.validate(&valid))).await;
+        assert!(validations.into_iter().all(|result| result.is_ok()));
+        assert_eq!(
+            jwks_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent cache misses should share one JWKS refresh"
+        );
         let claims = verifier.validate(&valid).await.unwrap();
         assert_eq!(claims.sub, "participant-subject");
         assert_eq!(verifier.proctoring_entitlements(&claims).unwrap().len(), 1);
