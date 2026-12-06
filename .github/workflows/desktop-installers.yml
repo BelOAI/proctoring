@@ -256,7 +256,7 @@ jobs:
           arch=arm64
           [[ "${{ matrix.runner }}" != macos-15-intel ]] || arch=x86_64
           executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
-          lipo -verify_arch "$arch" "$app/Contents/MacOS/$executable"
+          lipo "$app/Contents/MacOS/$executable" -verify_arch "$arch"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$(node -p 'require("./desktop/package.json").version')"
           identifier=by.beloai.proctoring
           [[ "$BUILD_IDENTITY" != test ]] || identifier=com.beloai.proctoring.ci
