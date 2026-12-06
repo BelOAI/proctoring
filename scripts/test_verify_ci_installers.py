@@ -60,3 +60,14 @@ class VerifyInstallerInventory(unittest.TestCase):
             manifest.write_text(manifest.read_text().replace("ubuntu-24.04", "windows-latest"))
             with self.assertRaisesRegex(ValueError, "mismatched runner"):
                 verify(root, "release", SHA, RUN)
+
+    def test_test_identity_includes_both_macos_architectures(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.inventory(root, "test")
+            artifacts = verify(root, "test", SHA, RUN)
+            self.assertEqual(len(artifacts), 7)
+            self.assertEqual(
+                {artifact["artifact"] for artifact in artifacts if "macos-dmg" in artifact["artifact"]},
+                {"desktop-test-macos-dmg-arm64", "desktop-test-macos-dmg-x64"},
+            )

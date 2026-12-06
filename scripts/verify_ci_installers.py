@@ -21,7 +21,6 @@ MATRIX = {
 def verify(root, identity, source_sha, run_url):
     expected = {
         f"desktop-{identity}-{target}": spec for target, spec in MATRIX.items()
-        if identity == "release" or not target.startswith("macos-")
     }
     observed = {path.name for path in root.iterdir()}
     if observed != expected.keys():
