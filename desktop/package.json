@@ -1,6 +1,6 @@
 {
   "name": "@beloai/proctoring-desktop",
-  "version": "2026.12.6",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "scripts": {
