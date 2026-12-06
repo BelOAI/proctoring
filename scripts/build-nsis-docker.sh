@@ -22,7 +22,7 @@ docker run --rm --platform linux/amd64 --name proctoring-nsis-build \
     installer=$(find /build/x86_64-pc-windows-msvc/release/bundle/nsis -name "*.exe" -type f -print -quit)
     test -n "$installer"
     export WINEPREFIX=/tmp/proctoring-wine WINEARCH=win64 WINEDEBUG=-all
-    xvfb-run -a wine reg add "HKLM\Software\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv /d 135.0.0.0 /f
+    xvfb-run -a wine reg query "HKCU\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv /reg:32
     xvfb-run -a timeout 90s wine "$installer" /S "/D=C:\ProctoringSmoke"
     installed=$(find "$WINEPREFIX/drive_c/ProctoringSmoke" -iname "proctoring*.exe" -type f -print -quit)
     file "$installed" | grep -F "PE32+ executable"

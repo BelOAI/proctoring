@@ -78,6 +78,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          cache-on-failure: true
           key: desktop-installer-${{ matrix.runner }}-${{ matrix.format }}
       - uses: actions/setup-node@v4
         with:
@@ -305,11 +306,15 @@ jobs:
           set -euo pipefail
           installer="$(find desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -name '*.exe' -type f -print -quit)"
           test -n "$installer"
-          export WINEPREFIX="$RUNNER_TEMP/proctoring-wine" WINEARCH=win64 WINEDEBUG=-all
+          export WINEPREFIX="$RUNNER_TEMP/proctoring-wine" WINEARCH=win64 WINEDEBUG=+seh
           # Treat WebView2 as present for the installer smoke. Wine does not
           # qualify WebView2 or native Windows capture.
-          xvfb-run -a wine reg add 'HKLM\Software\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' /v pv /d 135.0.0.0 /f
-          xvfb-run -a timeout 90s wine "$installer" /S '/D=C:\ProctoringSmoke' >"$RUNNER_TEMP/proctoring-nsis-install.log" 2>&1
+          xvfb-run -a wine reg query 'HKCU\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' /v pv /reg:32
+          if ! xvfb-run -a timeout 90s wine "$installer" /S '/D=C:\ProctoringSmoke' >"$RUNNER_TEMP/proctoring-nsis-install.log" 2>&1; then
+            cat "$RUNNER_TEMP/proctoring-nsis-install.log"
+            find "$WINEPREFIX/drive_c/ProctoringSmoke" -maxdepth 2 -type f -print || true
+            exit 1
+          fi
           installed="$(find "$WINEPREFIX/drive_c/ProctoringSmoke" -iname 'proctoring*.exe' -type f -print -quit)"
           test -n "$installed"
           file "$installed" | grep -F 'PE32+ executable'
