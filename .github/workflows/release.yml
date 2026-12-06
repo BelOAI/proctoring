@@ -581,7 +581,7 @@ jobs:
                   "toolkit_version": version,
                   "source_commit": os.environ["GITHUB_SHA"],
                   "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
-                  "reason": "Installers are built and cold-start checked; code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates.",
+                  "reason": "Linux packages are cold-start checked, Windows NSIS installers are exercised under Wine, and macOS DMGs are checked for integrity, architecture, version and identity. Code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates.",
               },
               "models": {
                   "status": "not-published",
