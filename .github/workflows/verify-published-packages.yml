@@ -1,0 +1,100 @@
+name: Verify published evaluation SDKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published evaluation version (X.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@beloai'
+      - name: Verify immutable archives and evaluation metadata
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          version = os.environ['VERSION']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+              raise SystemExit('Expected X.Y.Z version')
+          repository = os.environ['GITHUB_REPOSITORY']
+          owner = repository.split('/')[0].lower()
+          root = Path(os.environ['RUNNER_TEMP']) / 'published-sdk-verification'
+          root.mkdir()
+          assets = root / 'release'
+          downloads = root / 'registry'
+          assets.mkdir()
+          downloads.mkdir()
+
+          def command(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def api(path):
+              return json.loads(command('gh', 'api', path))
+
+          subprocess.run(['gh', 'release', 'download', f'v{version}', '--repo', repository,
+                          '--pattern', f'beloai-proctoring-*-{version}.tgz',
+                          '--pattern', 'build-manifest.json', '--pattern', 'SHA256SUMS',
+                          '--dir', str(assets)], check=True)
+          manifest = json.loads((assets / 'build-manifest.json').read_text())
+          source = api(f'repos/{repository}/commits/v{version}')['sha']
+          assert manifest['version'] == version and manifest['source_commit'] == source
+          checksums = dict(line.split(maxsplit=1)[::-1] for line in
+                           (assets / 'SHA256SUMS').read_text().splitlines())
+          packages = []
+          for package in ('proctoring-sdk', 'proctoring-review'):
+              name = f'@{owner}/{package}'
+              archive = f'{owner}-{package}-{version}.tgz'
+              payload = (assets / archive).read_bytes()
+              sha256 = hashlib.sha256(payload).hexdigest()
+              assert checksums['./' + archive] == sha256
+              import base64
+              expected = 'sha512-' + base64.b64encode(hashlib.sha512(payload).digest()).decode()
+              integrity = json.loads(command('npm', 'view', f'{name}@{version}',
+                                             'dist.integrity', '--json'))
+              tags = json.loads(command('npm', 'view', name, 'dist-tags', '--json'))
+              assert integrity == expected and tags.get('evaluation') == version
+              subprocess.run(['npm', 'pack', f'{name}@{version}', '--pack-destination',
+                              str(downloads)], check=True)
+              assert (downloads / archive).read_bytes() == payload
+              try:
+                  visibility = api(f'orgs/{owner}/packages/npm/{package}')['visibility']
+              except subprocess.CalledProcessError:
+                  visibility = api(f'orgs/{owner}/packages/npm/%40{owner}%2F{package}')['visibility']
+              assert visibility == 'public'
+              packages.append({'name': name, 'version': version, 'sha256': sha256,
+                               'integrity': integrity, 'evaluation_dist_tag': version,
+                               'registry_download_matches_release': True, 'visibility': visibility})
+          report = {'result': 'pass', 'version': version, 'source_sha': source,
+                    'release_workflow': manifest['release_workflow'],
+                    'verification_workflow': f'https://github.com/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}',
+                    'registry': 'https://npm.pkg.github.com', 'packages': packages}
+          (root / 'published-sdk-verification.json').write_text(json.dumps(report, indent=2) + '\n')
+          print(json.dumps(report, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published-sdk-verification-${{ inputs.version }}
+          path: ${{ runner.temp }}/published-sdk-verification/published-sdk-verification.json
+          if-no-files-found: error
