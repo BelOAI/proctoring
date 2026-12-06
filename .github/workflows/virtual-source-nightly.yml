@@ -157,7 +157,7 @@ jobs:
     env:
       FMP4_E2E_REPO: ${{ github.workspace }}
       FMP4_E2E_KEY_DIR: ${{ github.workspace }}/.synthetic-oidc-keys
-      FMP4_E2E_REPORT_DIR: ${{ github.workspace }}/.nightly-companion
+      FMP4_E2E_REPORT_DIR: ${{ github.workspace }}/nightly-companion-raw
       FMP4_E2E_API_PORT: "18080"
     steps:
       - uses: actions/checkout@v4
@@ -229,8 +229,8 @@ jobs:
           name: nightly-companion-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/nightly-companion-report/*
-            ${{ github.workspace }}/.nightly-companion/*
-          if-no-files-found: warn
+            ${{ github.workspace }}/nightly-companion-raw/*
+          if-no-files-found: error
           retention-days: 30
       - name: Stop disposable services and remove test keys
         if: always()
