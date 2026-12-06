@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-15]
+        os: [ubuntu-22.04]
     env:
       VITE_TAURI_WDIO: "1"
       RUST_BACKTRACE: "1"

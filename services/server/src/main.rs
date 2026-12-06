@@ -116,6 +116,11 @@ async fn migrate_database(database_url: &str) -> Result<(), sqlx::Error> {
         .connect(database_url)
         .await?;
     sqlx::migrate!().run(&db).await?;
+    let version: i64 =
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&db)
+            .await?;
+    tracing::info!(schema_version = version, "database migration verified");
     db.close().await;
     Ok(())
 }

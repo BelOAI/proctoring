@@ -120,3 +120,45 @@ connectivity. Then follow the [host integration](../integrate/connect-identity-p
 and [desktop setup](../record/install-desktop.md) tasks to submit and review a synthetic
 recording. For network paths, metrics, upgrades, and recovery, see
 [Operate and recover](operate-and-recover.md).
+
+## BelOAI production on FRA1
+
+Build and publish the chart and images in CI. Install and upgrade the standalone
+Helm release from FRA1. Download the published chart package, compare its digest
+and checksum with the release evidence, and keep production values outside the
+checkout. Set the dedicated Gateway values in that file:
+
+```yaml
+gateway:
+  enabled: true
+  hostname: proctoring.beloai.by
+  name: public
+  namespace: gateway
+  clusterIssuer: letsencrypt
+oidc:
+  issuer: https://auth.beloai.by/ory/hydra/public
+  audience: beloai-proctoring
+  jwksUrl: https://auth.beloai.by/ory/hydra/public/.well-known/jwks.json
+```
+
+Create the proctoring namespace and the separate runtime and migration Secrets
+before running the helper. Confirm that the public Gateway accepts a ListenerSet
+from that namespace. The direct Helm upgrade uses `--no-hooks`; the migration
+subcommand runs the chart's migration jobs as ordinary Kubernetes jobs. Keep
+their templates enabled so the helper can render them.
+
+```sh
+export KUBE_CONTEXT=production
+export VALUES_FILE=/secure/path/proctoring-values.yaml
+export CHART_PACKAGE=/secure/path/proctoring-verified.tgz
+export CHART_SHA256=<published-chart-package-sha256>
+examples/docs/fra1-release migrate
+examples/docs/fra1-release deploy
+```
+
+Save the migration job logs, the schema versions, and the deployed Helm revision
+with the release record. Rehearse legacy data import on a restored copy before
+authorizing a production import. Keep the legacy database and evidence objects
+available until reconciliation and historical playback have passed. Roll back
+the standalone Helm release directly from FRA1 only after checking that the
+previous image supports the applied schema.

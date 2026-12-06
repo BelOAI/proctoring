@@ -115,6 +115,12 @@ ingress:
   annotations: {}
   hosts: []
   tls: []
+gateway:
+  enabled: false
+  hostname: ""
+  name: public
+  namespace: gateway
+  clusterIssuer: ""
 metrics:
   enabled: false
   serviceMonitor:

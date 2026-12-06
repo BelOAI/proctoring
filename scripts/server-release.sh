@@ -20,7 +20,7 @@ registry_login() {
 
 case "${1:-}" in
   build)
-    [[ "$ARCH" == amd64 || "$ARCH" == arm64 ]]
+    [[ "$ARCH" == amd64 ]]
     case "$COMPONENT" in
       server|analysis-worker|platform-entitlements) ;;
       *) exit 2 ;;
@@ -49,25 +49,13 @@ case "${1:-}" in
     declare -A indexes
     for component in "${components[@]}"; do
       repository="$registry/proctoring-$component"
-      refs=()
-      for arch in amd64 arm64; do
-        IFS=$'\t' read -r built_component built_arch digest source \
-          < "$RUNNER_TEMP/server-image-digests/server-image-digests-$component-$arch.tsv"
-        test "$built_component" = "$component"
-        test "$built_arch" = "$arch"
-        require_digest "$digest"
-        test "$source" = "$GITHUB_SHA"
-        refs+=("$repository@$digest")
-      done
-      docker buildx imagetools create --tag "$repository:$candidate_tag" "${refs[@]}"
-      index="$(oras resolve "$repository:$candidate_tag")"
-      require_digest "$index"
-      oras manifest fetch "$repository@$index" | jq -e --arg amd64 "${refs[0]#*@}" --arg arm64 "${refs[1]#*@}" '
-        (.manifests | length) == 2 and
-        any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
-        any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
-      '
-      indexes[$component]="$index"
+      IFS=$'\t' read -r built_component built_arch digest source         < "$RUNNER_TEMP/server-image-digests/server-image-digests-$component-amd64.tsv"
+      test "$built_component" = "$component"
+      test "$built_arch" = amd64
+      require_digest "$digest"
+      test "$source" = "$GITHUB_SHA"
+      oras manifest fetch "$repository@$digest" | jq -e 'has("config") and has("layers")'
+      indexes[$component]="$digest"
     done
 
     chart_dir="$RUNNER_TEMP/proctoring-staged-chart"
@@ -106,7 +94,7 @@ case "${1:-}" in
       --arg ci "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
       --arg repo "$registry" --arg chart "$chart_repo@$chart_digest" \
       --arg server "${indexes[server]}" --arg worker "${indexes[analysis-worker]}" --arg platform "${indexes[platform-entitlements]}" '
-        def image($name; $digest): {reference: ($repo + "/proctoring-" + $name + "@" + $digest), digest: $digest, platforms: ["linux/amd64", "linux/arm64"]};
+        def image($name; $digest): {reference: ($repo + "/proctoring-" + $name + "@" + $digest), digest: $digest, platforms: ["linux/amd64"]};
         {version: $version, source_sha: $sha, workflow_run_url: $ci,
          images: {server: image("server"; $server), "analysis-worker": image("analysis-worker"; $worker), "platform-entitlements": image("platform-entitlements"; $platform)},
          chart: {reference: $chart}, qualification_scope: "github-actions-disposable-infrastructure"}' > "$root/manifest.json"

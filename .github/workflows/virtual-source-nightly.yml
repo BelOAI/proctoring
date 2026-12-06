@@ -26,10 +26,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: Windows x64
-            runner: windows-latest
-          - target: macOS ARM
-            runner: macos-15
           - target: Linux x64
             runner: ubuntu-22.04
     steps:

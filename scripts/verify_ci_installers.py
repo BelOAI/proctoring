@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that a workflow produced exactly the six expected installer packages."""
+"""Verify the exact installer inventory and Linux build provenance."""
 
 import argparse
 import hashlib
@@ -12,13 +12,16 @@ MATRIX = {
     "linux-deb-ubuntu-24.04": ("ubuntu-24.04", "deb", ".deb"),
     "linux-rpm": ("ubuntu-22.04", "rpm", ".rpm"),
     "linux-appimage": ("ubuntu-22.04", "appimage", ".appimage"),
-    "windows-nsis-x64": ("windows-latest", "nsis", ".exe"),
-    "macos-dmg-arm64": ("macos-15", "dmg", ".dmg"),
+    "windows-nsis-x64": ("ubuntu-24.04", "nsis", ".exe"),
+    "macos-dmg-arm64": ("ubuntu-24.04", "dmg", ".dmg"),
 }
 
 
 def verify(root, identity, source_sha, run_url):
-    expected = {f"desktop-{identity}-{target}": spec for target, spec in MATRIX.items()}
+    expected = {
+        f"desktop-{identity}-{target}": spec for target, spec in MATRIX.items()
+        if identity == "release" or target != "macos-dmg-arm64"
+    }
     observed = {path.name for path in root.iterdir()}
     if observed != expected.keys():
         raise ValueError(

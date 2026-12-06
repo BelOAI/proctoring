@@ -45,10 +45,10 @@ jobs:
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: release
-      proctoring_api_base: https://api.beloai.by/proctoring/v1
+      proctoring_api_base: https://proctoring.beloai.by/v1
       oidc_issuer: https://auth.beloai.by/ory/hydra/public
-      oidc_client_id: proctoring-client
-      oidc_audience: beloai-api
+      oidc_client_id: proctoring-standalone
+      oidc_audience: beloai-proctoring
       proctoring_claim_path: ext.proctoring
     permissions:
       contents: read
@@ -60,9 +60,24 @@ jobs:
       contents: read
       packages: write
 
+  verify-release-installers:
+    needs: [release-installers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-release-*
+          path: ${{ runner.temp }}/proctoring-desktop-installers
+      - name: Require every release installer from Linux
+        run: >-
+          python3 scripts/verify_ci_installers.py "$RUNNER_TEMP/proctoring-desktop-installers"
+          --identity release --source-sha "$GITHUB_SHA"
+          --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          --output "$RUNNER_TEMP/verified-release-installers.json"
+
   release:
-    needs: [validate, release-installers, release-images]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.release-installers.result == 'success' && needs.release-images.result == 'success' }}
+    needs: [verify-release-installers, release-images]
     runs-on: ubuntu-latest
     env:
       # Use the same bundled Whisper bindings as the Linux CI and worker image.

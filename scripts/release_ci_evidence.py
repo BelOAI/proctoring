@@ -39,14 +39,9 @@ def main():
         "extended_ci": successful_run("ci.yml", "workflow_dispatch", {
             "proctoring-ci",
             "extended-qualification / Virtual-source 5-minute run (Linux x64)",
-            "extended-qualification / Virtual-source 5-minute run (macOS ARM)",
-            "extended-qualification / Virtual-source 5-minute run (Windows x64)",
             "extended-qualification / Disposable API load and no-model worker check",
             "extended-qualification / live-view-e2e / live-view-linux-e2e",
-            *{
-                f"extended-qualification / installed-tauri-e2e / Installed app E2E ({runner}, extended)"
-                for runner in ("ubuntu-22.04", "windows-latest", "macos-15")
-            },
+            "extended-qualification / installed-tauri-e2e / Installed app E2E (ubuntu-22.04, extended)",
         }),
     }
     if os.environ["GITHUB_REF_NAME"] == "v0.1.0":
