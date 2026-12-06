@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/contracts", "crates/client-core", "crates/analysis-runtime", "crates/entitlements", "services/server", "services/analysis-worker"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.5"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.85"
@@ -14,4 +14,4 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-proctoring-contracts = { path = "crates/contracts", version = "0.1.0" }
+proctoring-contracts = { path = "crates/contracts", version = "0.1.5" }
