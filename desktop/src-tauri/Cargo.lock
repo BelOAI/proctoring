@@ -4529,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-linux-capture"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "ashpd",
  "cpal",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-windows-capture"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "proctoring-analysis-runtime",
  "proctoring-contracts",
