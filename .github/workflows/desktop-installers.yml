@@ -48,6 +48,12 @@ jobs:
             format: dmg
             bundle: dmg
             suffix: macos-dmg-arm64
+            macos_arch: arm64
+          - runner: macos-15-intel
+            format: dmg
+            bundle: dmg
+            suffix: macos-dmg-x64
+            macos_arch: x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -217,6 +223,7 @@ jobs:
         shell: bash
         env:
           BUILD_IDENTITY: ${{ inputs.identity }}
+          EXPECTED_ARCH: ${{ matrix.macos_arch }}
         run: |
           set -euo pipefail
           dmg=$(find desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
@@ -228,9 +235,10 @@ jobs:
           app_dest="$RUNNER_TEMP/Proctoring-$BUILD_IDENTITY.app"
           ditto "$app" "$app_dest"
           hdiutil detach "$RUNNER_TEMP/proctoring-mounted-dmg"
-          open "$app_dest"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_dest/Contents/Info.plist")
           executable_path="$app_dest/Contents/MacOS/$executable"
+          test "$(lipo -archs "$executable_path")" = "$EXPECTED_ARCH"
+          open "$app_dest"
           for i in $(seq 1 45); do
             pid=$(pgrep -f "$executable_path" | head -n 1 || true)
             [[ -n "$pid" ]] && break
@@ -247,10 +255,11 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUNNER_LABEL: ${{ matrix.runner }}
+          RUNNER_ARCHITECTURE: ${{ runner.arch }}
           OUTPUT_DIR: ${{ runner.temp }}/proctoring-installer
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, shutil
+          import hashlib, json, os, shutil, subprocess
           from pathlib import Path
 
           fmt = os.environ["FORMAT"]
@@ -275,6 +284,12 @@ jobs:
               "source_sha": os.environ["SOURCE_SHA"],
               "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
               "runner": os.environ["RUNNER_LABEL"],
+              "architecture": os.environ["RUNNER_ARCHITECTURE"].lower(),
+              "version": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text())["version"],
+              "toolchain": {
+                  "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+                  "node": subprocess.check_output(["node", "--version"], text=True).strip(),
+              },
               "format": fmt,
               "application_identifier": expected_identifier,
               "signed": False,

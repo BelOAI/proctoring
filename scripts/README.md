@@ -121,10 +121,45 @@ capped at 64 KiB. A two-hour, 1,500-session metadata run can be invoked
 with `--sessions 1500 --duration-seconds 7200`; it remains only a control API
 sample and cannot satisfy the full media/live-view capacity gate.
 
+For a 5,000-session control-plane rehearsal, run five generators with
+`--sessions 1000 --duration-seconds 7260` against the same isolated staging
+deployment. Use synchronized host clocks and pass the same future Unix time
+with `--start-at-unix`. Start the generators early enough for all admissions
+to finish before that time. Each generator writes its own report with its
+observed start and dispatch deadline. Verify that the five intervals overlap
+for at least 7,200 seconds and account for the full session count. Evaluate
+each generator against the thresholds and use
+server request histograms for aggregate percentiles.
+
 Remove the temporary key directory after the run. Retain reports only when
 they contain no secrets or production identifiers; synthetic reports must be
 labelled with the server image, chart/database configuration, and run date when
 they are added to a qualification record.
+
+The nightly check uses the `control-load` service in
+`scripts/fmp4_linux_e2e_compose.yml`. Prepare disposable keys in
+`FMP4_E2E_KEY_DIR`, create `FMP4_E2E_REPORT_DIR`, and point
+`FMP4_E2E_REPO` at this checkout. Start the Compose API, PostgreSQL,
+S3Mock, and OIDC services and wait for the API to be ready. Then run
+`docker compose -f scripts/fmp4_linux_e2e_compose.yml run --rm -T control-load`.
+The load generator shares the API container's network namespace, maintains
+the loopback target restriction, and writes `synthetic-api-load.json` to the
+report directory. Use the report's phase and reconciliation results to judge
+the run. For local comparisons, record which other workloads share the Docker
+VM. CPU, memory, and I/O pressure can affect both API latency and the driver's
+dispatch timing.
+
+# Native speech-overlap test
+
+To exercise native speech-overlap inference with a deterministic graph, run
+`scripts/models/build_overlap_test_graph.py` in an isolated Python environment with `onnx`
+installed. Configure the resulting file and its SHA-256 as the model, and a
+native ONNX Runtime library and its SHA-256 as the runtime. Use the
+`overlap-probability-20ms-v1` contract, then run
+`cargo test --locked -p proctoring-analysis-runtime --features native-speech-onnx native_onnx_contract_runs_synthetic_waveform -- --ignored`.
+The fixture uses mean absolute amplitude to exercise native tensor execution,
+timeline mapping, and interval merging. Detector accuracy requires labeled
+audio and an approved model.
 
 # Linux fMP4 API, storage, and validation E2E
 

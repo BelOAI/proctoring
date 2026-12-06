@@ -22,12 +22,20 @@ by the script until an upstream-supported and qualified build is selected.
 The face task header is a C++ header with `extern "C"` functions, but
 `MpFaceLandmarkerOptions` contains C++ default member initializers. Rust must
 not mirror that struct with a hand-written `repr(C)` definition. Any Rust
-binding should call a small C++ adapter that includes the pinned upstream
-headers and exposes only an explicitly C-compatible adapter ABI. This folder
-does not yet ship such an adapter or expose gaze estimates: the C API returns
-face landmarks and optional blendshapes/transformation matrices, not gaze.
-The model artifact and a validated gaze estimator remain separate required
-inputs.
+binding calls a deployer-provisioned C++ adapter that includes the pinned
+upstream headers and implements [the gaze adapter ABI](gaze_adapter.h). The
+adapter must provide refined landmarks and independently validated gaze
+confidence. The approved adapter binary, model, and quality evidence are
+deployment inputs.
+
+`test_gaze_adapter.c` is a deterministic ABI test fixture. Compile it as a
+shared library, then configure its path and digest as the adapter. Configure
+a one-byte fixture model containing decimal 42 and its digest as the model,
+and set a synthetic model ID and version. Run
+`cargo test --locked -p proctoring-analysis-runtime native_gaze_adapter_delivers_transient_features -- --ignored`
+from the repository root. The test exercises loading, landmark conversion,
+and the no-face state. Physical-device accuracy requires a separate test
+with the approved model and adapter.
 
 ## Build prerequisites
 

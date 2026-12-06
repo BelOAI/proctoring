@@ -11,8 +11,14 @@
 {{- end }}
 {{- end }}
 {{- if .Values.analysisWorker.models.speechOverlap.enabled }}
+{{- if ne .Values.analysisWorker.models.speechOverlap.contract "overlap-probability-20ms-v1" }}
+{{- fail "enabled speech overlap requires the overlap-probability-20ms-v1 model contract" }}
+{{- end }}
 {{- if or (not .Values.analysisWorker.models.speechOverlap.id) (not .Values.analysisWorker.models.speechOverlap.version) (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.analysisWorker.models.speechOverlap.fileName)) (not (regexMatch "^[0-9A-Fa-f]{64}$" .Values.analysisWorker.models.speechOverlap.sha256)) }}
 {{- fail "enabled speech-overlap model requires id, version, a basename fileName, and a 64-character SHA-256 pin" }}
+{{- end }}
+{{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.analysisWorker.models.speechOverlap.runtimeFileName)) (not (regexMatch "^[0-9A-Fa-f]{64}$" .Values.analysisWorker.models.speechOverlap.runtimeSha256)) }}
+{{- fail "enabled speech overlap requires a basename runtimeFileName and a 64-character runtimeSha256 pin" }}
 {{- end }}
 {{- end }}
 apiVersion: v1
@@ -104,6 +110,8 @@ spec:
               value: {{ .Values.analysisWorker.models.whisper.sha256 | quote }}
             {{- end }}
             {{- if .Values.analysisWorker.models.speechOverlap.enabled }}
+            - name: PROCTORING_SPEECH_OVERLAP_MODEL_CONTRACT
+              value: {{ .Values.analysisWorker.models.speechOverlap.contract | quote }}
             - name: PROCTORING_SPEECH_OVERLAP_MODEL_PATH
               value: {{ printf "%s/%s" .Values.analysisWorker.models.mountPath .Values.analysisWorker.models.speechOverlap.fileName | quote }}
             - name: PROCTORING_SPEECH_OVERLAP_MODEL_ID
@@ -112,6 +120,10 @@ spec:
               value: {{ .Values.analysisWorker.models.speechOverlap.version | quote }}
             - name: PROCTORING_SPEECH_OVERLAP_MODEL_SHA256
               value: {{ .Values.analysisWorker.models.speechOverlap.sha256 | quote }}
+            - name: PROCTORING_ONNXRUNTIME_LIBRARY
+              value: {{ printf "%s/%s" .Values.analysisWorker.models.mountPath .Values.analysisWorker.models.speechOverlap.runtimeFileName | quote }}
+            - name: PROCTORING_ONNXRUNTIME_LIBRARY_SHA256
+              value: {{ .Values.analysisWorker.models.speechOverlap.runtimeSha256 | quote }}
             {{- end }}
             {{- with .Values.analysisWorker.extraEnv }}
             {{- toYaml . | nindent 12 }}

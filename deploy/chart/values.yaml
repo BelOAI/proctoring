@@ -59,10 +59,13 @@ analysisWorker:
       sha256: ""
     speechOverlap:
       enabled: false
+      contract: ""
       fileName: ""
       id: ""
       version: ""
       sha256: ""
+      runtimeFileName: ""
+      runtimeSha256: ""
   serviceAccount:
     create: true
     annotations: {}

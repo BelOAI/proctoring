@@ -32,11 +32,25 @@ Build from the source revision paired with your API release on the target operat
 
 5. Open the bundle path printed by Tauri. On a clean test device, [install the desktop app](install-desktop.md) and open **Session**. Verify **Continue in browser** opens your issuer and returns to an assigned test session.
 
-## Build a signed update channel
+## Hand off to the final deployer
+
+Provide the unsigned packages, their SHA-256 checksums, the source commit,
+build workflow run, package version, target OS and architecture, and public
+organizer configuration. Record the configuration inputs used for the build
+without including secrets. The final deployer owns signing, notarization,
+signed update feeds, and distribution. Record the hashes of the final packages
+with their corresponding unsigned build provenance.
+
+## Verify the deployer's signed update channel
 
 Configure `PROCTORING_UPDATE_ENDPOINT_TEMPLATE` with an HTTPS endpoint containing `{channel}`, `{{target}}`, `{{arch}}`, and `{{current_version}}`. Set `PROCTORING_UPDATER_PUBLIC_KEY` and put `TAURI_SIGNING_PRIVATE_KEY` in the trusted build environment. Provide the private key password there if required by your key.
 
-Run `npm run build:tauri -- staging` to produce the staging update artifacts. Use `stable` for the stable channel. Complete the operating system's code-signing and notarization process separately. Install the build on a test device and verify **Check for updates** reaches the intended channel.
+The final deployer runs `npm run build:tauri -- staging` to produce the staging
+update artifacts. Use `stable` for the stable channel. Complete the operating
+system's code-signing and notarization process before distribution. On a clean
+device, verify installation and sign-in. Serve an update in staging with an
+invalid signature and verify rejection, then serve the matching valid signature
+and verify installation. Retain the report with the final installer hashes.
 
 If you package a branded wrapper, pass its Tauri config overlay using
 `npm run build:tauri -- staging --config HOST_BRANDING_JSON`. Replace

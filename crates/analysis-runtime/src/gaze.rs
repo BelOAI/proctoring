@@ -1,9 +1,6 @@
 //! Bounded gaze-analysis API and per-recording display calibration.
 //!
-//! This crate intentionally has no MediaPipe inference implementation yet:
-//! the approved source tree contains neither a native MediaPipe Tasks binding
-//! nor an approved gaze-estimation contract/model. The backend below is an
-//! explicit unavailable boundary until those inputs are approved.
+//! The native backend loads an approved landmark adapter and model supplied by the host.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -704,45 +701,34 @@ fn sanitize_reason(reason: String) -> String {
         .collect()
 }
 
-/// MediaPipe gaze boundary. It remains unavailable until this repository has
-/// an approved native MediaPipe binding, gaze contract, and pinned model.
-///
-/// Keeping this as a `GazeBackend` lets capture integrations emit a truthful
-/// unavailable observation without inventing model output or provenance.
+/// MediaPipe gaze using a provisioned native landmark adapter.
 #[derive(Clone, Debug, Default)]
 pub struct MediaPipeGazeBackend;
 
 impl MediaPipeGazeBackend {
     pub fn availability() -> GazeBackendAvailability {
+        let reason = Self::require_available().err();
         GazeBackendAvailability {
-            available: false,
-            reason: Some(Self::unavailable_reason().to_owned()),
+            available: reason.is_none(),
+            reason,
         }
     }
 
     pub fn require_available() -> Result<(), String> {
-        let availability = Self::availability();
-        if availability.available {
-            Ok(())
-        } else {
-            Err(availability
-                .reason
-                .unwrap_or_else(|| "gaze analysis backend is unavailable".into()))
-        }
+        crate::gaze_native::configured().map(|_| ())
     }
 
     pub fn discover_from_env() -> Result<Self, String> {
         Self::require_available()?;
         Ok(Self)
     }
-
-    fn unavailable_reason() -> &'static str {
-        "approved MediaPipe native binding, gaze model, and inference contract are not available in this source tree"
-    }
 }
 
 impl GazeBackend for MediaPipeGazeBackend {
     fn provenance(&self) -> GazeProvenance {
+        if let Ok(backend) = crate::gaze_native::configured() {
+            return backend.provenance();
+        }
         GazeProvenance {
             component_id: "proctoring.native.gaze.mediapipe",
             component_version: env!("CARGO_PKG_VERSION").into(),
@@ -754,10 +740,14 @@ impl GazeBackend for MediaPipeGazeBackend {
         }
     }
 
-    fn estimate(&self, _bgr_320x320: &[u8]) -> Result<GazeFeatures, GazeBackendError> {
-        Err(GazeBackendError::Unavailable(
-            Self::unavailable_reason().into(),
-        ))
+    fn estimate(&self, bgr_320x320: &[u8]) -> Result<GazeFeatures, GazeBackendError> {
+        let backend = crate::gaze_native::configured().map_err(GazeBackendError::Unavailable)?;
+        if bgr_320x320.len() != FRAME_BYTES {
+            return Err(GazeBackendError::Failed(
+                "invalid native gaze BGR frame size".into(),
+            ));
+        }
+        backend.estimate(bgr_320x320)
     }
 }
 
@@ -1055,5 +1045,25 @@ mod tests {
         assert!(provenance.runtime_version.is_none());
         assert!(provenance.model_id.is_none());
         assert!(provenance.model_sha256.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the compiled synthetic C landmark adapter and pinned fixture bytes"]
+    fn native_gaze_adapter_delivers_transient_features() {
+        let backend = MediaPipeGazeBackend::discover_from_env().unwrap();
+        let mut analyzer = GazeAnalyzer::new("camera").unwrap();
+        let mut frame = vec![0; FRAME_BYTES];
+        let observation = analyzer
+            .analyze_with_features(1, &frame, &backend, None)
+            .unwrap();
+        assert_eq!(observation.observation.state, GazeState::Uncalibrated);
+        assert_eq!(observation.features.unwrap().confidence, 0.75);
+        assert!(observation.observation.provenance.model_sha256.is_some());
+        frame[0] = 1;
+        let no_face = analyzer
+            .analyze_with_features(2, &frame, &backend, None)
+            .unwrap();
+        assert_eq!(no_face.observation.state, GazeState::Unavailable);
+        assert_eq!(no_face.features, None);
     }
 }

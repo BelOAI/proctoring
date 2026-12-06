@@ -41,6 +41,7 @@ MAX_CHANGE_PAGE_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024
 MAX_FIXTURE_BYTES = 8 * 1024 * 1024
 MAX_FIXTURE_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_START_WAIT_SECONDS = 900
 DEFAULT_ISSUER = "http://127.0.0.1:8765"
 DEFAULT_AUDIENCE = "proctoring-synthetic"
 SYNTHETIC_CONTROL_SHA256 = hashlib.sha256(b"x").hexdigest()
@@ -57,6 +58,12 @@ HTTP_OPENER = urllib.request.build_opener(NoRedirect)
 
 def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def seconds_until_start(start_at: int, now: float) -> float:
+    if not now < start_at <= now + MAX_START_WAIT_SECONDS:
+        raise RuntimeError("scheduled start must be in the next 15 minutes and admission must finish before it")
+    return start_at - now
 
 
 def read_der_length(data: bytes, offset: int) -> tuple[int, int]:
@@ -697,6 +704,8 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
     if not 0 <= args.retries <= 10:
         raise RuntimeError("--retries must be between 0 and 10")
     validate_report_destination(args.report)
+    if args.start_at_unix is not None:
+        seconds_until_start(args.start_at_unix, time.time())
     phase_span = min(float(args.interval_seconds), float(args.duration_seconds))
     initial_phases = [phase_span * index / args.sessions for index in range(args.sessions)]
     planned_events = planned_count(initial_phases, args.duration_seconds, args.interval_seconds)
@@ -882,6 +891,9 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
     upload_cadence = CadenceMetrics(float(args.upload_control_interval_seconds))
     session_locks = [threading.Lock() for _ in session_credentials]
     upload_locks = [threading.Lock() for _ in session_credentials]
+    if args.start_at_unix is not None:
+        time.sleep(seconds_until_start(args.start_at_unix, time.time()))
+    workload_started_unix = time.time()
     run_started = time.perf_counter()
     end_at = run_started + args.duration_seconds
     phases = [phase_span * index / len(session_credentials) for index in range(len(session_credentials))]
@@ -1120,6 +1132,8 @@ def load(args: argparse.Namespace) -> dict[str, Any]:
         },
         "sessions": len(session_credentials),
         "duration_seconds_requested": args.duration_seconds,
+        "workload_started_unix": workload_started_unix,
+        "workload_dispatch_deadline_unix": workload_started_unix + args.duration_seconds,
         "event_interval_seconds": args.interval_seconds,
         "upload_control_interval_seconds": args.upload_control_interval_seconds,
         "planned_event_count": planned_events,
@@ -1417,6 +1431,10 @@ def parser() -> argparse.ArgumentParser:
     runner.add_argument("--audience", default=DEFAULT_AUDIENCE)
     runner.add_argument("--sessions", type=positive_int, default=100)
     runner.add_argument("--duration-seconds", type=positive_int, default=300)
+    runner.add_argument(
+        "--start-at-unix", type=positive_int,
+        help="shared Unix timestamp for event and upload-control dispatch after admission",
+    )
     runner.add_argument("--interval-seconds", type=positive_int, default=30)
     runner.add_argument("--upload-control-interval-seconds", type=positive_int, default=30)
     runner.add_argument("--workers", type=positive_int, default=64)

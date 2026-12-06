@@ -1104,6 +1104,7 @@ async fn submit_events(
     let (mut revision, mut last_sequence): (i64, i64) = sqlx::query_as("SELECT revision,last_sequence FROM sessions WHERE id=$1 AND status IN ('admitted','recording','uploading') FOR UPDATE")
         .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(forbidden)?;
     let mut coverage_states = Vec::new();
+    let mut outbox_events = Vec::new();
     for event in batch.events {
         if event.sequence <= 0
             || event.kind.is_empty()
@@ -1135,12 +1136,17 @@ async fn submit_events(
             .bind(session_id).bind(event.sequence).bind(event_id).bind(&event.kind).bind(event.occurred_at_ms as f64/1000.0).bind(&payload["payload"])
             .execute(&mut *tx).await.map_err(|_| conflict())?;
         revision += 1;
-        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.event',$3)")
-            .bind(session_id).bind(revision).bind(payload).execute(&mut *tx).await.map_err(|_| unavailable())?;
+        outbox_events.push((revision, payload));
         last_sequence = event.sequence;
     }
     sqlx::query("UPDATE sessions SET revision=$2,last_sequence=$3,status=CASE WHEN status='admitted' THEN 'recording' ELSE status END,capture_status=CASE WHEN capture_status='pending' THEN 'recording' ELSE capture_status END,updated_at=now() WHERE id=$1")
         .bind(session_id).bind(revision).bind(last_sequence).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    // The outbox trigger holds the collection cursor lock until commit.
+    // Finish session-local writes before acquiring it.
+    for (revision, payload) in outbox_events {
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.event',$3)")
+            .bind(session_id).bind(revision).bind(payload).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    }
     tx.commit().await.map_err(|_| unavailable())?;
     for state in coverage_states {
         metrics::increment_capture_coverage_event(state);
@@ -1230,6 +1236,23 @@ async fn register_evidence(
             return Err(conflict());
         }
     }
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+            String,
+        ),
+    >(
+        "SELECT state,verified_at,storage_etag,object_key FROM evidence_objects WHERE session_id=$1 AND object_id=$2",
+    )
+    .bind(session_id)
+    .bind(body.object_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
+    .ok_or_else(conflict)?;
     if !had_existing && !insert_lost {
         let revision: i64 = sqlx::query_scalar(
             "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision",
@@ -1252,23 +1275,6 @@ async fn register_evidence(
             .await
             .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?;
     }
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<String>,
-            String,
-        ),
-    >(
-        "SELECT state,verified_at,storage_etag,object_key FROM evidence_objects WHERE session_id=$1 AND object_id=$2",
-    )
-    .bind(session_id)
-    .bind(body.object_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| { tracing::error!(error = %error, "evidence registration database operation failed"); unavailable() })?
-    .ok_or_else(conflict)?;
     tx.commit().await.map_err(|error| {
         tracing::error!(error = %error, "evidence registration database operation failed");
         unavailable()

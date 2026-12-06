@@ -71,6 +71,31 @@ class ChartTemplateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("concurrency must be 1", result.stderr)
 
+    def test_speech_overlap_requires_a_pinned_runtime(self):
+        model = "analysisWorker.models.speechOverlap"
+        options = (
+            "--set", "analysisWorker.enabled=true",
+            "--set", "analysisWorker.models.existingClaim=proctoring-models",
+            "--set", f"{model}.enabled=true",
+            "--set", f"{model}.contract=overlap-probability-20ms-v1",
+            "--set", f"{model}.id=approved-overlap",
+            "--set-string", f"{model}.version=1",
+            "--set", f"{model}.fileName=overlap.onnx",
+            "--set", f"{model}.sha256=" + "a" * 64,
+        )
+        missing = helm_template(*options)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("runtimeSha256 pin", missing.stderr)
+        provisioned = helm_template(
+            *options,
+            "--set", f"{model}.runtimeFileName=libonnxruntime.so",
+            "--set", f"{model}.runtimeSha256=" + "b" * 64,
+        )
+        self.assertEqual(provisioned.returncode, 0, provisioned.stderr)
+        self.assertIn('value: "/models/libonnxruntime.so"', provisioned.stdout)
+        self.assertIn("PROCTORING_ONNXRUNTIME_LIBRARY_SHA256", provisioned.stdout)
+        self.assertIn("PROCTORING_SPEECH_OVERLAP_MODEL_CONTRACT", provisioned.stdout)
+
     def test_service_monitor_requires_metrics(self):
         result = helm_template("--set", "metrics.serviceMonitor.enabled=true")
         self.assertNotEqual(result.returncode, 0)

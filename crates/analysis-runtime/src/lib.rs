@@ -8,6 +8,7 @@ pub mod activity;
 pub mod face_presence;
 pub mod gaze;
 pub mod gaze_landmarks;
+mod gaze_native;
 pub mod ocr;
 pub mod speech_overlap;
 pub mod transcription;

@@ -1,15 +1,18 @@
 //! Bounded in-process ONNX Runtime speech-overlap adapter.
 //!
-//! The repository does not currently contain an evidenced tensor contract for
-//! its pinned pyannote export. We load the provisioned ONNX Runtime and model
-//! natively, inspect the graph through the ORT API, and fail closed until that
-//! contract is reviewed and implemented. No subprocess protocol is used.
+//! Runs approved models that implement the explicit overlap-probability contract.
 
+#[cfg(feature = "native-speech-onnx")]
+use ort::value::{Tensor, TensorElementType, ValueType};
 use serde::Serialize;
 #[cfg(feature = "native-speech-onnx")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "native-speech-onnx")]
-use std::{fs::File, io::Read, path::PathBuf};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[cfg(any(feature = "native-speech-onnx", test))]
 const SAMPLE_RATE: u32 = 16_000;
@@ -19,6 +22,16 @@ const MAX_WINDOW_NS: u64 = 30_000_000_000;
 const MAX_SAMPLES: usize = SAMPLE_RATE as usize * 30;
 #[cfg(feature = "native-speech-onnx")]
 const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(feature = "native-speech-onnx")]
+const MAX_RUNTIME_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(feature = "native-speech-onnx")]
+const OVERLAP_CONTRACT: &str = "overlap-probability-20ms-v1";
+#[cfg(feature = "native-speech-onnx")]
+const FRAME_SAMPLES: usize = 320;
+#[cfg(feature = "native-speech-onnx")]
+const FRAME_NS: u64 = 20_000_000;
+#[cfg(feature = "native-speech-onnx")]
+const MAX_OVERLAPS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -83,15 +96,14 @@ pub trait NativeSpeechOverlapBackend: Send + Sync {
     fn analyze(&self, request: SpeechOverlapRequest<'_>) -> SpeechOverlapObservation;
 }
 
-/// Uses the ONNX Runtime C API in-process (`ort`'s load-dynamic backend).
-/// The pinned export's input/output contract is not in this repository, so a
-/// successfully opened session remains unavailable rather than guessed at.
+/// Runs a verified ONNX graph using the native runtime.
 #[cfg(feature = "native-speech-onnx")]
 pub struct OnnxSpeechOverlapBackend {
     model_id: String,
     model_version: String,
     model_sha256: String,
     runtime_version: String,
+    session: std::sync::Mutex<ort::session::Session>,
 }
 
 pub struct UnavailableSpeechOverlapBackend {
@@ -124,6 +136,9 @@ impl NativeSpeechOverlapBackend for UnavailableSpeechOverlapBackend {
 #[cfg(feature = "native-speech-onnx")]
 impl OnnxSpeechOverlapBackend {
     pub fn discover() -> Result<Self, String> {
+        if required_env("PROCTORING_SPEECH_OVERLAP_MODEL_CONTRACT")? != OVERLAP_CONTRACT {
+            return Err("unsupported speech-overlap ONNX tensor contract".into());
+        }
         let model = std::env::var_os("PROCTORING_SPEECH_OVERLAP_MODEL_PATH")
             .map(PathBuf::from)
             .ok_or_else(|| "PROCTORING_SPEECH_OVERLAP_MODEL_PATH is not configured".to_owned())?;
@@ -148,33 +163,40 @@ impl OnnxSpeechOverlapBackend {
         let ort_path = std::env::var_os("PROCTORING_ONNXRUNTIME_LIBRARY")
             .map(PathBuf::from)
             .ok_or_else(|| "PROCTORING_ONNXRUNTIME_LIBRARY is not configured".to_owned())?;
-        // This creates a native ORT session and reads its graph metadata. We do
-        // not infer semantics from tensor names or dimensions: the export
-        // recipe and contract are explicitly unverified in docs/reference/analysis-capabilities.md.
+        let ort_digest = required_env("PROCTORING_ONNXRUNTIME_LIBRARY_SHA256")?;
+        verify_runtime_digest(&ort_path, &ort_digest)?;
         let environment = ort::init_from(ort_path)
             .map_err(|_| "ONNX Runtime native library could not be loaded".to_owned())?
             .build()
             .map_err(|_| "ONNX Runtime initialization failed".to_owned())?;
-        let model_session = ort::session::Session::builder(&environment)
-            .and_then(|mut b| b.commit_from_memory(&bytes))
+        let builder = ort::session::Session::builder(&environment)
+            .map_err(|_| "ONNX Runtime session builder is unavailable")?;
+        let model_session = builder
+            .with_intra_threads(1)
+            .map_err(|_| "ONNX Runtime thread limit could not be set")?
+            .commit_from_memory(&bytes)
             .map_err(|_| {
                 "ONNX Runtime could not open the configured speech-overlap model".to_owned()
             })?;
-        let graph_signature = format!(
-            "inputs={};outputs={}",
-            model_session.inputs().len(),
-            model_session.outputs().len()
-        );
-        drop(model_session);
-        drop(environment);
+        let [input] = model_session.inputs() else {
+            return Err("speech overlap requires exactly one waveform input".into());
+        };
+        let [output] = model_session.outputs() else {
+            return Err("speech overlap requires exactly one probability output".into());
+        };
+        if input.name() != "waveform"
+            || output.name() != "overlap_probability"
+            || !matches!(input.dtype(), ValueType::Tensor { ty: TensorElementType::Float32, shape, .. } if &shape[..] == [1, 1, -1])
+            || !matches!(output.dtype(), ValueType::Tensor { ty: TensorElementType::Float32, shape, .. } if &shape[..] == [1, -1])
+        {
+            return Err("speech-overlap ONNX graph does not match the selected contract".into());
+        }
         Ok(Self {
             model_id,
             model_version,
             model_sha256: digest,
-            runtime_version: format!(
-                "{};{graph_signature}",
-                ort::info().chars().take(96).collect::<String>()
-            ),
+            runtime_version: format!("sha256:{}", ort_digest.to_ascii_lowercase()),
+            session: std::sync::Mutex::new(model_session),
         })
     }
 
@@ -185,7 +207,7 @@ impl OnnxSpeechOverlapBackend {
             model_id: Some(self.model_id.clone()),
             model_version: Some(self.model_version.clone()),
             model_sha256: Some(self.model_sha256.clone()),
-            configuration_id: "pcm-s16le-mono-16000;max-duration=30s;max-overlaps=128",
+            configuration_id: OVERLAP_CONTRACT,
         }
     }
 }
@@ -193,9 +215,7 @@ impl OnnxSpeechOverlapBackend {
 #[cfg(feature = "native-speech-onnx")]
 impl NativeSpeechOverlapBackend for OnnxSpeechOverlapBackend {
     fn availability(&self) -> SpeechOverlapAvailability {
-        SpeechOverlapAvailability::Unavailable(
-            "speech-overlap ONNX tensor contract is unavailable".into(),
-        )
+        SpeechOverlapAvailability::Available
     }
 
     fn provenance(&self) -> Option<SpeechOverlapProvenance> {
@@ -203,15 +223,92 @@ impl NativeSpeechOverlapBackend for OnnxSpeechOverlapBackend {
     }
 
     fn analyze(&self, request: SpeechOverlapRequest<'_>) -> SpeechOverlapObservation {
-        let (status, reason) = match validate_request(&request) {
-            Ok(_) => (
-                SpeechOverlapStatus::Unavailable,
-                "speech-overlap ONNX tensor contract is unavailable".into(),
+        let result = validate_request(&request).and_then(|_| {
+            let frames = request.samples.len().div_ceil(FRAME_SAMPLES);
+            let mut pcm: Vec<f32> = request
+                .samples
+                .iter()
+                .map(|&sample| f32::from(sample) / 32768.0)
+                .collect();
+            pcm.resize(frames * FRAME_SAMPLES, 0.0);
+            let waveform = Tensor::from_array(([1, 1, pcm.len()], pcm))
+                .map_err(|_| "speech-overlap waveform tensor could not be created")?;
+            let mut session = self
+                .session
+                .lock()
+                .map_err(|_| "speech-overlap session is unavailable")?;
+            let output = session
+                .run(ort::inputs![waveform])
+                .map_err(|_| "speech-overlap inference failed")?;
+            let (shape, probabilities) = output
+                .get("overlap_probability")
+                .ok_or("speech-overlap probabilities are missing")?
+                .try_extract_tensor::<f32>()
+                .map_err(|_| "speech-overlap output is not a float tensor")?;
+            if &shape[..] != [1, frames as i64] {
+                return Err("speech-overlap output timing does not match the waveform".into());
+            }
+            overlap_intervals(request, probabilities)
+        });
+        match result {
+            Ok(overlaps) => {
+                let status = if overlaps.is_empty() {
+                    SpeechOverlapStatus::NotDetected
+                } else {
+                    SpeechOverlapStatus::Detected
+                };
+                observation(request, status, overlaps, None, self.provenance())
+            }
+            Err(reason) => observation(
+                request,
+                SpeechOverlapStatus::Failed,
+                Vec::new(),
+                Some(reason),
+                self.provenance(),
             ),
-            Err(reason) => (SpeechOverlapStatus::Failed, reason),
-        };
-        observation(request, status, Vec::new(), Some(reason), self.provenance())
+        }
     }
+}
+
+#[cfg(feature = "native-speech-onnx")]
+fn overlap_intervals(
+    request: SpeechOverlapRequest<'_>,
+    probabilities: &[f32],
+) -> Result<Vec<SpeechOverlapInterval>, String> {
+    let sample_duration = request.samples.len() as u64 * 1_000_000_000 / u64::from(SAMPLE_RATE);
+    let limit = request
+        .ended_at_ns
+        .min(request.started_at_ns.saturating_add(sample_duration));
+    let mut overlaps: Vec<SpeechOverlapInterval> = Vec::new();
+    for (index, &confidence) in probabilities.iter().enumerate() {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err("speech-overlap output contains an invalid probability".into());
+        }
+        let start = request
+            .started_at_ns
+            .saturating_add(index as u64 * FRAME_NS);
+        if confidence < 0.5 || start >= limit {
+            continue;
+        }
+        let end = start.saturating_add(FRAME_NS).min(limit);
+        if let Some(prior) = overlaps
+            .last_mut()
+            .filter(|prior| prior.ended_at_ns == start)
+        {
+            prior.ended_at_ns = end;
+            prior.confidence = prior.confidence.max(confidence);
+        } else {
+            if overlaps.len() == MAX_OVERLAPS {
+                return Err("speech-overlap output exceeds the interval bound".into());
+            }
+            overlaps.push(SpeechOverlapInterval {
+                started_at_ns: start,
+                ended_at_ns: end,
+                confidence,
+            });
+        }
+    }
+    Ok(overlaps)
 }
 
 #[cfg(any(feature = "native-speech-onnx", test))]
@@ -282,6 +379,27 @@ fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 #[cfg(feature = "native-speech-onnx")]
+fn verify_runtime_digest(path: &Path, expected: &str) -> Result<(), String> {
+    if !path.is_absolute() || !valid_sha256(expected) {
+        return Err("ONNX Runtime needs an absolute library path and valid SHA-256 pin".into());
+    }
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|_| "ONNX Runtime library is unavailable")?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_RUNTIME_BYTES {
+        return Err("ONNX Runtime library is not a regular file within its size bound".into());
+    }
+    let file = File::open(path).map_err(|_| "ONNX Runtime library could not be opened")?;
+    let mut digest = Sha256::new();
+    let read = std::io::copy(&mut file.take(metadata.len() + 1), &mut digest)
+        .map_err(|_| "ONNX Runtime library could not be read")?;
+    if read != metadata.len() || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err("ONNX Runtime library digest does not match its configured pin".into());
+    }
+    Ok(())
+}
+#[cfg(feature = "native-speech-onnx")]
 fn read_model(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|_| "speech-overlap model is unavailable".to_owned())?;
     let metadata = file
@@ -306,6 +424,66 @@ fn read_model(path: &std::path::Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native-speech-onnx")]
+    #[test]
+    fn probabilities_are_merged_clipped_and_validated() {
+        let samples = [0; 1_100];
+        let request = SpeechOverlapRequest {
+            source_id: "microphone",
+            started_at_ns: 1_000_000_000,
+            ended_at_ns: 1_068_000_000,
+            sample_rate: SAMPLE_RATE,
+            samples: &samples,
+        };
+        let intervals = overlap_intervals(request, &[0.4, 0.6, 0.9, 0.7]).unwrap();
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].started_at_ns, 1_020_000_000);
+        assert_eq!(intervals[0].ended_at_ns, request.ended_at_ns);
+        assert_eq!(intervals[0].confidence, 0.9);
+        assert!(overlap_intervals(request, &[f32::NAN]).is_err());
+    }
+
+    #[cfg(feature = "native-speech-onnx")]
+    #[test]
+    #[ignore = "requires a pinned ONNX Runtime and a frame-mean synthetic graph"]
+    fn native_onnx_contract_runs_synthetic_waveform() {
+        let backend = OnnxSpeechOverlapBackend::discover().unwrap();
+        let mut samples = [0; 8_000];
+        samples[320..960].fill(24_576);
+        let result = backend.analyze(SpeechOverlapRequest {
+            source_id: "microphone",
+            started_at_ns: 1_000_000_000,
+            ended_at_ns: 1_500_000_000,
+            sample_rate: SAMPLE_RATE,
+            samples: &samples,
+        });
+        assert_eq!(
+            result.status,
+            SpeechOverlapStatus::Detected,
+            "{:?}",
+            result.reason
+        );
+        assert_eq!(result.overlaps.len(), 1);
+        assert_eq!(result.overlaps[0].started_at_ns, 1_020_000_000);
+        assert_eq!(result.overlaps[0].ended_at_ns, 1_060_000_000);
+        assert_eq!(result.overlaps[0].confidence, 0.75);
+    }
+
+    #[cfg(feature = "native-speech-onnx")]
+    #[test]
+    fn runtime_pin_checks_exact_file_bytes_before_loading() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let digest = format!("{:x}", Sha256::digest(include_bytes!("../Cargo.toml")));
+        assert!(verify_runtime_digest(&path, &digest).is_ok());
+        assert!(
+            verify_runtime_digest(&path, &"0".repeat(64))
+                .unwrap_err()
+                .contains("does not match")
+        );
+        assert!(verify_runtime_digest(Path::new("Cargo.toml"), &digest).is_err());
+    }
+
     #[test]
     fn bounded_aligned_windows_are_required() {
         let samples = vec![0i16; SAMPLE_RATE as usize];

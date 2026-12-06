@@ -562,7 +562,7 @@ jobs:
         with:
           pattern: desktop-test-*
           path: ${{ runner.temp }}/proctoring-installers
-      - name: Reconcile the six packages
+      - name: Reconcile the installer matrix
         run: >-
           python3 scripts/verify_ci_installers.py "$RUNNER_TEMP/proctoring-installers"
           --identity test --source-sha "$GITHUB_SHA"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that a workflow produced exactly the six expected installer packages."""
+"""Verify that a workflow produced exactly the expected installer packages."""
 
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ MATRIX = {
     "linux-appimage": ("ubuntu-22.04", "appimage", ".appimage"),
     "windows-nsis-x64": ("windows-latest", "nsis", ".exe"),
     "macos-dmg-arm64": ("macos-15", "dmg", ".dmg"),
+    "macos-dmg-x64": ("macos-15-intel", "dmg", ".dmg"),
 }
 
 
@@ -42,6 +43,7 @@ def verify(root, identity, source_sha, run_url):
             "source_sha": source_sha,
             "workflow_run_url": run_url,
             "runner": runner,
+            "architecture": "arm64" if runner == "macos-15" else "x64",
             "format": bundle_format,
             "application_identifier": (
                 "com.beloai.proctoring.ci" if identity == "test" else "by.beloai.proctoring"

@@ -12,9 +12,11 @@ const execFileAsync = promisify(execFile);
 const sessionId = "00000000-0000-4000-8000-000000000001";
 const collectionId = "00000000-0000-4000-8000-000000000002";
 let seenBearer = false;
+const projectionRequests = [];
 const api = createServer(async (req, res) => {
   if (req.headers.authorization === "Bearer test-only-reviewer-token") seenBearer = true;
-  const path = new URL(req.url, "http://localhost").pathname;
+  const url = new URL(req.url, "http://localhost");
+  const path = url.pathname;
   let body;
   if (path.endsWith("/playback")) body = { items: [], next_object_id: null };
   else if (path.endsWith("/coverage")) body = { items: [], next_index: null };
@@ -24,7 +26,14 @@ const api = createServer(async (req, res) => {
     for await (const chunk of req) chunks.push(chunk);
     const input = JSON.parse(Buffer.concat(chunks).toString());
     body = { ...input, session_id: sessionId, sequence: 1, created_at: 1 };
-  } else if (path === "/v1/changes") body = { collection_id: collectionId, items: [], next_cursor: 0 };
+  } else if (path === "/v1/changes") {
+    const after = Number(url.searchParams.get("after"));
+    projectionRequests.push(after);
+    const next = after === 0 ? 5 : 9;
+    body = { collection_id: collectionId, next_cursor: next, items: [
+      { cursor: next, session_id: sessionId, revision: after === 0 ? 1 : 2, event_type: "session.updated", payload: {} },
+    ] };
+  }
   else { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
@@ -84,14 +93,18 @@ try {
   try {
     const python = process.env.PYTHON;
     assert.ok(python, "smoke.sh must set PYTHON to the fresh wheel environment");
-    const result = await execFileAsync(python, ["projection.py"], {
+    const options = {
       cwd: new URL(".", import.meta.url), encoding: "utf8",
       env: { ...process.env, PROCTORING_API_ORIGIN: `http://127.0.0.1:${apiPort}`,
         PROCTORING_PROJECTION_TOKEN: "test-only-projection-token", PROCTORING_COLLECTION_ID: collectionId,
         PROJECTION_DB: join(directory, "projection.sqlite3") },
-    });
-    assert.match(result.stdout, /committed cursor 0/);
-    await execFileAsync(python, ["-c", `import sqlite3; db=sqlite3.connect(${JSON.stringify(join(directory, "projection.sqlite3"))}); assert db.execute('select cursor from projection_cursor').fetchone() == (0,)`]);
+    };
+    const first = await execFileAsync(python, ["projection.py"], options);
+    const resumed = await execFileAsync(python, ["projection.py"], options);
+    assert.match(first.stdout, /committed cursor 5/);
+    assert.match(resumed.stdout, /committed cursor 9/);
+    assert.deepEqual(projectionRequests, [0, 5]);
+    await execFileAsync(python, ["-c", `import sqlite3; db=sqlite3.connect(${JSON.stringify(join(directory, "projection.sqlite3"))}); assert db.execute('select cursor from projection_cursor').fetchone() == (9,); assert db.execute('select cursor from toolkit_events order by cursor').fetchall() == [(5,), (9,)]`]);
   } finally { await rm(directory, { recursive: true, force: true }); }
   console.log("host auth, backend review, annotation write, and Python cursor smoke passed");
 } finally {

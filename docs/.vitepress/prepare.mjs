@@ -26,6 +26,7 @@ const targets = {
   'linux-appimage': 'Linux x64 (AppImage)',
   'windows-nsis-x64': 'Windows x64',
   'macos-dmg-arm64': 'macOS 13+ (Apple Silicon)',
+  'macos-dmg-x64': 'macOS 13+ (Intel)',
 }
 
 const table = [

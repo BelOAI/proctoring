@@ -76,11 +76,13 @@ observed.
 
 ## Interpretation
 
-Exit status 0 means all requested viewers received video, held their leases for
-the requested duration, renewed/reconnected as scheduled, and had releases
-confirmed. Exit status 1 indicates an observed run failure; the JSON report
-includes per-stage errors and any unconfirmed cleanup. Exit status 2 means
-arguments, credentials, or the client setup were invalid.
+The observation window begins after every requested viewer decodes a first
+frame. The report's `common_window_started_unix_ms` and
+`requested_duration_seconds` identify that shared window for comparison with
+recording and publisher evidence. Exit status 0 requires all viewers to
+complete the window, renew and reconnect as scheduled, and confirm lease
+release. Exit status 1 records observed failures and unconfirmed cleanup.
+Exit status 2 indicates invalid arguments, credentials, or setup.
 
 Every report sets `qualification_claimed` to `false`. This harness measures
 viewer/API behavior and decoded video delivery only. It does not establish

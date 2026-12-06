@@ -161,18 +161,21 @@ jobs:
     env:
       FMP4_E2E_REPO: ${{ github.workspace }}
       FMP4_E2E_KEY_DIR: ${{ github.workspace }}/.synthetic-oidc-keys
-      FMP4_E2E_REPORT_DIR: ${{ github.workspace }}/.nightly-companion
       FMP4_E2E_API_PORT: "18080"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set up companion report directory
+        run: |
+          report_dir="$RUNNER_TEMP/nightly-companion-report"
+          mkdir -p "$report_dir"
+          echo "FMP4_E2E_REPORT_DIR=$report_dir" >> "$GITHUB_ENV"
       - name: Build disposable server image
         run: docker build --platform linux/amd64 -t proctoring-ci/server:candidate --file services/server/Dockerfile .
       - name: Create disposable OIDC keys
         run: |
-          mkdir -p "$FMP4_E2E_REPORT_DIR"
           python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR"
       - name: Start disposable PostgreSQL, S3Mock, JWKS, and server
         run: docker compose -f scripts/fmp4_linux_e2e_compose.yml up -d postgres s3 oidc server
@@ -199,19 +202,7 @@ jobs:
           PY
       - name: Run five-minute synthetic API workload
         continue-on-error: true
-        run: >-
-          python3 scripts/synthetic_control_load.py run
-          --key-dir "$FMP4_E2E_KEY_DIR"
-          --base-url http://127.0.0.1:18080
-          --issuer http://oidc:8765
-          --audience proctoring-synthetic
-          --sessions 50
-          --workers 64
-          --duration-seconds 300
-          --interval-seconds 30
-          --upload-control-interval-seconds 30
-          --allow-local-target
-          --report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
+        run: docker compose -f scripts/fmp4_linux_e2e_compose.yml run --rm -T control-load
       - name: Build no-model analysis worker image
         continue-on-error: true
         run: docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
@@ -225,20 +216,21 @@ jobs:
           python3 scripts/tests/nightly_companion_checks.py
           --load-report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
           --worker-report "$FMP4_E2E_REPORT_DIR/analysis-worker-self-test.json"
-          --report-dir "$RUNNER_TEMP/nightly-companion-report"
+          --report-dir "$FMP4_E2E_REPORT_DIR"
       - name: Retain nightly companion reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-companion-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/nightly-companion-report/*
-            ${{ github.workspace }}/.nightly-companion/*
-          if-no-files-found: warn
+            ${{ runner.temp }}/nightly-companion-report/synthetic-api-load.json
+            ${{ runner.temp }}/nightly-companion-report/analysis-worker-self-test.json
+            ${{ runner.temp }}/nightly-companion-report/nightly-companion-checks.json
+            ${{ runner.temp }}/nightly-companion-report/nightly-companion-checks.junit.xml
+          if-no-files-found: error
           retention-days: 30
       - name: Stop disposable services and remove test keys
         if: always()
         run: |
           docker compose -f scripts/fmp4_linux_e2e_compose.yml down --volumes --remove-orphans || true
           rm -rf "$FMP4_E2E_KEY_DIR"
-          rm -rf "$FMP4_E2E_REPORT_DIR"

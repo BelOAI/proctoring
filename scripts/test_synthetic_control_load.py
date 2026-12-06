@@ -6,7 +6,18 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from synthetic_control_load import http_json, load, parser, validate_api_target
+from synthetic_control_load import http_json, load, parser, seconds_until_start, validate_api_target
+
+
+class ScheduledStartTests(unittest.TestCase):
+    def test_start_delay_uses_shared_timestamp(self):
+        self.assertEqual(seconds_until_start(1_100, 1_099.75), 0.25)
+        self.assertEqual(seconds_until_start(1_900, 1_000), 900)
+
+    def test_missed_and_unbounded_start_times_fail(self):
+        for start_at in (999, 1_000, 1_901, 10**400):
+            with self.subTest(start_at=start_at), self.assertRaises(RuntimeError):
+                seconds_until_start(start_at, 1_000)
 
 
 class RedirectSinkHandler(BaseHTTPRequestHandler):

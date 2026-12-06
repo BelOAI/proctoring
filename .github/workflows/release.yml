@@ -20,6 +20,22 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Verify desktop version matches the release tag
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          configs = {
+              "Tauri": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text())["version"],
+              "Cargo": tomllib.loads(Path("desktop/src-tauri/Cargo.toml").read_text())["package"]["version"],
+              "npm": json.loads(Path("desktop/package.json").read_text())["version"],
+          }
+          for name, actual in configs.items():
+              if actual != version:
+                  raise SystemExit(f"Desktop {name} version {actual} does not match tag {version}")
+          PY
       - name: Verify successful workflows for this source SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -192,6 +208,15 @@ jobs:
             "$desktop_check/proctoring-desktop-toolkit/scripts/verify_desktop_toolkit.py" \
             "$desktop_check/proctoring-desktop-toolkit"
 
+      - name: Smoke-test the exact packaged SDKs
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash examples/docs/integrate/smoke.sh \
+            "dist/beloai-proctoring-sdk-$VERSION.tgz" \
+            "dist/beloai-proctoring-review-$VERSION.tgz" \
+            "dist/beloai_proctoring_sdk-$VERSION-py3-none-any.whl"
+
       - name: Publish TypeScript SDKs to GitHub Packages
         working-directory: ${{ github.workspace }}
         env:
@@ -252,11 +277,14 @@ jobs:
               folder = root / artifact
               metadata_path = folder / "build.json"
               metadata = json.loads(metadata_path.read_text())
+              if metadata["version"] != version:
+                  raise SystemExit(f"{artifact} was built for a different release version")
               suffix = Path(package["file"]).suffix
               filename = f"{artifact}-{version}{suffix}"
               shutil.copyfile(folder / package["file"], dist / filename)
               shutil.copyfile(metadata_path, dist / f"build-{artifact}.json")
-              package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"])
+              package.update(file=filename, source_sha=metadata["source_sha"], format=metadata["format"],
+                             architecture=metadata["architecture"], version=version)
           (dist / "desktop-installers.json").write_text(json.dumps(packages, indent=2) + "\n")
           PY
 

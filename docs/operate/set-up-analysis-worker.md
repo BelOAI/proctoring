@@ -76,8 +76,15 @@ analysisWorker:
 Replace every sample with the host-approved artifact name, identifier, and
 exact digest from the deployment's [model manifest](../model-manifest.json)
 and [provenance record](../reference/analysis-capabilities.md). The chart verifies required
-fields and digest syntax, while the runtime verifies model bytes. The
-speech-overlap adapter currently reports unavailable. Loading a pinned file
-does not imply model inference or validated detector accuracy. See
-[analysis results](../reference/analysis-capabilities.md) for the worker's processing and
-result contracts.
+fields and digest syntax, while the runtime verifies model bytes. The published
+v0.1.4 worker supports speech-overlap graph inspection. To qualify inference
+on a build that supports the model contract, place the approved ONNX Runtime
+library on the same read-only mount and set `speechOverlap.runtimeFileName`
+and `speechOverlap.runtimeSha256`. Direct worker configuration uses
+`PROCTORING_ONNXRUNTIME_LIBRARY` for the absolute path and
+`PROCTORING_ONNXRUNTIME_LIBRARY_SHA256` for its digest. Mount the actual
+library file so the worker can verify its bytes before loading it.
+
+Set `speechOverlap.contract` or `PROCTORING_SPEECH_OVERLAP_MODEL_CONTRACT`
+to `overlap-probability-20ms-v1` only for an approved export with that contract.
+See the [speech-overlap model contract](../reference/analysis-capabilities.md#speech-overlap-model-contract).

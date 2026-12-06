@@ -29,11 +29,6 @@ def main() -> int:
     if error:
         failures.append(error)
         load_report = {}
-    worker_report, error = load_json(args.worker_report)
-    if error:
-        failures.append(error)
-        worker_report = {}
-
     if not isinstance(load_report, dict):
         failures.append("synthetic API report root must be an object")
         load_report = {}
@@ -56,8 +51,19 @@ def main() -> int:
     if outbox.get("passed") is not True:
         failures.append("durable outbox reconciliation did not pass")
     if thresholds.get("all_observed_phases_within_targets") is not True:
-        failures.append("one or more observed control API phases missed the latency/error targets")
+        phases = thresholds.get("phases")
+        missed = [
+            name for name, check in phases.items()
+            if not isinstance(check, dict) or check.get("within_targets") is not True
+        ] if isinstance(phases, dict) else []
+        detail = ", ".join(sorted(missed)) or "phase data unavailable"
+        failures.append(f"control API phase targets missed ({detail})")
+    api_failures = failures.copy()
 
+    worker_report, error = load_json(args.worker_report)
+    if error:
+        failures.append(error)
+        worker_report = {}
     if not isinstance(worker_report, dict):
         failures.append("analysis-worker self-test report root must be an object")
         worker_report = {}
@@ -65,12 +71,13 @@ def main() -> int:
         failures.append("analysis-worker native audio self-test did not pass")
     if worker_report.get("model_status") != "model_unavailable":
         failures.append("analysis-worker must report model_unavailable with no approved model installed")
+    worker_failures = failures[len(api_failures):]
 
     result = {
         "schema_version": 1,
         "qualification_scope": "synthetic-api-and-analysis-worker-self-test",
         "synthetic_api_overload": {
-            "status": "pass" if not any("synthetic" in item or "API" in item or "outbox" in item or "control API" in item for item in failures) else "fail",
+            "status": "fail" if api_failures else "pass",
             "sessions": load_report.get("sessions"),
             "duration_seconds_requested": load_report.get("duration_seconds_requested"),
             "event_failures": load_report.get("event_failure_count"),
@@ -78,7 +85,7 @@ def main() -> int:
             "qualification_claim": False,
         },
         "analysis_worker_self_test": {
-            "status": "pass" if worker_report.get("result") == "pass" and worker_report.get("audio_decode") == "pass" else "fail",
+            "status": "fail" if worker_failures else "pass",
             "model_status": worker_report.get("model_status"),
             "model_bytes_installed": False,
         },
@@ -91,17 +98,16 @@ def main() -> int:
     json_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     suite = ET.Element("testsuite", {
         "name": "nightly-companion-checks", "tests": "2",
-        "failures": str(min(2, len(failures))), "errors": "0",
+        "failures": str(bool(api_failures) + bool(worker_failures)), "errors": "0",
     })
-    for name, passed, detail in (
-        ("synthetic_api_overload", result["synthetic_api_overload"]["status"] == "pass", "API workload thresholds and reconciliation passed"),
-        ("analysis_worker_model_unavailable", result["analysis_worker_self_test"]["status"] == "pass", "audio self-test passed and model is explicitly unavailable"),
+    for name, check_failures in (
+        ("synthetic_api_overload", api_failures),
+        ("analysis_worker_model_unavailable", worker_failures),
     ):
         case = ET.SubElement(suite, "testcase", {"classname": "nightly_companion", "name": name})
-        if not passed:
-            matching = [item for item in failures if name.split("_")[0] in item.lower() or name.split("_")[1] in item.lower()]
-            failure = ET.SubElement(case, "failure", {"message": matching[0] if matching else "required check did not pass"})
-            failure.text = "\n".join(matching or [detail])
+        if check_failures:
+            failure = ET.SubElement(case, "failure", {"message": check_failures[0]})
+            failure.text = "\n".join(check_failures)
     ET.ElementTree(suite).write(junit_path, encoding="utf-8", xml_declaration=True)
     if failures:
         print("nightly companion checks failed: " + "; ".join(failures), file=sys.stderr)

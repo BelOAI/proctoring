@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +15,7 @@ use reqwest::{Client, redirect::Policy};
 use serde::{Deserialize, Serialize, de::Deserializer};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::watch,
+    sync::{Barrier, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant as TokioInstant, sleep_until, timeout, timeout_at},
 };
@@ -280,6 +280,32 @@ struct ConnectedViewer {
     first_frame_ms: f64,
 }
 
+struct CommonWindow {
+    ready: Barrier,
+    start: OnceLock<(TokioInstant, u64)>,
+}
+
+impl CommonWindow {
+    fn new(viewers: usize) -> Self {
+        Self {
+            ready: Barrier::new(viewers),
+            start: OnceLock::new(),
+        }
+    }
+
+    async fn wait_for_viewers(&self) -> TokioInstant {
+        self.ready.wait().await;
+        self.start
+            .get_or_init(|| {
+                let elapsed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                (TokioInstant::now(), elapsed.as_millis() as u64)
+            })
+            .0
+    }
+}
+
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     if *cancel.borrow() {
         return;
@@ -407,6 +433,7 @@ async fn run_viewer(
     session_id: Uuid,
     duration: Duration,
     renew_every: Duration,
+    window: Arc<CommonWindow>,
     cancel: watch::Receiver<bool>,
 ) -> ViewerSample {
     let lease_id = Uuid::new_v4();
@@ -426,7 +453,16 @@ async fn run_viewer(
         sample.first_video_frame_ms_from_connect = Some(first_connection.first_frame_ms);
         current_room = Some(first_connection);
 
-        let deadline = TokioInstant::now() + duration;
+        // A slow viewer must not shorten the common observation interval.
+        // Observe failures before the barrier so peers can be cancelled.
+        let frame_end = &mut current_room.as_mut().expect("room connected before hold").frame_stream_ended;
+        let started = tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Err("run_cancelled"),
+            _ = frame_end => return Err("published_video_stream_ended_before_common_window"),
+            started = window.wait_for_viewers() => started,
+        };
+        let deadline = started + duration;
         let mut renew_at = TokioInstant::now() + renew_every;
         while TokioInstant::now() < deadline {
             tokio::select! {
@@ -528,6 +564,7 @@ fn summarize(mut values: Vec<f64>) -> LatencySummary {
 #[derive(Debug, Serialize)]
 struct RunReport {
     run_started_unix_seconds: i64,
+    common_window_started_unix_ms: Option<u64>,
     target_mode: &'static str,
     requested_viewers: usize,
     requested_duration_seconds: u64,
@@ -587,6 +624,7 @@ async fn run(args: Args) -> Result<i32, String> {
     };
     let run_started_unix_seconds = unix_time();
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let window = Arc::new(CommonWindow::new(args.viewers));
     let mut tasks = JoinSet::new();
     for (index, session_id) in args
         .session_ids
@@ -598,11 +636,21 @@ async fn run(args: Args) -> Result<i32, String> {
         let client = client.clone();
         let mode = mode.clone();
         let cancel = cancel_rx.clone();
+        let window = window.clone();
         let duration = Duration::from_secs(args.duration_seconds);
         let renew_every = Duration::from_secs(args.renew_every_seconds);
         tasks.spawn(async move {
             let _ = index;
-            run_viewer(client, mode, session_id, duration, renew_every, cancel).await
+            run_viewer(
+                client,
+                mode,
+                session_id,
+                duration,
+                renew_every,
+                window,
+                cancel,
+            )
+            .await
         });
     }
 
@@ -650,6 +698,7 @@ async fn run(args: Args) -> Result<i32, String> {
         || confirmed_releases != args.viewers;
     let report = build_report(
         run_started_unix_seconds,
+        window.start.get().map(|(_, unix_ms)| *unix_ms),
         target_mode_name,
         &args,
         samples,
@@ -934,6 +983,7 @@ fn load_reviewer_jwt() -> Result<ReviewerTokenSource, String> {
 
 fn build_report(
     run_started_unix_seconds: i64,
+    common_window_started_unix_ms: Option<u64>,
     target_mode: &'static str,
     args: &Args,
     viewers: Vec<ViewerSample>,
@@ -966,6 +1016,7 @@ fn build_report(
     };
     RunReport {
         run_started_unix_seconds,
+        common_window_started_unix_ms,
         target_mode,
         requested_viewers: args.viewers,
         requested_duration_seconds: args.duration_seconds,
@@ -1011,6 +1062,22 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn viewers_share_a_window_only_after_all_are_ready() {
+        let window = Arc::new(CommonWindow::new(2));
+        let first = tokio::spawn({
+            let window = window.clone();
+            async move { window.wait_for_viewers().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(window.start.get().is_none());
+        assert!(!first.is_finished());
+
+        let second = window.wait_for_viewers().await;
+        assert_eq!(second, first.await.unwrap());
+        assert_eq!(second, window.start.get().unwrap().0);
+    }
 
     fn loopback() -> TargetMode {
         TargetMode::Loopback
