@@ -109,6 +109,15 @@ async fn health() -> Json<Health> {
     })
 }
 
+fn runtime_database_pool_options(max_connections: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        // Finish connection setup before accepting the first admission burst.
+        // Keep the existing ceiling, including deployments configured below 20.
+        .min_connections(max_connections.min(20))
+        .acquire_timeout(Duration::from_secs(2))
+}
+
 async fn migrate_database(database_url: &str) -> Result<(), sqlx::Error> {
     let db = PgPoolOptions::new()
         .max_connections(1)
@@ -3193,13 +3202,10 @@ async fn main() {
         "SESSION_CREDENTIAL_PEPPER must be at least 32 bytes"
     );
     let _metrics_enabled = metrics::enabled();
-    let db = PgPoolOptions::new()
-        .max_connections(
-            configured_bounded_usize("DATABASE_MAX_CONNECTIONS", 20, 500)
-                .try_into()
-                .expect("DATABASE_MAX_CONNECTIONS exceeds u32"),
-        )
-        .acquire_timeout(Duration::from_secs(2))
+    let max_connections = configured_bounded_usize("DATABASE_MAX_CONNECTIONS", 20, 500)
+        .try_into()
+        .expect("DATABASE_MAX_CONNECTIONS exceeds u32");
+    let db = runtime_database_pool_options(max_connections)
         .connect(&database_url)
         .await
         .expect("connect PostgreSQL");
@@ -3447,6 +3453,26 @@ fn configured_bounded_usize(name: &str, default: usize, maximum: usize) -> usize
 
 #[cfg(test)]
 mod playback_tests {
+    #[tokio::test]
+    async fn runtime_pool_prepares_connections_before_serving() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL is unset; skipping PostgreSQL pool startup test");
+            return;
+        };
+        for limit in [1, 20] {
+            let pool = super::runtime_database_pool_options(limit)
+                .connect(&url)
+                .await
+                .unwrap();
+            assert_eq!(pool.size(), limit);
+            let leases = futures_util::future::join_all((0..limit).map(|_| pool.acquire())).await;
+            assert!(leases.iter().all(Result::is_ok));
+            assert_eq!(pool.size(), limit);
+            drop(leases);
+            pool.close().await;
+        }
+    }
+
     use super::*;
 
     #[test]
