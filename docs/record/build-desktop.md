@@ -56,3 +56,14 @@ If you package a branded wrapper, pass its Tauri config overlay using
 `npm run build:tauri -- staging --config HOST_BRANDING_JSON`. Replace
 `HOST_BRANDING_JSON` with the overlay's absolute path. The build applies the
 channel's updater settings after the branding overlay.
+
+### Reproduce the Windows NSIS build with Docker
+
+From the repository root, run `bash scripts/build-nsis-docker.sh`. It uses
+Ubuntu 24.04 amd64, LLVM 22, Rust 1.100.0 and cargo-xwin 0.24.2, compiles a
+Windows resource probe, builds the isolated test installer and checks its
+installation under Wine. The unsigned installer is copied to
+`target/qualification/nsis-docker`. Docker volumes named `proctoring-nsis-*`
+retain dependencies and build outputs for retries. On Apple Silicon this runs
+under amd64 emulation; stop competing workloads to make memory available.
+Wine does not qualify WebView2 or physical Windows capture.

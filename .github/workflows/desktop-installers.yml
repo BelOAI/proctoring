@@ -181,7 +181,12 @@ jobs:
           sudo apt-get install -y clang-22 lld-22 llvm-22 nsis nsis-pluginapi wine64 xvfb file xauth
           sudo ln -sf "$(command -v llvm-ar-22)" /usr/local/bin/llvm-ar
           sudo ln -sf "$(command -v clang-cl-22)" /usr/local/bin/clang-cl
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "RC_x86_64_pc_windows_msvc=/usr/lib/llvm-22/bin/llvm-rc" >> "$GITHUB_ENV"
           clang-cl --version
+          printf '1 RCDATA { 1, 2, 3 }\n' > "$RUNNER_TEMP/resource-probe.rc"
+          /usr/lib/llvm-22/bin/llvm-rc /fo "$RUNNER_TEMP/resource-probe.res" "$RUNNER_TEMP/resource-probe.rc"
+          file "$RUNNER_TEMP/resource-probe.res" | grep -F 'MSVC .res'
           rustup target add x86_64-pc-windows-msvc
           cargo install --locked --version 0.24.2 cargo-xwin
       - name: Build Windows NSIS installer
@@ -227,6 +232,28 @@ jobs:
             unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
           fi
           bash scripts/tauri-dmg-build-retry.sh --bundles dmg --config "$CONFIG_PATH"
+      - name: Verify macOS image architecture and identity
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          BUILD_IDENTITY: ${{ inputs.identity }}
+        run: |
+          set -euo pipefail
+          dmg=$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -type f -print -quit)
+          hdiutil verify "$dmg"
+          mount="$RUNNER_TEMP/proctoring-dmg-check"
+          mkdir -p "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)
+          arch=arm64
+          [[ "${{ matrix.runner }}" != macos-15-intel ]] || arch=x86_64
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
+          lipo -verify_arch "$arch" "$app/Contents/MacOS/$executable"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$(node -p 'require("./desktop/package.json").version')"
+          identifier=by.beloai.proctoring
+          [[ "$BUILD_IDENTITY" != test ]] || identifier=com.beloai.proctoring.ci
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = "$identifier"
       - name: Reject CI automation in ordinary packages
         shell: bash
         env:
