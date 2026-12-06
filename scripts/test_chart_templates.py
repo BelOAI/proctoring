@@ -113,6 +113,7 @@ class ChartTemplateTests(unittest.TestCase):
         )
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         self.assertNotIn("name: prepare-state", rendered.stdout)
+        self.assertEqual(rendered.stdout.count("name: PROCTORING_WORKER_STATE_DIR"), 1)
         self.assertIn("/var/lib/proctoring-analysis/custom", rendered.stdout)
 
     def test_worker_concurrency_is_bounded_to_verified_serial_mode(self):

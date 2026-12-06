@@ -132,8 +132,10 @@ spec:
           env:
             - name: PROCTORING_ANALYSIS_WORKER_MODE
               value: "queue"
+            {{- if not $customState }}
             - name: PROCTORING_WORKER_STATE_DIR
               value: /var/lib/proctoring-analysis/worker
+            {{- end }}
             - name: ANALYSIS_WORKER_CONCURRENCY
               value: {{ .Values.analysisWorker.concurrency | quote }}
             {{- with .Values.analysisWorker.models.existingClaim }}
