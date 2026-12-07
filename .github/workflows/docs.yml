@@ -42,8 +42,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.8.17"
+      - name: Pack SDKs from this source revision
+        env:
+          PACKAGES_DIR: ${{ runner.temp }}/proctoring-sdk-packages
+        run: |
+          set -euo pipefail
+          mkdir -p "$PACKAGES_DIR"
+          npm ci --prefix sdks/typescript
+          npm pack ./sdks/typescript --pack-destination "$PACKAGES_DIR"
+          npm ci --prefix sdks/react-review
+          npm pack ./sdks/react-review --pack-destination "$PACKAGES_DIR"
+          uv build --directory sdks/python --out-dir "$PACKAGES_DIR"
       - name: Run the host and SDK examples in a clean workspace
-        run: bash examples/docs/integrate/smoke.sh
+        env:
+          PACKAGES_DIR: ${{ runner.temp }}/proctoring-sdk-packages
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          python_version="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/python/pyproject.toml", "rb"))["project"]["version"])')"
+          test "$version" = "$python_version"
+          bash examples/docs/integrate/smoke.sh \
+            "$PACKAGES_DIR/beloai-proctoring-sdk-$version.tgz" \
+            "$PACKAGES_DIR/beloai-proctoring-review-$version.tgz" \
+            "$PACKAGES_DIR/beloai_proctoring_sdk-$python_version-py3-none-any.whl"
       - run: npm run build --prefix docs
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request'

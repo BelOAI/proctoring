@@ -1,6 +1,6 @@
 import { createProctoringClient } from "@beloai/proctoring-sdk";
 import type { CoverageRange, PlaybackItem, ReviewAnnotation } from "@beloai/proctoring-sdk";
-import { watchReviewWorkspace } from "@beloai/proctoring-review";
+import { watchReviewWorkspace } from "@beloai/proctoring-review/review-watcher";
 import type { ReviewWorkspaceProps } from "@beloai/proctoring-review";
 
 export async function loadReview(apiOrigin: string, reviewerToken: string, sessionId: string) {

@@ -29,6 +29,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./review-watcher": {
+      "types": "./dist/review-watcher.d.ts",
+      "import": "./dist/review-watcher.js"
+    },
     "./style.css": "./dist/style.css"
   }
 }
