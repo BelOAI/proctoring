@@ -185,6 +185,13 @@ async fn migrations_apply_and_preserve_operational_invariants() {
     assert!(multipart_state_constraint.contains("checking"));
     assert!(multipart_state_constraint.contains("completing"));
 
+    let relay_rate_directions: Vec<String> =
+        sqlx::query_scalar("SELECT direction FROM upload_relay_rate_limits ORDER BY direction")
+            .fetch_all(&pool)
+            .await
+            .expect("read global relay rate limit rows");
+    assert_eq!(relay_rate_directions, vec!["egress", "ingress"]);
+
     let lease_constraints: Vec<String> = sqlx::query_scalar(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'live_view_leases'::regclass ORDER BY conname",
     )

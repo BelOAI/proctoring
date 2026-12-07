@@ -2,6 +2,11 @@
 
 The server exposes session admission, evidence, change-feed, and review operations at `/v1`. The optional entitlement service uses a separate private API for the trusted Hydra consent hook.
 
+The OpenAPI link and generated reference follow the current source checkout.
+This checkout may contain unreleased `/v1` changes; use them only with a server,
+chart, and SDK release that includes the same contract. The pinned published
+release remains listed in [release downloads](downloads.md).
+
 | API | Browse | Download |
 | --- | --- | --- |
 | Proctoring Toolkit API | [HTTP API reference](/generated/http-api.html) | [Toolkit OpenAPI specification](../openapi.yaml) |

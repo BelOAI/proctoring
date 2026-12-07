@@ -1,5 +1,7 @@
 import { createProctoringClient } from "@beloai/proctoring-sdk";
 import type { CoverageRange, PlaybackItem, ReviewAnnotation } from "@beloai/proctoring-sdk";
+import { watchReviewWorkspace } from "@beloai/proctoring-review";
+import type { ReviewWorkspaceProps } from "@beloai/proctoring-review";
 
 export async function loadReview(apiOrigin: string, reviewerToken: string, sessionId: string) {
   const client = createProctoringClient(apiOrigin, async () => reviewerToken);
@@ -28,4 +30,21 @@ export async function loadReview(apiOrigin: string, reviewerToken: string, sessi
     annotationCursor = page.next_sequence;
   } while (annotationCursor !== null);
   return { objects, coverage, annotations };
+}
+
+/** Reloads short-lived playback URLs and evolving coverage every five seconds. */
+export function watchReview(
+  apiOrigin: string,
+  reviewerToken: string,
+  sessionId: string,
+  toWorkspace: (data: Awaited<ReturnType<typeof loadReview>>) => ReviewWorkspaceProps,
+  onUpdate: (workspace: ReviewWorkspaceProps) => void,
+  onError?: (error: unknown) => void,
+) {
+  return watchReviewWorkspace(
+    async () => toWorkspace(await loadReview(apiOrigin, reviewerToken, sessionId)),
+    onUpdate,
+    onError,
+    5000,
+  );
 }

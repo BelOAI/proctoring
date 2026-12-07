@@ -293,10 +293,65 @@ fn send_storage(
     result.map(|_| ())
 }
 
+fn send_api_relay(
+    request: RequestBuilder,
+    reader: impl Read + Send + 'static,
+    size: u64,
+    deadline: Instant,
+    config: &UploadConfig,
+    transfer: Option<&Transfer>,
+) -> Result<(), UploadError> {
+    let timeout = remaining(deadline, config.request_timeout)?;
+    let body = if let Some(transfer) = transfer {
+        let writer = Uuid::new_v4();
+        transfer.update(|upload| {
+            if upload.samples.is_empty() {
+                upload.started = Instant::now();
+            }
+            upload.writer = Some(writer);
+        });
+        Body::sized(
+            ProgressReader {
+                reader,
+                progress: transfer.tracker.clone(),
+                id: transfer.id,
+                writer,
+            },
+            size,
+        )
+    } else {
+        Body::sized(reader, size)
+    };
+    let response = request.timeout(timeout).body(body).send();
+    if let Some(transfer) = transfer {
+        transfer.update(|upload| upload.writer = None);
+    }
+    let response = response.map_err(|_| UploadError::StorageUnavailable)?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(UploadError::Status {
+            status: response.status().as_u16(),
+            message: "API upload relay rejected the evidence bytes".into(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadTransport {
+    #[default]
+    Direct,
+    ApiRelay,
+}
+
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
     /// API root, for example `https://proctoring.example/v1`.
     pub api_base: String,
+    /// API relay remains unused unless this is explicitly selected.
+    pub transport: UploadTransport,
+    /// Optional API relay root, for example `https://upload.example/v1`.
+    pub relay_base_url: Option<String>,
     /// Per-request timeout; each request is also capped by the operation deadline.
     pub request_timeout: Duration,
     /// Whole-object deadline, including retry backoff.
@@ -311,12 +366,19 @@ impl UploadConfig {
     pub fn new(api_base: impl Into<String>) -> Self {
         Self {
             api_base: api_base.into(),
+            transport: UploadTransport::Direct,
+            relay_base_url: None,
             request_timeout: Duration::from_secs(30),
             operation_timeout: Duration::from_secs(15 * 60),
             max_attempts: 6,
             max_concurrent: 2,
             progress: None,
         }
+    }
+
+    pub fn use_api_relay(&mut self, relay_base_url: impl Into<String>) {
+        self.transport = UploadTransport::ApiRelay;
+        self.relay_base_url = Some(relay_base_url.into());
     }
 }
 
@@ -418,7 +480,7 @@ pub fn sync_pending_events(
     credential: &str,
     config: &UploadConfig,
 ) -> Result<Option<i64>, UploadError> {
-    validate_api_base(&config.api_base)?;
+    validate_upload_config(config)?;
     let events = lock_journal(journal)?.pending_session_events(session_id, 100)?;
     if events.is_empty() {
         return Ok(None);
@@ -519,7 +581,7 @@ pub fn upload_next_ready(
     credential: &str,
     config: &UploadConfig,
 ) -> Result<Option<UploadReport>, UploadError> {
-    validate_api_base(&config.api_base)?;
+    validate_upload_config(config)?;
     let segment = {
         let mut journal = lock_journal(journal)?;
         let Some(segment) = journal.ready_uploads(session_id, 1)?.pop() else {
@@ -585,7 +647,7 @@ fn upload_pending_limited(
     max_segments: usize,
     max_event_batches: Option<usize>,
 ) -> Result<UploadReport, UploadError> {
-    validate_api_base(&config.api_base)?;
+    validate_upload_config(config)?;
     let acknowledged_events =
         sync_event_batches(journal, session_id, credential, config, max_event_batches)?;
     let width = config.max_concurrent.clamp(1, 2);
@@ -766,7 +828,7 @@ fn complete_manifest_with_retries(
     credential: &str,
     config: &UploadConfig,
 ) -> Result<SessionManifestReceipt, UploadError> {
-    validate_api_base(&config.api_base)?;
+    validate_upload_config(config)?;
     let deadline = Instant::now() + config.operation_timeout;
     let client = Client::builder()
         .connect_timeout(
@@ -871,9 +933,16 @@ fn upload_once(
     verify_local_segment(segment)?;
     let session = segment.session_id;
     let object = segment.registration.object_id;
+    let transport_query = match config.transport {
+        UploadTransport::Direct => "",
+        UploadTransport::ApiRelay => "?transport=api_relay",
+    };
     let registered: EvidenceUpload = post_json(
         client,
-        &format!("{}/sessions/{session}/evidence", api_root(&config.api_base)),
+        &format!(
+            "{}/sessions/{session}/evidence{transport_query}",
+            api_root(&config.api_base)
+        ),
         credential,
         &segment.registration,
         deadline,
@@ -902,6 +971,36 @@ fn upload_once(
             deadline,
             config.request_timeout,
         )?
+    } else if config.transport == UploadTransport::ApiRelay {
+        if segment.registration.size_bytes <= DIRECT_LIMIT_BYTES {
+            let url = format!(
+                "{}/sessions/{session}/evidence/{object}/relay",
+                relay_root(config)?
+            );
+            send_api_relay(
+                client.put(url),
+                File::open(&segment.path)?,
+                segment.registration.size_bytes,
+                deadline,
+                config,
+                transfer,
+            )?;
+            post_json(
+                client,
+                &format!(
+                    "{}/sessions/{session}/evidence/{object}/complete",
+                    api_root(&config.api_base)
+                ),
+                credential,
+                &EvidenceCompletionRequest {
+                    sha256: segment.registration.sha256.clone(),
+                },
+                deadline,
+                config.request_timeout,
+            )?
+        } else {
+            upload_multipart(client, segment, credential, config, deadline, transfer)?
+        }
     } else if segment.registration.size_bytes <= DIRECT_LIMIT_BYTES {
         if matches!(&registered.state, EvidenceState::Uploading) {
             let url = registered.upload_url.as_deref().ok_or_else(|| {
@@ -1012,26 +1111,6 @@ fn upload_multipart(
             })?);
         let part_number = i32::try_from(number)
             .map_err(|_| UploadError::Protocol("multipart part count exceeds API limit".into()))?;
-        let part_url = format!("{path}/parts");
-        let upload: MultipartPartUpload = post_json(
-            client,
-            &part_url,
-            credential,
-            &SignPartRequest {
-                part_number,
-                content_md5: md5,
-            },
-            deadline,
-            config.request_timeout,
-        )?;
-        if upload.object_id != object
-            || upload.part_number != part_number
-            || upload.size_bytes != len as i64
-        {
-            return Err(UploadError::Protocol(
-                "signed part metadata does not match local part".into(),
-            ));
-        }
         if let Some((size, etag)) = existing.get(&part_number) {
             if *size != len as i64 {
                 return Err(UploadError::Protocol(format!(
@@ -1048,18 +1127,57 @@ fn upload_multipart(
                 continue;
             }
         }
-        ensure_signed_url_fresh(Some(upload.expires_at))?;
-        let mut request = client.put(&upload.upload_url);
-        for (name, value) in upload.required_headers {
-            request = request.header(name, value);
+        match config.transport {
+            UploadTransport::Direct => {
+                let part_url = format!("{path}/parts");
+                let upload: MultipartPartUpload = post_json(
+                    client,
+                    &part_url,
+                    credential,
+                    &SignPartRequest {
+                        part_number,
+                        content_md5: md5,
+                    },
+                    deadline,
+                    config.request_timeout,
+                )?;
+                if upload.object_id != object
+                    || upload.part_number != part_number
+                    || upload.size_bytes != len as i64
+                {
+                    return Err(UploadError::Protocol(
+                        "signed part metadata does not match local part".into(),
+                    ));
+                }
+                ensure_signed_url_fresh(Some(upload.expires_at))?;
+                let mut request = client.put(&upload.upload_url);
+                for (name, value) in upload.required_headers {
+                    request = request.header(name, value);
+                }
+                send_storage(
+                    request.timeout(remaining(deadline, config.request_timeout)?),
+                    Cursor::new(bytes),
+                    len as u64,
+                    upload.expires_at,
+                    transfer,
+                )?;
+            }
+            UploadTransport::ApiRelay => {
+                let relay_url = format!(
+                    "{}/sessions/{session}/evidence/{object}/multipart/parts/{part_number}/relay",
+                    relay_root(config)?
+                );
+                let request = auth(client.put(relay_url), credential).header("content-md5", md5);
+                send_api_relay(
+                    request,
+                    Cursor::new(bytes),
+                    len as u64,
+                    deadline,
+                    config,
+                    transfer,
+                )?;
+            }
         }
-        send_storage(
-            request.timeout(remaining(deadline, config.request_timeout)?),
-            Cursor::new(bytes),
-            len as u64,
-            upload.expires_at,
-            transfer,
-        )?;
     }
 
     complete_multipart(client, segment, credential, config, deadline)
@@ -1214,6 +1332,16 @@ fn ensure_storage_success(response: Response, expires_at: i64) -> Result<Respons
     if status.is_success() {
         Ok(response)
     } else {
+        // S3-compatible providers return NoSuchUpload when the provider has
+        // expired an upload ID and discarded its parts. Retry the object so
+        // the API can reconcile the old ID and issue a replacement.
+        if matches!(status.as_u16(), 400 | 404) {
+            let mut body = Vec::with_capacity(1024);
+            let _ = response.take(8192).read_to_end(&mut body);
+            if String::from_utf8_lossy(&body).contains("NoSuchUpload") {
+                return Err(UploadError::ExpiredUploadUrl);
+            }
+        }
         Err(UploadError::StorageStatus(status.as_u16()))
     }
 }
@@ -1243,6 +1371,27 @@ fn auth(request: RequestBuilder, credential: &str) -> RequestBuilder {
 
 fn api_root(api_base: &str) -> String {
     api_base.trim_end_matches('/').to_owned()
+}
+
+fn relay_root(config: &UploadConfig) -> Result<String, UploadError> {
+    let Some(base) = config.relay_base_url.as_deref() else {
+        return Err(UploadError::Protocol(
+            "API relay transport requires an explicit relay base URL".into(),
+        ));
+    };
+    validate_api_base(base)?;
+    Ok(api_root(base))
+}
+
+fn validate_upload_config(config: &UploadConfig) -> Result<(), UploadError> {
+    validate_api_base(&config.api_base)?;
+    match config.transport {
+        UploadTransport::Direct if config.relay_base_url.is_none() => Ok(()),
+        UploadTransport::Direct => Err(UploadError::Protocol(
+            "relay base URL is set while direct upload transport is selected".into(),
+        )),
+        UploadTransport::ApiRelay => relay_root(config).map(|_| ()),
+    }
 }
 
 fn validate_api_base(api_base: &str) -> Result<(), UploadError> {
@@ -1300,6 +1449,255 @@ mod tests {
             mpsc,
         },
     };
+
+    #[test]
+    fn api_relay_transport_requires_an_explicit_valid_base_url() {
+        let direct = UploadConfig::new("https://api.example/v1");
+        assert!(validate_upload_config(&direct).is_ok());
+
+        let mut relay_without_url = direct.clone();
+        relay_without_url.transport = UploadTransport::ApiRelay;
+        assert!(validate_upload_config(&relay_without_url).is_err());
+
+        let mut direct_with_url = direct.clone();
+        direct_with_url.relay_base_url = Some("https://relay.example/v1".into());
+        assert!(validate_upload_config(&direct_with_url).is_err());
+
+        let mut relay = direct;
+        relay.use_api_relay("https://relay.example/v1");
+        assert!(validate_upload_config(&relay).is_ok());
+        relay.relay_base_url = Some("http://relay.example/v1".into());
+        assert!(validate_upload_config(&relay).is_err());
+    }
+
+    #[test]
+    fn provider_missing_upload_id_is_retryable_for_object_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_test_request_headers(&mut stream);
+            let body = "<Error><Code>NoSuchUpload</Code></Error>";
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let response = Client::new()
+            .put(format!("http://{address}/object/part"))
+            .send()
+            .unwrap();
+        let error = ensure_storage_success(response, i64::MAX).unwrap_err();
+        assert!(matches!(error, UploadError::ExpiredUploadUrl));
+        assert!(error.is_retryable());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn expired_multipart_id_restarts_only_the_unconfirmed_object_before_its_deadline() {
+        use std::collections::BTreeMap;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = Uuid::new_v4();
+        let completed_object = Uuid::new_v4();
+        let pending_object = Uuid::new_v4();
+        let completed_media = b"already-confirmed".to_vec();
+        let pending_media = vec![9_u8; PART_BYTES as usize + 1];
+        let pending_sha256 = hex::encode(Sha256::digest(&pending_media));
+        let pending_size = pending_media.len() as u64;
+        let pending_receipt = EvidenceReceipt {
+            object_id: pending_object,
+            state: EvidenceState::Verified,
+            size_bytes: pending_size,
+            sha256: pending_sha256.clone(),
+            integrity_verification:
+                proctoring_contracts::EvidenceIntegrityVerification::multipart_part_md5_etag(
+                    "recovered-parts-2",
+                ),
+            verified_at: Some(1),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        };
+        let pending_receipt_json = serde_json::to_string(&pending_receipt).unwrap();
+        let requests_seen = Arc::new(Mutex::new(Vec::new()));
+        let requests_for_server = Arc::clone(&requests_seen);
+        let server = thread::spawn(move || {
+            let mut registration_count = 0;
+            let mut start_count = 0;
+            let mut new_id_parts = BTreeMap::new();
+            let mut old_id_puts = 0;
+            let mut new_id_puts = 0;
+
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, mut body, content_length) = read_test_request_headers(&mut stream);
+                let request_line = headers.lines().next().unwrap_or_default().to_owned();
+                requests_for_server
+                    .lock()
+                    .unwrap()
+                    .push(request_line.clone());
+                body = read_test_body(&mut stream, body, content_length);
+
+                if request_line.starts_with("POST ") && request_line.ends_with("/evidence HTTP/1.1")
+                {
+                    registration_count += 1;
+                    let registration: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(registration["object_id"], pending_object.to_string());
+                    let response = format!(
+                        "{{\"object_id\":\"{pending_object}\",\"state\":\"uploading\",\"upload_url\":\"http://{address}/unused\",\"expires_at\":9999999999,\"required_headers\":{{}}}}"
+                    );
+                    write_json_test_response(&mut stream, &response);
+                } else if request_line.starts_with("POST ")
+                    && request_line.ends_with("/multipart HTTP/1.1")
+                {
+                    start_count += 1;
+                    if start_count == 2 {
+                        let response = r#"{"code":"unavailable","message":"provider upload expired; retry with a replacement ID"}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        )
+                        .unwrap();
+                    } else {
+                        let response =
+                            multipart_test_status(pending_object, "active", &BTreeMap::new());
+                        write_json_test_response(&mut stream, &response);
+                    }
+                } else if request_line.starts_with("GET ")
+                    && request_line.ends_with("/multipart HTTP/1.1")
+                {
+                    let response =
+                        multipart_test_status(pending_object, "active", &BTreeMap::new());
+                    write_json_test_response(&mut stream, &response);
+                } else if request_line.ends_with("/multipart/parts HTTP/1.1") {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let part_number = request["part_number"].as_i64().unwrap() as i32;
+                    let size_bytes = if part_number == 1 {
+                        PART_BYTES as i64
+                    } else {
+                        (pending_size - PART_BYTES) as i64
+                    };
+                    let target = if start_count == 1 {
+                        format!("http://{address}/put/expired")
+                    } else {
+                        format!("http://{address}/put/replacement/{part_number}")
+                    };
+                    let response = format!(
+                        "{{\"object_id\":\"{pending_object}\",\"part_number\":{part_number},\"size_bytes\":{size_bytes},\"upload_url\":\"{target}\",\"expires_at\":9999999999,\"required_headers\":{{}}}}"
+                    );
+                    write_json_test_response(&mut stream, &response);
+                } else if request_line.starts_with("PUT /put/expired ") {
+                    old_id_puts += 1;
+                    assert_eq!(body.len(), PART_BYTES as usize);
+                    let error = "<Error><Code>NoSuchUpload</Code></Error>";
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error.len(),
+                        error
+                    )
+                    .unwrap();
+                } else if request_line.starts_with("PUT /put/replacement/") {
+                    let part_number = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|path| path.rsplit('/').next())
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap();
+                    new_id_puts += 1;
+                    let etag = hex::encode(Md5::digest(&body));
+                    new_id_parts.insert(part_number, (body.len() as i64, etag));
+                    write_storage_test_response(&mut stream);
+                } else if request_line.ends_with("/multipart/complete HTTP/1.1") {
+                    assert_eq!(new_id_parts.len(), 2);
+                    write_json_test_response(&mut stream, &pending_receipt_json);
+                    break;
+                } else {
+                    panic!("unexpected multipart recovery fixture request: {request_line}");
+                }
+            }
+
+            assert_eq!(registration_count, 3);
+            assert_eq!(start_count, 3);
+            assert_eq!(old_id_puts, 1);
+            assert_eq!(new_id_puts, 2);
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("proctoring-expired-multipart-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal =
+            Journal::open_with_media_root(dir.join("journal.sqlite"), dir.join("media")).unwrap();
+        journal
+            .admit(session, 2_000_000_000, 2_100_000_000)
+            .unwrap();
+        journal
+            .finalize_segment(
+                session,
+                completed_object,
+                "display:1",
+                0,
+                1,
+                1001,
+                "application/octet-stream",
+                Cursor::new(completed_media.clone()),
+            )
+            .unwrap();
+        let completed_receipt = EvidenceReceipt {
+            object_id: completed_object,
+            state: EvidenceState::Verified,
+            size_bytes: completed_media.len() as u64,
+            sha256: hex::encode(Sha256::digest(&completed_media)),
+            integrity_verification:
+                proctoring_contracts::EvidenceIntegrityVerification::direct_provider_sha256(
+                    "already-uploaded",
+                ),
+            verified_at: Some(1),
+            media_validation_status: "pending".into(),
+            review_status: "pending".into(),
+        };
+        journal.confirm_upload(&completed_receipt).unwrap();
+        let pending_segment = journal
+            .finalize_segment(
+                session,
+                pending_object,
+                "display:1",
+                1,
+                1002,
+                2002,
+                "application/octet-stream",
+                Cursor::new(pending_media),
+            )
+            .unwrap();
+
+        let ready = journal.ready_uploads(session, 10).unwrap();
+        assert_eq!(
+            ready
+                .iter()
+                .map(|segment| segment.registration.object_id)
+                .collect::<Vec<_>>(),
+            vec![pending_object],
+            "a confirmed evidence object is not queued for retransmission"
+        );
+
+        let journal = Mutex::new(journal);
+        let mut config = UploadConfig::new(format!("http://{address}/v1"));
+        config.request_timeout = Duration::from_secs(5);
+        config.operation_timeout = Duration::from_secs(30);
+        config.max_attempts = 3;
+        let receipt =
+            upload_with_retries(&pending_segment, "session-token", &config, None).unwrap();
+        journal.lock().unwrap().confirm_upload(&receipt).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn upload_limiter_caps_concurrent_callers_at_two() {

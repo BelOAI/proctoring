@@ -33,6 +33,11 @@ server:
   apiMaxInFlight: 512
   databaseMaxConnections: 20
   changeWsMaxConnections: 64
+  uploadRelay:
+    enabled: false
+    maxConcurrent: 0
+    ingressBytesPerSecond: 0
+    egressBytesPerSecond: 0
   resources:
     requests: { cpu: 250m, memory: 256Mi, ephemeral-storage: 1Gi }
     limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 21Gi }

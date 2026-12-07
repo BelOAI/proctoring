@@ -20,6 +20,8 @@ jobs:
     if: inputs.restore_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ALLOW_UNRELEASED_API_CONTRACT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

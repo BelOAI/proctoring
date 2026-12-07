@@ -59,6 +59,7 @@ struct AppState {
     analysis_worker_secret: Arc<Vec<u8>>,
     storage: Arc<ObjectStorage>,
     storage_slots: Arc<Semaphore>,
+    upload_relay: multipart::UploadRelaySettings,
     live_view: LiveViewService,
     change_ws_slots: Arc<Semaphore>,
 }
@@ -1219,6 +1220,7 @@ async fn register_evidence(
     State(state): State<AppState>,
     axum::extract::Path(session_id): axum::extract::Path<Uuid>,
     headers: HeaderMap,
+    Query(query): Query<EvidenceUploadQuery>,
     Json(body): Json<EvidenceRegistration>,
 ) -> Result<(StatusCode, Json<EvidenceUpload>), ApiError> {
     authorize_evidence_write(&state, session_id, &headers).await?;
@@ -1369,6 +1371,24 @@ async fn register_evidence(
             }),
         ));
     }
+    match query.transport.as_deref() {
+        Some("api_relay") if !state.upload_relay.enabled => return Err(not_found()),
+        Some("api_relay") => {
+            return Ok((
+                StatusCode::OK,
+                Json(EvidenceUpload {
+                    object_id: body.object_id,
+                    state: EvidenceState::Uploading,
+                    integrity_verification: None,
+                    upload_url: None,
+                    expires_at: None,
+                    required_headers: Default::default(),
+                }),
+            ));
+        }
+        None | Some("direct") => {}
+        Some(_) => return Err(invalid_request()),
+    }
     let sha = hex::decode(&body.sha256).map_err(|_| invalid_request())?;
     let sha_b64 = STANDARD.encode(sha);
     let (ttl, expiry) =
@@ -1409,6 +1429,11 @@ async fn register_evidence(
             required_headers,
         }),
     ))
+}
+
+#[derive(Deserialize)]
+struct EvidenceUploadQuery {
+    transport: Option<String>,
 }
 
 async fn complete_evidence(
@@ -1920,8 +1945,9 @@ fn coverage_range_from_event(
 fn coverage_state_order(state: &CoverageState) -> u8 {
     match state {
         CoverageState::Captured => 0,
-        CoverageState::Gap => 1,
-        CoverageState::Unavailable => 2,
+        CoverageState::Pending => 1,
+        CoverageState::Gap => 2,
+        CoverageState::Unavailable => 3,
     }
 }
 
@@ -2256,7 +2282,7 @@ async fn authorized_review_session(
     let claims = request_claims(state, headers).await?;
     let grants = state.oidc.proctoring_entitlements(&claims)?;
     let session = sqlx::query_as::<_, (Uuid, String, String, i64, i64)>(
-        "SELECT s.collection_id,s.status,s.storage_status,COALESCE((SELECT max((coverage.coverage_range->>'ended_at_ms')::bigint) FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) AS coverage(coverage_range) WHERE m.session_id=s.id),0),extract(epoch from s.retention_deadline)::bigint FROM sessions s WHERE s.id=$1",
+        "SELECT s.collection_id,s.status,s.storage_status,GREATEST(COALESCE((SELECT max((coverage.coverage_range->>'ended_at_ms')::bigint) FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) AS coverage(coverage_range) WHERE m.session_id=s.id),0),COALESCE((SELECT max(e.ended_at_ms) FROM evidence_objects e WHERE e.session_id=s.id),0)),extract(epoch from s.retention_deadline)::bigint FROM sessions s WHERE s.id=$1",
     )
     .bind(session_id)
     .fetch_optional(&state.db)
@@ -2267,7 +2293,7 @@ async fn authorized_review_session(
     if !allowed {
         return Err(forbidden());
     }
-    if session.1 != "completed" || session.2 != "complete" || session.3 <= 0 {
+    if !review_session_status_allowed(&session.1) {
         return Err(conflict());
     }
     if session.4 <= chrono::Utc::now().timestamp() {
@@ -2280,6 +2306,10 @@ async fn authorized_review_session(
         claims.exp as i64,
         session.4,
     ))
+}
+
+fn review_session_status_allowed(status: &str) -> bool {
+    matches!(status, "recording" | "uploading" | "completed")
 }
 
 #[derive(Deserialize)]
@@ -2433,26 +2463,11 @@ async fn coverage_page(
         return Err(invalid_request());
     }
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let rows = sqlx::query_as::<_, (i64, serde_json::Value)>(
-        "SELECT entry.ordinality-1,entry.value FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) WITH ORDINALITY AS entry(value,ordinality) WHERE m.session_id=$1 AND entry.ordinality>$2 ORDER BY entry.ordinality LIMIT $3",
-    )
-    .bind(session_id)
-    .bind(after)
-    .bind(limit + 1)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|_| unavailable())?;
-    let has_more = rows.len() as i64 > limit;
-    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
-    let next_index = if has_more {
-        rows.last().map(|(index, _)| index + 1)
-    } else {
-        None
-    };
-    let items: Vec<_> = rows
-        .into_iter()
-        .map(|(_, value)| serde_json::from_value(value).map_err(|_| unavailable()))
-        .collect::<Result<_, _>>()?;
+    let coverage = live_review_coverage(&state.db, session_id).await?;
+    let start = usize::try_from(after).map_err(|_| invalid_request())?;
+    let end = start.saturating_add(limit as usize).min(coverage.len());
+    let items = coverage.get(start..end).unwrap_or_default().to_vec();
+    let next_index = (end < coverage.len()).then_some(end as i64);
     record_audit(
         &state.db,
         session_id,
@@ -2462,6 +2477,68 @@ async fn coverage_page(
     )
     .await?;
     Ok(Json(CoveragePage { items, next_index }))
+}
+
+async fn live_review_coverage(
+    db: &PgPool,
+    session_id: Uuid,
+) -> Result<Vec<CoverageRange>, ApiError> {
+    let objects = sqlx::query_as::<_, (String, i64, i64, String, String)>(
+        "SELECT source_id,started_at_ms,ended_at_ms,state,media_validation_status FROM evidence_objects WHERE session_id=$1 ORDER BY source_id,started_at_ms,ended_at_ms LIMIT 100001",
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .map_err(|_| unavailable())?;
+    if objects.len() > 100_000 {
+        return Err(conflict());
+    }
+    let events = sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT event_type,payload FROM session_events WHERE session_id=$1 AND event_type IN ('capture.coverage_gap','capture.source_failure','capture.source_unavailable','capture.source_state','capture.interrupted') ORDER BY sequence LIMIT 100001",
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .map_err(|_| unavailable())?;
+    if events.len() > 100_000 {
+        return Err(conflict());
+    }
+
+    let mut ranges = Vec::with_capacity(objects.len() + events.len());
+    for (source_id, started_at_ms, ended_at_ms, evidence_state, validation_state) in objects {
+        let Some(state) = review_coverage_state(&evidence_state, &validation_state) else {
+            continue;
+        };
+        ranges.push(CoverageRange {
+            source_id,
+            started_at_ms,
+            ended_at_ms,
+            state,
+        });
+    }
+    for (kind, payload) in events {
+        if let Ok(Some(range)) = coverage_range_from_event(&kind, &payload) {
+            ranges.push(range);
+        }
+    }
+    ranges.sort_by_key(|range| {
+        (
+            range.source_id.clone(),
+            range.started_at_ms,
+            range.ended_at_ms,
+            coverage_state_order(&range.state),
+        )
+    });
+    Ok(ranges)
+}
+
+fn review_coverage_state(evidence_state: &str, validation_state: &str) -> Option<CoverageState> {
+    match (evidence_state, validation_state) {
+        ("verified", "valid") => Some(CoverageState::Captured),
+        ("verified", "invalid" | "unavailable") => Some(CoverageState::Unavailable),
+        ("verified", _) | ("uploading", _) => Some(CoverageState::Pending),
+        _ => None,
+    }
 }
 
 async fn record_audit(
@@ -2625,6 +2702,7 @@ async fn purge_session_evidence(state: &AppState, session_id: Uuid) -> Result<()
         state.storage.bucket.clone(),
         state.credential_key.clone(),
         state.storage_slots.clone(),
+        state.upload_relay,
     );
     multipart::abort_incomplete_for_session(&multipart_state, session_id).await?;
     let keys: Vec<String> = sqlx::query_scalar(
@@ -3202,7 +3280,15 @@ async fn main() {
         "SESSION_CREDENTIAL_PEPPER must be at least 32 bytes"
     );
     let _metrics_enabled = metrics::enabled();
-    let max_connections = configured_bounded_usize("DATABASE_MAX_CONNECTIONS", 20, 500)
+    let database_max_connections = configured_bounded_usize("DATABASE_MAX_CONNECTIONS", 20, 500);
+    let upload_relay = multipart::UploadRelaySettings::from_environment();
+    if upload_relay.enabled {
+        assert!(
+            database_max_connections >= (upload_relay.max_concurrent as usize * 2 + 2),
+            "DATABASE_MAX_CONNECTIONS must be at least twice UPLOAD_RELAY_MAX_CONCURRENT plus two when the relay is enabled"
+        );
+    }
+    let max_connections = database_max_connections
         .try_into()
         .expect("DATABASE_MAX_CONNECTIONS exceeds u32");
     let db = runtime_database_pool_options(max_connections)
@@ -3283,6 +3369,7 @@ async fn main() {
         }),
         storage,
         storage_slots: Arc::new(Semaphore::new(24)),
+        upload_relay,
         live_view: live_view.clone(),
         change_ws_slots: Arc::new(Semaphore::new(configured_bounded_usize(
             "CHANGE_WS_MAX_CONNECTIONS",
@@ -3301,6 +3388,7 @@ async fn main() {
         state.storage.bucket.clone(),
         state.credential_key.clone(),
         state.storage_slots.clone(),
+        state.upload_relay,
     ));
     let analysis_api = analysis::router(AnalysisState::new(
         state.db.clone(),
@@ -4082,6 +4170,37 @@ mod playback_tests {
         let now = 1_000;
         assert_eq!(playback_url_expiry(now, now, 9_000), None);
         assert_eq!(playback_url_expiry(now, 9_000, now - 1), None);
+    }
+
+    #[test]
+    fn reviewers_can_read_active_sessions_but_not_unadmitted_or_revoked_sessions() {
+        for status in ["recording", "uploading", "completed"] {
+            assert!(review_session_status_allowed(status));
+        }
+        for status in ["admitted", "revoked", "purged", "unknown"] {
+            assert!(!review_session_status_allowed(status));
+        }
+    }
+
+    #[test]
+    fn evolving_review_coverage_distinguishes_pending_playable_and_unavailable_media() {
+        assert_eq!(
+            review_coverage_state("uploading", "pending"),
+            Some(CoverageState::Pending)
+        );
+        assert_eq!(
+            review_coverage_state("verified", "pending"),
+            Some(CoverageState::Pending)
+        );
+        assert_eq!(
+            review_coverage_state("verified", "valid"),
+            Some(CoverageState::Captured)
+        );
+        assert_eq!(
+            review_coverage_state("verified", "invalid"),
+            Some(CoverageState::Unavailable)
+        );
+        assert_eq!(review_coverage_state("registered", "pending"), None);
     }
 
     #[test]

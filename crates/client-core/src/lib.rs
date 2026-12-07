@@ -1082,6 +1082,7 @@ impl Journal {
         ensure_session_open(&self.db, session_id)?;
         let state = match range.state {
             proctoring_contracts::CoverageState::Captured => "captured",
+            proctoring_contracts::CoverageState::Pending => "pending",
             proctoring_contracts::CoverageState::Gap => "gap",
             proctoring_contracts::CoverageState::Unavailable => "unavailable",
         };
@@ -1104,6 +1105,7 @@ impl Journal {
                 ended_at_ms: row.get(2)?,
                 state: match state.as_str() {
                     "captured" => proctoring_contracts::CoverageState::Captured,
+                    "pending" => proctoring_contracts::CoverageState::Pending,
                     "gap" => proctoring_contracts::CoverageState::Gap,
                     _ => proctoring_contracts::CoverageState::Unavailable,
                 },

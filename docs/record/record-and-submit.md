@@ -71,6 +71,10 @@ Wait for **Session submitted** / **Submission confirmed** and the server receipt
 before using **Clean up local files**. Do not remove local evidence while it is
 pending or while the receipt is missing.
 
+If the organizer has assigned a reviewer, they can begin reviewing verified
+segments before the full session is submitted. Pending segments remain marked
+pending until upload and media validation finish.
+
 ![Session submitted screen showing Submission confirmed](/images/submission-receipt.png)
 
 *The confirmation appears after the server accepts the session manifest.*
@@ -97,5 +101,5 @@ receipts](../reference/evidence-and-media.md#resolve-interrupted-evidence).
   Share the platform and error text with the organizer, but never send access
   tokens or signed playback/upload URLs.
 
-After submission, give the session ID to the organizer's reviewer. See [Review
-a recording](review-recording.md).
+Give the session ID to the organizer's reviewer when asked. See [Review a
+recording](review-recording.md).

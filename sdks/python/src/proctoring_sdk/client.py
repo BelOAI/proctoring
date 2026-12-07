@@ -10,6 +10,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .generated.openapi_models import EvidenceIntegrityVerification
 
 
+def _validate_relay_base(value: str) -> str:
+    parsed = urlsplit(value)
+    host = parsed.hostname or ""
+    local_http = parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
+    if ((parsed.scheme != "https" and not local_http) or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or not host):
+        raise ValueError("API relay base URL must use HTTPS and contain no credentials, query, or fragment")
+    return value.rstrip("/")
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -130,7 +140,19 @@ class MultipartPartUpload(Contract):
     required_headers: dict[str, str]
 
 
+class MultipartPartReceipt(Contract):
+    part_number: int
+    size_bytes: int
+
+
 class CoverageRange(Contract):
+    source_id: str = Field(min_length=1, max_length=128)
+    started_at_ms: int = Field(gt=0)
+    ended_at_ms: int = Field(gt=0)
+    state: Literal["captured", "pending", "gap", "unavailable"]
+
+
+class ManifestCoverageRange(Contract):
     source_id: str = Field(min_length=1, max_length=128)
     started_at_ms: int = Field(gt=0)
     ended_at_ms: int = Field(gt=0)
@@ -140,7 +162,7 @@ class CoverageRange(Contract):
 class SessionManifest(Contract):
     manifest_id: str
     expected_object_ids: list[str] = Field(max_length=100_000)
-    coverage: list[CoverageRange] = Field(min_length=1, max_length=100_000)
+    coverage: list[ManifestCoverageRange] = Field(min_length=1, max_length=100_000)
     final_event_sequence: int = Field(ge=0)
 
 
@@ -340,8 +362,17 @@ class ProctoringError(RuntimeError):
 
 
 class ProctoringClient:
-    def __init__(self, base_url: str, host_token: str, *, timeout: float = 10.0):
+    def __init__(self, base_url: str, host_token: str, *, timeout: float = 10.0,
+                 upload_transport: Literal["direct", "api_relay"] = "direct",
+                 relay_base_url: str | None = None):
         self.root = base_url.rstrip("/") + "/v1"
+        if (upload_transport == "api_relay") != bool(relay_base_url):
+            raise ValueError("API relay requires an explicit relay_base_url and cannot be configured in direct mode")
+        if upload_transport == "api_relay":
+            self.relay_root = _validate_relay_base(relay_base_url or "")
+        else:
+            self.relay_root = self.root
+        self.upload_transport = upload_transport
         self.host_token = host_token
         self.http = httpx.AsyncClient(timeout=timeout)
 
@@ -358,6 +389,15 @@ class ProctoringClient:
                 error = {}
             raise ProctoringError(response.status_code, error.get("code", "request_failed"), error.get("message", "Proctoring request failed"))
         return response.json() if response.content else None
+
+    @staticmethod
+    def _raise_response(response: httpx.Response, default_code: str, default_message: str) -> None:
+        try:
+            error = response.json()
+        except ValueError:
+            error = {}
+        raise ProctoringError(response.status_code, error.get("code", default_code),
+                              error.get("message", default_message))
 
     async def admit(
         self, entitlement_id: str, idempotency_key: str, *, supports_required_live_viewing: bool = False
@@ -464,24 +504,40 @@ class ProctoringClient:
         return int(result["acknowledged_sequence"])
 
     async def register_evidence(self, session_id: str, credential: str, manifest: EvidenceRegistration) -> EvidenceUpload:
-        result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/evidence", credential,
+        query = "?transport=api_relay" if self.upload_transport == "api_relay" else ""
+        result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/evidence{query}", credential,
                                      manifest.model_dump(exclude_none=True))
         return EvidenceUpload.model_validate(result)
 
     async def upload_evidence(self, session_id: str, credential: str, manifest: EvidenceRegistration,
                               path: str) -> EvidenceReceipt:
+        if self.upload_transport == "api_relay" and manifest.size_bytes > 8 * 1024 * 1024:
+            raise ProctoringError(400, "multipart_required", "API relay single-object uploads are limited to 8 MiB; use multipart upload")
         upload = await self.register_evidence(session_id, credential, manifest)
         if upload.state != "verified":
-            if not upload.upload_url:
-                raise ProctoringError(502, "invalid_upload_grant", "Server omitted the scoped upload URL")
-            with open(path, "rb") as evidence:
-                async def chunks():
-                    while chunk := await asyncio.to_thread(evidence.read, 8 * 1024 * 1024):
-                        yield chunk
+            if self.upload_transport == "api_relay":
+                def read_evidence() -> bytes:
+                    with open(path, "rb") as evidence:
+                        return evidence.read()
 
-                response = await self.http.put(upload.upload_url, headers=upload.required_headers, content=chunks())
-            if not response.is_success:
-                raise ProctoringError(response.status_code, "object_upload_failed", "Object storage did not accept the evidence bytes")
+                content = await asyncio.to_thread(read_evidence)
+                if len(content) != manifest.size_bytes:
+                    raise ProctoringError(422, "integrity_error", "Local evidence size differs from its registration")
+                url = f"{self.relay_root}/sessions/{quote(session_id, safe='')}/evidence/{quote(manifest.object_id, safe='')}/relay"
+                response = await self.http.put(url, headers={"Authorization": f"Bearer {credential}"}, content=content)
+                if not response.is_success:
+                    self._raise_response(response, "upload_relay_failed", "API relay did not accept the evidence bytes")
+            else:
+                if not upload.upload_url:
+                    raise ProctoringError(502, "invalid_upload_grant", "Server omitted the scoped upload URL")
+                with open(path, "rb") as evidence:
+                    async def chunks():
+                        while chunk := await asyncio.to_thread(evidence.read, 8 * 1024 * 1024):
+                            yield chunk
+
+                    response = await self.http.put(upload.upload_url, headers=upload.required_headers, content=chunks())
+                if not response.is_success:
+                    raise ProctoringError(response.status_code, "object_upload_failed", "Object storage did not accept the evidence bytes")
         result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/evidence/"
                                      f"{quote(manifest.object_id, safe='')}/complete", credential,
                                      {"sha256": manifest.sha256})
@@ -502,12 +558,18 @@ class ProctoringClient:
         return MultipartPartUpload.model_validate(result)
 
     async def upload_multipart_part(self, session_id: str, object_id: str, credential: str,
-                                    part_number: int, content_md5: str, content: bytes) -> MultipartPartUpload:
+                                    part_number: int, content_md5: str, content: bytes) -> MultipartPartReceipt:
+        if self.upload_transport == "api_relay":
+            url = f"{self.relay_root}/sessions/{quote(session_id, safe='')}/evidence/{quote(object_id, safe='')}/multipart/parts/{part_number}/relay"
+            response = await self.http.put(url, headers={"Authorization": f"Bearer {credential}", "Content-MD5": content_md5}, content=content)
+            if not response.is_success:
+                self._raise_response(response, "multipart_part_failed", "API relay did not accept the multipart part")
+            return MultipartPartReceipt(part_number=part_number, size_bytes=len(content))
         grant = await self.sign_multipart_part(session_id, object_id, credential, part_number, content_md5)
         response = await self.http.put(grant.upload_url, headers=grant.required_headers, content=content)
         if not response.is_success:
             raise ProctoringError(response.status_code, "multipart_part_failed", "Object storage did not accept the multipart part")
-        return grant
+        return MultipartPartReceipt(part_number=part_number, size_bytes=grant.size_bytes)
 
     async def complete_multipart(self, session_id: str, object_id: str, credential: str, sha256: str) -> EvidenceReceipt:
         result = await self._request("POST", f"/sessions/{quote(session_id, safe='')}/evidence/{quote(object_id, safe='')}/multipart/complete", credential,

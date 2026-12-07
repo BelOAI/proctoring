@@ -15,6 +15,7 @@ ports and policies where they differ.
 | API | OIDC JWKS endpoint | Egress TCP 443 | Validate signed access tokens. |
 | API | S3-compatible object endpoint | Egress TCP 443 | Sign URLs, verify uploads, serve playback authorization, and delete expired evidence. |
 | Desktop | S3-compatible object endpoint | Egress TCP 443 | Upload bytes directly through signed URLs. |
+| Desktop | API ingress | Egress TCP 443 | API operations; evidence bytes also pass through this path only when API relay is explicitly selected. |
 | Reviewer browser | S3-compatible object endpoint | Egress TCP 443 | Fetch media. Allow GET/HEAD, byte ranges, and the review app's CORS origin. |
 | Desktop and reviewer browser | API ingress | Egress TCP 443 | API requests and durable change-feed WebSockets. |
 | API | LiveKit control endpoint | Egress TCP 443 | Create and remove participants for live viewing. |
@@ -27,6 +28,15 @@ namespace and explicitly allowed namespaces. It leaves egress open. It does
 not configure cloud firewalls or enable desktop access through the cluster.
 Verify DNS, TLS, signed URL hostnames, CORS, and LiveKit media paths from the
 real client networks.
+
+If the recorder cannot reach object storage, operators can enable the API
+upload relay with explicit concurrency, ingress-rate, and egress-rate limits.
+The desktop must select `api_relay` and a configured relay URL; direct storage
+remains the default and has no automatic fallback. Relay traffic uses the API
+ingress and the API-to-object-store egress path. If the configured relay URL is
+cross-origin from the desktop app, configure the ingress to allow that app's
+origin and the `Authorization` and `Content-MD5` headers. See [Helm relay
+settings](deploy-with-helm.md#optional-api-upload-relay).
 
 ## Health and metrics
 

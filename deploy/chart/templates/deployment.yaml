@@ -4,6 +4,17 @@
 {{- if eq .Values.migrations.existingSecret .Values.existingSecret }}
 {{- fail "migrations.existingSecret must be separate from existingSecret so DDL credentials are not available to the server" }}
 {{- end }}
+{{- if .Values.server.uploadRelay.enabled }}
+  {{- if or (le (int .Values.server.uploadRelay.maxConcurrent) 0) (gt (int .Values.server.uploadRelay.maxConcurrent) 8) }}
+    {{- fail "server.uploadRelay.maxConcurrent must be between 1 and 8 when the upload relay is enabled" }}
+  {{- end }}
+  {{- if or (le (int .Values.server.uploadRelay.ingressBytesPerSecond) 0) (le (int .Values.server.uploadRelay.egressBytesPerSecond) 0) }}
+    {{- fail "server.uploadRelay ingressBytesPerSecond and egressBytesPerSecond must be positive when the upload relay is enabled" }}
+  {{- end }}
+  {{- if lt (int .Values.server.databaseMaxConnections) (add (mul 2 (int .Values.server.uploadRelay.maxConcurrent)) 2) }}
+    {{- fail "server.databaseMaxConnections must be at least twice uploadRelay.maxConcurrent plus two when the upload relay is enabled" }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -62,6 +73,10 @@ spec:
             - { name: API_MAX_IN_FLIGHT, value: {{ .Values.server.apiMaxInFlight | quote }} }
             - { name: DATABASE_MAX_CONNECTIONS, value: {{ .Values.server.databaseMaxConnections | quote }} }
             - { name: CHANGE_WS_MAX_CONNECTIONS, value: {{ .Values.server.changeWsMaxConnections | quote }} }
+            - { name: UPLOAD_RELAY_ENABLED, value: {{ .Values.server.uploadRelay.enabled | quote }} }
+            - { name: UPLOAD_RELAY_MAX_CONCURRENT, value: {{ .Values.server.uploadRelay.maxConcurrent | quote }} }
+            - { name: UPLOAD_RELAY_INGRESS_BYTES_PER_SECOND, value: {{ .Values.server.uploadRelay.ingressBytesPerSecond | quote }} }
+            - { name: UPLOAD_RELAY_EGRESS_BYTES_PER_SECOND, value: {{ .Values.server.uploadRelay.egressBytesPerSecond | quote }} }
             - { name: METRICS_ENABLED, value: {{ .Values.metrics.enabled | quote }} }
             - { name: MEDIA_VALIDATION_WORKERS, value: {{ .Values.mediaValidation.workers | quote }} }
             - { name: FFPROBE_PATH, value: {{ .Values.mediaValidation.ffprobePath | quote }} }

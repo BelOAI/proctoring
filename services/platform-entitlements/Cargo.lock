@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-contracts"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-entitlements"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "proctoring-contracts",
  "serde",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-platform-entitlements"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "chrono",

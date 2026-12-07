@@ -212,8 +212,8 @@ paths:
   /sessions/{session_id}/evidence:
     post:
       operationId: registerEvidenceObject
-      summary: Register a finalized segment and receive a short-lived direct upload URL
-      description: The client uploads bytes directly to the configured S3-compatible object store. Registration is idempotent for an identical manifest. Upload URLs expire no later than the session upload deadline.
+      summary: Register a finalized segment for direct or explicitly selected relay upload
+      description: Direct object-store upload is the default. Set transport=api_relay only when the operator has enabled the bounded API relay; relay registration returns no signed object-store URL. Registration is idempotent for identical metadata and all upload routes enforce the original session upload deadline.
       security:
         - SessionCredential: []
       parameters:
@@ -221,6 +221,11 @@ paths:
           name: session_id
           required: true
           schema: { type: string, format: uuid }
+        - in: query
+          name: transport
+          required: false
+          description: Omit or use direct for presigned object-store upload. api_relay is explicit opt-in and returns no object-store URL.
+          schema: { type: string, enum: [direct, api_relay], default: direct }
       requestBody:
         required: true
         content:
@@ -239,6 +244,7 @@ paths:
               schema: { $ref: '#/components/schemas/EvidenceUpload' }
         '401': { description: Invalid or expired session credential }
         '409': { description: Object identity conflicts with a previously registered manifest }
+        '404': { description: API relay was selected but is disabled in this deployment }
   /sessions/{session_id}/evidence/{object_id}/complete:
     post:
       operationId: completeEvidenceUpload
@@ -382,6 +388,58 @@ paths:
         '401': { description: Invalid or expired session credential }
         '409': { description: Missing, reordered, or conflicting multipart state }
         '422': { description: Provider part checksum or total size failed verification }
+  /sessions/{session_id}/evidence/{object_id}/relay:
+    put:
+      operationId: relayEvidenceObjectBytes
+      summary: Upload a small registered object through the explicitly enabled API relay
+      description: Accepts registered objects no larger than 8 MiB. The server streams bounded request data to its configured object store after verifying the registered MD5 and SHA-256. This route returns 404 unless upload relay is enabled with global concurrency and ingress/egress rate limits.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: Content-Length, required: false, schema: { type: integer, minimum: 1, maximum: 8388608 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '204': { description: Bytes accepted by the configured object store; call the normal completion route for provider verification }
+        '400': { description: Invalid body length or request metadata }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: Session does not grant evidence:write or its upload deadline passed }
+        '404': { description: API relay is disabled or evidence object is not registered }
+        '409': { description: Object is already verified or has conflicting multipart state }
+        '422': { description: Body checksum does not match the registered object }
+        '503': { description: Relay concurrency, bandwidth limiter, or object storage is unavailable }
+  /sessions/{session_id}/evidence/{object_id}/multipart/parts/{part_number}/relay:
+    put:
+      operationId: relayMultipartEvidencePart
+      summary: Upload one bounded multipart part through the explicitly enabled API relay
+      description: Requires Content-MD5 and an exact body matching the registered part size. If Content-Length is present, it must match that size. The server reserves the immutable part digest only after verifying the bytes, then streams the part to the active provider upload. This route returns 404 unless upload relay is enabled with global concurrency and ingress/egress rate limits.
+      security:
+        - SessionCredential: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: object_id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: part_number, required: true, schema: { type: integer, minimum: 1, maximum: 640 } }
+        - { in: header, name: Content-MD5, required: true, schema: { type: string, contentEncoding: base64 } }
+        - { in: header, name: Content-Length, required: false, schema: { type: integer, minimum: 1, maximum: 8388608 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '204': { description: Part accepted by the configured object store }
+        '400': { description: Invalid part number, digest, or length }
+        '401': { description: Invalid or expired session credential }
+        '403': { description: Session does not grant evidence:write or its upload deadline passed }
+        '404': { description: API relay is disabled, evidence object is not registered, or multipart upload is absent }
+        '409': { description: Part differs from its immutable reservation }
+        '422': { description: Body digest does not match Content-MD5 }
+        '503': { description: Relay concurrency, bandwidth limiter, or object storage is unavailable }
   /sessions/{session_id}/manifest/complete:
     post:
       operationId: completeSessionManifest
@@ -597,7 +655,7 @@ paths:
     get:
       operationId: getPlaybackPage
       summary: Return stored session segments and URLs for validated media
-      description: "Requires review:read for the exact session or collection and a completed manifest. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline."
+      description: "Requires review:read for the exact session or collection, an active capture/upload or completed session, and unexpired retention. During capture and upload, the page contains only registered, provider-verified objects. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline."
       security:
         - HostAccessToken: []
       parameters:
@@ -616,12 +674,12 @@ paths:
         '401': { description: Invalid or expired host access token }
         '403': { description: "Reviewer token lacks review:read or the session retention deadline has passed" }
         '404': { description: Session was not found }
-        '409': { description: Session evidence is not closed and stored }
+        '409': { description: Session is admitted but capture has not started }
   /sessions/{session_id}/coverage:
     get:
       operationId: getCoveragePage
-      summary: Read captured, gap, and unavailable ranges for the review timeline
-      description: "Requires review:read for the exact session or collection. Pages follow the immutable manifest order so large manifests remain bounded."
+      summary: Read evolving playable, pending, gap, and unavailable ranges for the review timeline
+      description: "Requires review:read for the exact session or collection and unexpired retention. During active capture and upload, ranges are derived from registered evidence and durable capture events; an unreported interval is not inferred to be missing. Pages use a stable source/time/state ordering for the current response."
       security:
         - HostAccessToken: []
       parameters:
@@ -640,7 +698,7 @@ paths:
         '401': { description: Invalid host access token }
         '403': { description: "Reviewer token lacks review:read" }
         '404': { description: Session was not found }
-        '409': { description: Session evidence is not closed and stored }
+        '409': { description: Session is admitted but capture has not started }
   /sessions/{session_id}/retention:
     get:
       operationId: getRetentionStatus
@@ -1145,6 +1203,15 @@ components:
         source_id: { type: string, minLength: 1, maxLength: 128 }
         started_at_ms: { type: integer, minimum: 1 }
         ended_at_ms: { type: integer, minimum: 1 }
+        state: { type: string, enum: [captured, pending, gap, unavailable], description: "pending is response-only; manifest submissions use ManifestCoverageRange." }
+    ManifestCoverageRange:
+      type: object
+      additionalProperties: false
+      required: [source_id, started_at_ms, ended_at_ms, state]
+      properties:
+        source_id: { type: string, minLength: 1, maxLength: 128 }
+        started_at_ms: { type: integer, minimum: 1 }
+        ended_at_ms: { type: integer, minimum: 1 }
         state: { type: string, enum: [captured, gap, unavailable] }
     SessionManifestRequest:
       type: object
@@ -1162,7 +1229,7 @@ components:
           type: array
           minItems: 1
           maxItems: 100000
-          items: { $ref: '#/components/schemas/CoverageRange' }
+          items: { $ref: '#/components/schemas/ManifestCoverageRange' }
         final_event_sequence: { type: integer, minimum: 0 }
     SessionManifestReceipt:
       type: object

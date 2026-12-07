@@ -6,14 +6,24 @@ valid token scoped to the session or its collection with `review:read`. Add
 `review:annotate` only when the reviewer may save notes. Keep reviewer tokens
 on the trusted host backend.
 
-## Confirm the session is ready
+## Review while capture and upload progress
 
-Wait until the participant's **Session submitted** receipt is recorded. A
-completed upload receipt confirms stored evidence. It does not mean every media
-object is ready to play. The server validates each object separately. Request
-playback with `GET /v1/sessions/{session_id}/playback` using the reviewer token.
-Only objects with a valid media status and a non-null signed URL are playable.
-Pending, invalid, and unavailable objects remain visible without a URL.
+Review can begin after capture starts; it does not need to wait for the
+participant's **Session submitted** receipt. Request playback and coverage with
+`GET /v1/sessions/{session_id}/playback` and
+`GET /v1/sessions/{session_id}/coverage` using a host-side reviewer token scoped
+to the session or its collection. Only provider-verified objects with valid
+media validation receive a short-lived signed playback URL. Registered objects
+that are still uploading or validating appear as pending coverage. Gaps and
+unavailable intervals come from durable capture events; an interval the API
+has not received is not inferred to be missing.
+
+Keep reviewer tokens on the trusted host backend. Refresh both endpoints while
+capture is active to update the workspace and obtain fresh signed URLs. The
+React Review SDK exports `watchReviewWorkspace`, which runs a caller-provided
+loader every five seconds by default and returns a stop function. The
+`examples/docs/integrate/review.ts` helper shows how to use it with paged API
+reads. The host should stop refreshing when the reviewer leaves the session.
 
 Playback URLs are short-lived and may expire before a review is complete.
 Reload the playback data through the host backend to obtain fresh URLs. Do not
@@ -33,7 +43,8 @@ human review notes. They are not a human adjudication.
 
 ## Add a review note
 
-You need the `review:annotate` scope to save a note. In React Review:
+You need the `review:annotate` scope to save a note, and the session must have
+finished uploading. In React Review:
 
 1. Move the timeline to the point you want to annotate. To select an interval,
    select **Mark note interval**, then press Enter on the timeline at the
@@ -52,10 +63,10 @@ behavior.
 
 ## Troubleshoot missing playback
 
-Check reviewer assignment and token scope first. Then verify that the session
-manifest completed, media validation finished, retention has not expired, and
-the object store and browser can reach the signed URL host. A 403 means the
-reviewer is not authorized for that session or collection, or retention has
-expired. Missing URLs on individual entries can mean validation is pending or
-failed. See [deployment troubleshooting](../operate/operate-and-recover.md) and
-the [API contract](../openapi.yaml).
+Check reviewer assignment and token scope first. Then verify retention has not
+expired, registered evidence is visible in coverage, media validation passed,
+and the browser can reach the signed URL host. A 403 means the reviewer is not
+authorized for that session or collection, or retention has expired. Pending
+coverage means bytes or validation are still outstanding; an unavailable range
+or capture gap is reported by the recorder. See [deployment troubleshooting](../operate/operate-and-recover.md)
+and the [API contract](../openapi.yaml).

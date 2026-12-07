@@ -4,6 +4,11 @@ Use this task to install the Proctoring API into a Kubernetes namespace with
 PostgreSQL, object storage, OIDC, and LiveKit configured. The commands pin the
 published server chart to `0.1.4`. The chart pins the API image by digest.
 
+The optional API relay below is implemented in source chart `0.1.5`; it is not
+available in the pinned published `0.1.4` chart. Keep relay disabled with the
+published chart. Enable it only after building or installing a matching server
+and chart release that includes the relay routes and settings.
+
 ## Before you start
 
 You need Helm 3, `kubectl`, an HTTPS ingress controller and certificate, a
@@ -18,6 +23,39 @@ The desktop and reviewer browser connect directly to signed object URLs. Use an
 HTTPS object endpoint reachable from both clients and the API. Configure the
 bucket CORS policy for the reviewer origin, and allow `GET`, `HEAD`, and byte ranges. The API requires LiveKit settings at startup even when a workflow does
 not use live viewing. `LIVEKIT_API_SECRET` must be at least 32 bytes.
+
+### Optional API upload relay
+
+Keep direct object-store uploads as the default. Enable the relay only when a
+recorder cannot reach object storage but can reach the API and the API can
+reach storage. The relay transfers each request through API ingress and API
+egress, so it is disabled unless all hard limits are configured. The chart
+rejects enabled relay values without positive ingress and egress byte-per-second
+ceilings, a concurrency limit from 1 to 8, and enough database connections for
+`2 × maxConcurrent + 2`.
+
+Set deployment values only after agreeing on those network budgets:
+
+```yaml
+server:
+  databaseMaxConnections: 20
+  uploadRelay:
+    enabled: true
+    maxConcurrent: 2
+    ingressBytesPerSecond: 1048576
+    egressBytesPerSecond: 1048576
+```
+
+The API enforces concurrency and both byte-rate ceilings across replicas using
+the shared PostgreSQL database. It limits each relayed body to one 8 MiB object
+or multipart part. The recorder must opt in separately by setting
+`PROCTORING_UPLOAD_TRANSPORT=api_relay` and
+`PROCTORING_UPLOAD_RELAY_BASE=https://upload.example.com/v1`; the relay URL can
+use a dedicated ingress host with its own network policy. When that host is
+cross-origin from the desktop app, configure ingress CORS for the app origin
+and the `Authorization` and `Content-MD5` headers. There is no automatic
+fallback. If the relay is disabled or its limits are saturated, upload fails
+and the local recorder journal remains available for retry.
 
 ## Create database roles
 

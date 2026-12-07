@@ -1,10 +1,12 @@
 {
   "name": "@beloai/proctoring-sdk",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "license": "Apache-2.0",
   "repository": "https://github.com/BelOAI/proctoring.git",
-  "publishConfig": { "registry": "https://npm.pkg.github.com" },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -13,7 +15,9 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "contract:generate": "openapi-typescript ../../docs/openapi.yaml --output src/generated/openapi.ts",
     "contract:check": "node scripts/check-openapi.mjs",

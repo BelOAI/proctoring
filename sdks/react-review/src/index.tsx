@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type K
 import { analysisResultsToItems, type ReviewFinding, type ReviewTranscript } from "./analysis-review.js";
 import { adjacentReviewItem, clipTimeSeconds, clipTimelineInterval, filterReviewItems, normalizeTimelineInterval, playableSegmentAt, timelinePositionToMs } from "./review-interactions.js";
 import { technicalEventsToItems, type ReviewTechnicalEvent } from "./technical-events.js";
+export { watchReviewWorkspace } from "./review-watcher.js";
 export { analysisResultsToItems } from "./analysis-review.js";
 export type { ReviewFinding, ReviewTranscript } from "./analysis-review.js";
 export { technicalEventsToItems } from "./technical-events.js";
@@ -24,7 +25,7 @@ export type ReviewCoverage = {
   source_id: string;
   started_at_ms: number;
   ended_at_ms: number;
-  state: "captured" | "gap" | "unavailable";
+  state: "captured" | "pending" | "gap" | "unavailable";
 };
 export type PlaybackObject = {
   object_id: string;
@@ -363,12 +364,16 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
           const activeUrl = source.segments ? activeSegment?.url : source.url;
           if (!activeUrl) return <figure className="proctor-review__source" key={source.id}>
             <p className="proctor-review__empty" role="status">{source.segments?.some(segment => currentMs >= segment.startedAtMs && currentMs < segment.endedAtMs && segment.mediaValidationStatus === "pending")
-              ? "Media validation is pending for this interval."
+              || source.coverage?.some(range => currentMs >= range.started_at_ms && currentMs < range.ended_at_ms && range.state === "pending")
+              ? "Media upload or validation is pending for this interval."
               : source.segments?.some(segment => currentMs >= segment.startedAtMs && currentMs < segment.endedAtMs && segment.mediaValidationStatus === "invalid")
               ? "Media validation failed for this interval."
               : source.segments?.some(segment => currentMs >= segment.startedAtMs && currentMs < segment.endedAtMs && segment.mediaValidationStatus === "unavailable")
+                || source.coverage?.some(range => currentMs >= range.started_at_ms && currentMs < range.ended_at_ms && range.state === "unavailable")
                 ? "Media is unavailable for this interval."
-                : source.segments?.length ? "Evidence gap or unavailable source at this time." : "No playable source is available."}</p>
+                : source.coverage?.some(range => currentMs >= range.started_at_ms && currentMs < range.ended_at_ms && range.state === "gap")
+                  ? "Capture reported a gap for this interval."
+                  : source.segments?.length || source.coverage?.length ? "No playable evidence is available at this time." : "No playable source is available."}</p>
             <figcaption>{source.label}<span>{source.kind}</span></figcaption>
           </figure>;
           const common = {
@@ -429,7 +434,7 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
         <div className="proctor-review__legend" aria-label="Timeline legend">
           <span><i className="is-note" />Human note</span><span><i className="is-finding" />Automated finding</span>
           <span><i className="is-technical" />Technical event</span><span><i className="is-transcript" />Transcript</span>
-          <span><i className="is-captured" />Captured</span><span><i className="is-gap" />Gap</span><span><i className="is-unavailable" />Unavailable</span>
+          <span><i className="is-captured" />Playable</span><span><i className="is-pending" />Pending</span><span><i className="is-gap" />Gap</span><span><i className="is-unavailable" />Unavailable</span>
         </div>
         <div className="proctor-review__timeline-controls">
           <button type="button" className={anchoringInterval ? "is-active" : ""} aria-pressed={anchoringInterval}

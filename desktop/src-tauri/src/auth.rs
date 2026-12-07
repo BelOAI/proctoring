@@ -27,6 +27,7 @@ use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    env,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -419,7 +420,7 @@ async fn run_background_sync(
                 }
                 let start = next_session.fetch_add(1, Ordering::Relaxed) % candidates.len();
                 candidates.rotate_left(start);
-                let mut config = UploadConfig::new(api_base);
+                let mut config = interactive_upload_config(api_base);
                 config.operation_timeout =
                     Duration::from_secs(if events_only { 5 } else { 12 * 60 });
                 config.request_timeout = Duration::from_secs(if events_only { 5 } else { 120 });
@@ -923,6 +924,15 @@ pub async fn sync_session(
 
 fn interactive_upload_config(api_base: String) -> UploadConfig {
     let mut config = UploadConfig::new(api_base);
+    match env::var("PROCTORING_UPLOAD_TRANSPORT").as_deref() {
+        Ok("direct") | Err(_) => {}
+        Ok("api_relay") => {
+            let relay_base = env::var("PROCTORING_UPLOAD_RELAY_BASE")
+                .expect("PROCTORING_UPLOAD_RELAY_BASE is required for API relay uploads");
+            config.use_api_relay(relay_base);
+        }
+        Ok(_) => panic!("PROCTORING_UPLOAD_TRANSPORT must be direct or api_relay"),
+    }
     config.operation_timeout = Duration::from_secs(45);
     config.request_timeout = Duration::from_secs(15);
     config.max_attempts = 1;

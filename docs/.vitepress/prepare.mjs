@@ -1,7 +1,12 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { compatibility, downloadUrl, installers, packages, releaseUrl, tag } from './release.mjs'
+
+// The site renders the current source OpenAPI contract alongside pinned
+// published-release downloads. Keep the strict release check for explicit
+// release verification, while allowing ordinary source docs builds.
+process.env.ALLOW_UNRELEASED_API_CONTRACT ??= '1'
+const { compatibility, downloadUrl, installers, packages, releaseUrl, tag } = await import('./release.mjs')
 
 const generated = new URL('../public/generated/', import.meta.url)
 mkdirSync(generated, { recursive: true })

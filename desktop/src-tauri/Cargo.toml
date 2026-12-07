@@ -1,7 +1,7 @@
 [package]
 name = "proctoring-desktop"
 default-run = "proctoring-desktop"
-version = "0.1.5"
+version = "0.1.6"
 description = "Proctoring desktop toolkit"
 authors = ["BelOAI"]
 edition = "2021"

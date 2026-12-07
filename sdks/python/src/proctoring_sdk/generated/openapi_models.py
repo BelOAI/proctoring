@@ -263,6 +263,7 @@ class LiveLeaseGrant(BaseModel):
 
 class State3(Enum):
     captured = 'captured'
+    pending = 'pending'
     gap = 'gap'
     unavailable = 'unavailable'
 
@@ -274,7 +275,26 @@ class CoverageRange(BaseModel):
     source_id: str = Field(..., max_length=128, min_length=1)
     started_at_ms: int = Field(..., ge=1)
     ended_at_ms: int = Field(..., ge=1)
-    state: State3
+    state: State3 = Field(
+        ...,
+        description='pending is response-only; manifest submissions use ManifestCoverageRange.',
+    )
+
+
+class State4(Enum):
+    captured = 'captured'
+    gap = 'gap'
+    unavailable = 'unavailable'
+
+
+class ManifestCoverageRange(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    source_id: str = Field(..., max_length=128, min_length=1)
+    started_at_ms: int = Field(..., ge=1)
+    ended_at_ms: int = Field(..., ge=1)
+    state: State4
 
 
 class SessionManifestRequest(BaseModel):
@@ -283,7 +303,7 @@ class SessionManifestRequest(BaseModel):
     )
     manifest_id: UUID
     expected_object_ids: list[UUID] = Field(..., max_length=100000, min_length=0)
-    coverage: list[CoverageRange] = Field(..., max_length=100000, min_length=1)
+    coverage: list[ManifestCoverageRange] = Field(..., max_length=100000, min_length=1)
     final_event_sequence: int = Field(..., ge=0)
 
 

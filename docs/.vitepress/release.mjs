@@ -36,11 +36,14 @@ for (const file of ['desktop-installers.json', 'compatibility.json']) {
 }
 for (const { file } of packages) assert.ok(checksums[file], file)
 assert.equal(checksums[compatibility.desktop.toolkit_artifact], compatibility.desktop.toolkit_sha256)
-assert.equal(
-  sha256(readFileSync(new URL('../openapi.yaml', import.meta.url))),
-  checksums['openapi.yaml'],
-  'The published API reference must match the pinned release contract',
-)
+const sourceOpenapiHash = sha256(readFileSync(new URL('../openapi.yaml', import.meta.url)))
+if (sourceOpenapiHash !== checksums['openapi.yaml']) {
+  assert.equal(
+    process.env.ALLOW_UNRELEASED_API_CONTRACT,
+    '1',
+    'Set ALLOW_UNRELEASED_API_CONTRACT=1 only when building docs for an unreleased source contract',
+  )
+}
 
 if (process.argv.includes('--remote')) {
   const manifest = JSON.parse(execFileSync('gh', [

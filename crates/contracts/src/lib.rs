@@ -299,6 +299,7 @@ pub struct EvidenceCompletionRequest {
 #[serde(rename_all = "snake_case")]
 pub enum CoverageState {
     Captured,
+    Pending,
     Gap,
     Unavailable,
 }

@@ -115,8 +115,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Register a finalized segment and receive a short-lived direct upload URL
-         * @description The client uploads bytes directly to the configured S3-compatible object store. Registration is idempotent for an identical manifest. Upload URLs expire no later than the session upload deadline.
+         * Register a finalized segment for direct or explicitly selected relay upload
+         * @description Direct object-store upload is the default. Set transport=api_relay only when the operator has enabled the bounded API relay; relay registration returns no signed object-store URL. Registration is idempotent for identical metadata and all upload routes enforce the original session upload deadline.
          */
         post: operations["registerEvidenceObject"];
         delete?: never;
@@ -201,6 +201,46 @@ export interface paths {
          * @description Requires every expected part with immutable size/MD5 reservations. The service checks provider part ETags and sizes, completes the object, verifies stored total size, and records a durable receipt. The registered whole-file SHA-256 remains the client declaration; multipart bytes are independently confirmed using per-part Content-MD5 and provider ETags.
          */
         post: operations["completeMultipartEvidenceUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/evidence/{object_id}/relay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Upload a small registered object through the explicitly enabled API relay
+         * @description Accepts registered objects no larger than 8 MiB. The server streams bounded request data to its configured object store after verifying the registered MD5 and SHA-256. This route returns 404 unless upload relay is enabled with global concurrency and ingress/egress rate limits.
+         */
+        put: operations["relayEvidenceObjectBytes"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/evidence/{object_id}/multipart/parts/{part_number}/relay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Upload one bounded multipart part through the explicitly enabled API relay
+         * @description Requires Content-MD5 and an exact body matching the registered part size. If Content-Length is present, it must match that size. The server reserves the immutable part digest only after verifying the bytes, then streams the part to the active provider upload. This route returns 404 unless upload relay is enabled with global concurrency and ingress/egress rate limits.
+         */
+        put: operations["relayMultipartEvidencePart"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -328,7 +368,7 @@ export interface paths {
         };
         /**
          * Return stored session segments and URLs for validated media
-         * @description Requires review:read for the exact session or collection and a completed manifest. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline.
+         * @description Requires review:read for the exact session or collection, an active capture/upload or completed session, and unexpired retention. During capture and upload, the page contains only registered, provider-verified objects. A short-lived scoped playback URL is present only when media validation is valid; pending, invalid, and unavailable items remain in the page without a URL. URLs are capped at five minutes and cannot outlive the host token or session retention deadline. Results are ordered by immutable object ID; the client sorts them on the recording timeline.
          */
         get: operations["getPlaybackPage"];
         put?: never;
@@ -347,8 +387,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Read captured, gap, and unavailable ranges for the review timeline
-         * @description Requires review:read for the exact session or collection. Pages follow the immutable manifest order so large manifests remain bounded.
+         * Read evolving playable, pending, gap, and unavailable ranges for the review timeline
+         * @description Requires review:read for the exact session or collection and unexpired retention. During active capture and upload, ranges are derived from registered evidence and durable capture events; an unreported interval is not inferred to be missing. Pages use a stable source/time/state ordering for the current response.
          */
         get: operations["getCoveragePage"];
         put?: never;
@@ -813,6 +853,16 @@ export interface components {
             source_id: string;
             started_at_ms: number;
             ended_at_ms: number;
+            /**
+             * @description pending is response-only; manifest submissions use ManifestCoverageRange.
+             * @enum {string}
+             */
+            state: "captured" | "pending" | "gap" | "unavailable";
+        };
+        ManifestCoverageRange: {
+            source_id: string;
+            started_at_ms: number;
+            ended_at_ms: number;
             /** @enum {string} */
             state: "captured" | "gap" | "unavailable";
         };
@@ -820,7 +870,7 @@ export interface components {
             /** Format: uuid */
             manifest_id: string;
             expected_object_ids: string[];
-            coverage: components["schemas"]["CoverageRange"][];
+            coverage: components["schemas"]["ManifestCoverageRange"][];
             final_event_sequence: number;
         };
         SessionManifestReceipt: {
@@ -1297,7 +1347,10 @@ export interface operations {
     };
     registerEvidenceObject: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Omit or use direct for presigned object-store upload. api_relay is explicit opt-in and returns no object-store URL. */
+                transport?: "direct" | "api_relay";
+            };
             header?: never;
             path: {
                 session_id: string;
@@ -1330,6 +1383,13 @@ export interface operations {
             };
             /** @description Invalid or expired session credential */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description API relay was selected but is disabled in this deployment */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1619,6 +1679,160 @@ export interface operations {
             };
             /** @description Provider part checksum or total size failed verification */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    relayEvidenceObjectBytes: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Content-Length"?: number;
+            };
+            path: {
+                session_id: string;
+                object_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description Bytes accepted by the configured object store; call the normal completion route for provider verification */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid body length or request metadata */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired session credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session does not grant evidence:write or its upload deadline passed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description API relay is disabled or evidence object is not registered */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Object is already verified or has conflicting multipart state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Body checksum does not match the registered object */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Relay concurrency */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    relayMultipartEvidencePart: {
+        parameters: {
+            query?: never;
+            header: {
+                "Content-MD5": string;
+                "Content-Length"?: number;
+            };
+            path: {
+                session_id: string;
+                object_id: string;
+                part_number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description Part accepted by the configured object store */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid part number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired session credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session does not grant evidence:write or its upload deadline passed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description API relay is disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Part differs from its immutable reservation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Body digest does not match Content-MD5 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Relay concurrency */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2169,7 +2383,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Session evidence is not closed and stored */
+            /** @description Session is admitted but capture has not started */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2222,7 +2436,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Session evidence is not closed and stored */
+            /** @description Session is admitted but capture has not started */
             409: {
                 headers: {
                     [name: string]: unknown;

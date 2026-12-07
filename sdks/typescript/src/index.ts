@@ -65,6 +65,13 @@ export type AutomatedFindingCreate = components["schemas"]["AutomatedFindingCrea
 export type AutomatedFinding = components["schemas"]["AutomatedFinding"];
 export type AutomatedFindingPage = components["schemas"]["AutomatedFindingPage"];
 export type ReviewTechnicalEvent = components["schemas"]["ReviewTechnicalEvent"];
+export type UploadTransport = "direct" | "api_relay";
+export type ProctoringClientOptions = {
+  /** Defaults to direct object-store upload. API relay must be selected explicitly. */
+  uploadTransport?: UploadTransport;
+  /** API root for the operator-enabled relay, such as https://upload.example/v1. */
+  relayBaseUrl?: string;
+};
 export type ReviewTechnicalEventPage = components["schemas"]["ReviewTechnicalEventPage"];
 
 export class ProctoringApiError extends Error {
@@ -152,8 +159,13 @@ async function* changePages(url: string, collectionId: string, after: number, li
   }
 }
 
-export function createProctoringClient(baseUrl: string, hostToken: () => Promise<string>, fetcher: typeof fetch = fetch) {
+export function createProctoringClient(baseUrl: string, hostToken: () => Promise<string>, fetcher: typeof fetch = fetch, options: ProctoringClientOptions = {}) {
   const root = baseUrl.replace(/\/+$/, "") + "/v1";
+  const uploadTransport = options.uploadTransport ?? "direct";
+  if ((uploadTransport === "api_relay") !== Boolean(options.relayBaseUrl)) {
+    throw new TypeError("API relay requires an explicit relayBaseUrl and cannot be configured in direct mode");
+  }
+  const relayRoot = uploadTransport === "api_relay" ? validateRelayBase(options.relayBaseUrl!) : root;
   async function call<T>(path: string, token: () => Promise<string>, method = "GET", body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
     const response = await fetcher(root + path, {
       method,
@@ -210,13 +222,21 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
     events: (sessionId: string, credential: string, events: SessionEvent[]) => call<{ acknowledged_sequence: number }>(
       `/sessions/${encodeURIComponent(sessionId)}/events`, async () => credential, "POST", { events }),
     registerEvidence: (sessionId: string, credential: string, manifest: EvidenceRegistration) =>
-      call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence`, async () => credential, "POST", manifest),
+      call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence${uploadTransport === "api_relay" ? "?transport=api_relay" : ""}`, async () => credential, "POST", manifest),
     uploadEvidence: async (sessionId: string, credential: string, manifest: EvidenceRegistration, bytes: Blob | ArrayBuffer) => {
-      const upload = await call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence`, async () => credential, "POST", manifest);
+      const byteLength = bytes instanceof Blob ? bytes.size : bytes.byteLength;
+      if (uploadTransport === "api_relay" && (byteLength > 8 * 1024 * 1024 || manifest.size_bytes > 8 * 1024 * 1024)) {
+        throw new ProctoringApiError(400, "multipart_required", "API relay single-object uploads are limited to 8 MiB; use the multipart methods");
+      }
+      const upload = await call<EvidenceUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence${uploadTransport === "api_relay" ? "?transport=api_relay" : ""}`, async () => credential, "POST", manifest);
       if (upload.state !== "verified") {
-        if (!upload.upload_url) throw new ProctoringApiError(502, "invalid_upload_grant", "Server omitted the scoped upload URL");
-        const sent = await fetcher(upload.upload_url, { method: "PUT", headers: upload.required_headers, body: bytes });
-        if (!sent.ok) throw new ProctoringApiError(sent.status, "object_upload_failed", "Evidence bytes were not accepted by object storage");
+        if (uploadTransport === "api_relay") {
+          await putRelayBytes(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(manifest.object_id)}/relay`, credential, bytes);
+        } else {
+          if (!upload.upload_url) throw new ProctoringApiError(502, "invalid_upload_grant", "Server omitted the scoped upload URL");
+          const sent = await fetcher(upload.upload_url, { method: "PUT", headers: upload.required_headers, body: bytes });
+          if (!sent.ok) throw new ProctoringApiError(sent.status, "object_upload_failed", "Evidence bytes were not accepted by object storage");
+        }
       }
       return call<EvidenceReceipt>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(manifest.object_id)}/complete`,
         async () => credential, "POST", { sha256: manifest.sha256 });
@@ -228,6 +248,16 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
     signMultipartPart: (sessionId: string, objectId: string, credential: string, partNumber: number, contentMd5: string) =>
       call<MultipartPartUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/parts`, async () => credential, "POST", { part_number: partNumber, content_md5: contentMd5 }),
     uploadMultipartPart: async (sessionId: string, objectId: string, credential: string, partNumber: number, contentMd5: string, bytes: Blob | ArrayBuffer) => {
+      if (uploadTransport === "api_relay") {
+        const response = await fetcher(`${relayRoot}/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/parts/${partNumber}/relay`, {
+          method: "PUT", headers: { Authorization: `Bearer ${credential}`, "Content-MD5": contentMd5 }, body: bytes, cache: "no-store",
+        });
+        if (!response.ok) {
+          const error = await response.json().catch(() => undefined) as { code?: string; message?: string } | undefined;
+          throw new ProctoringApiError(response.status, error?.code ?? "multipart_part_failed", error?.message ?? "API relay did not accept the multipart part");
+        }
+        return { part_number: partNumber, size_bytes: bytes instanceof Blob ? bytes.size : bytes.byteLength };
+      }
       const grant = await call<MultipartPartUpload>(`/sessions/${encodeURIComponent(sessionId)}/evidence/${encodeURIComponent(objectId)}/multipart/parts`, async () => credential, "POST", { part_number: partNumber, content_md5: contentMd5 });
       const response = await fetcher(grant.upload_url, { method: "PUT", headers: grant.required_headers, body: bytes });
       if (!response.ok) throw new ProctoringApiError(response.status, "multipart_part_failed", "Object storage did not accept the multipart part");
@@ -272,4 +302,24 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
       return changePages(endpoint.toString(), collectionId, after, limit, hostToken, factory);
     },
   };
+
+  async function putRelayBytes(path: string, credential: string, bytes: Blob | ArrayBuffer) {
+    const response = await fetcher(relayRoot + path, {
+      method: "PUT", headers: { Authorization: `Bearer ${credential}` }, body: bytes, cache: "no-store",
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => undefined) as { code?: string; message?: string } | undefined;
+      throw new ProctoringApiError(response.status, error?.code ?? "upload_relay_failed", error?.message ?? "API relay did not accept the evidence bytes");
+    }
+  }
+}
+
+function validateRelayBase(value: string): string {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new TypeError("API relay base URL is invalid"); }
+  const localHttp = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !localHttp) || url.username || url.password || url.search || url.hash) {
+    throw new TypeError("API relay base URL must use HTTPS and contain no credentials, query, or fragment");
+  }
+  return value.replace(/\/+$/, "");
 }

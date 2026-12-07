@@ -8,26 +8,34 @@
 use aws_sdk_s3::{
     Client as S3Client,
     presigning::PresigningConfig,
+    primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart},
 };
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{post, put},
 };
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use md5::Md5;
 use proctoring_contracts::{EvidenceIntegrityVerification, EvidenceReceipt, EvidenceState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -36,6 +44,90 @@ const MIN_MULTIPART_BYTES: i64 = PART_SIZE_BYTES;
 const MAX_EVIDENCE_BYTES: i64 = 5 * 1024 * 1024 * 1024;
 const MAX_PARTS: i32 = 10_000;
 const URL_TTL_SECS: u64 = 900;
+const RELAY_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const RELAY_LOCK_NAMESPACE: i32 = 1_952_040_001;
+
+#[derive(Clone, Copy, Debug)]
+pub struct UploadRelaySettings {
+    pub enabled: bool,
+    pub max_concurrent: i32,
+    pub ingress_bytes_per_second: i64,
+    pub egress_bytes_per_second: i64,
+}
+
+impl UploadRelaySettings {
+    pub fn from_environment() -> Self {
+        let enabled = match std::env::var("UPLOAD_RELAY_ENABLED") {
+            Ok(value) if value == "true" => true,
+            Ok(value) if value == "false" => false,
+            Ok(_) => panic!("UPLOAD_RELAY_ENABLED must be true or false"),
+            Err(_) => false,
+        };
+        if !enabled {
+            return Self {
+                enabled: false,
+                max_concurrent: 0,
+                ingress_bytes_per_second: 0,
+                egress_bytes_per_second: 0,
+            };
+        }
+        let max_concurrent = required_positive_i32("UPLOAD_RELAY_MAX_CONCURRENT");
+        let ingress_bytes_per_second =
+            required_positive_i64("UPLOAD_RELAY_INGRESS_BYTES_PER_SECOND");
+        let egress_bytes_per_second = required_positive_i64("UPLOAD_RELAY_EGRESS_BYTES_PER_SECOND");
+        assert!(
+            relay_limits_valid(
+                max_concurrent,
+                ingress_bytes_per_second,
+                egress_bytes_per_second
+            ),
+            "UPLOAD_RELAY_MAX_CONCURRENT must be between 1 and 8"
+        );
+        Self {
+            enabled,
+            max_concurrent,
+            ingress_bytes_per_second,
+            egress_bytes_per_second,
+        }
+    }
+}
+
+fn relay_limits_valid(
+    max_concurrent: i32,
+    ingress_bytes_per_second: i64,
+    egress_bytes_per_second: i64,
+) -> bool {
+    (1..=8).contains(&max_concurrent) && ingress_bytes_per_second > 0 && egress_bytes_per_second > 0
+}
+
+fn upload_deadline_is_open(deadline: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    deadline > now
+}
+
+fn upload_deadline_remaining(deadline: DateTime<Utc>) -> Result<Duration, ApiError> {
+    deadline
+        .signed_duration_since(Utc::now())
+        .to_std()
+        .map_err(|_| forbidden())
+}
+
+fn required_positive_i32(name: &str) -> i32 {
+    let value = std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} is required when UPLOAD_RELAY_ENABLED=true"))
+        .parse::<i32>()
+        .unwrap_or_else(|_| panic!("{name} must be a positive integer"));
+    assert!(value > 0, "{name} must be a positive integer");
+    value
+}
+
+fn required_positive_i64(name: &str) -> i64 {
+    let value = std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} is required when UPLOAD_RELAY_ENABLED=true"))
+        .parse::<i64>()
+        .unwrap_or_else(|_| panic!("{name} must be a positive integer"));
+    assert!(value > 0, "{name} must be a positive integer");
+    value
+}
 
 #[derive(Clone)]
 pub struct MultipartState {
@@ -44,6 +136,7 @@ pub struct MultipartState {
     pub bucket: String,
     pub credential_key: Arc<Vec<u8>>,
     pub storage_slots: Arc<Semaphore>,
+    pub upload_relay: UploadRelaySettings,
 }
 
 impl MultipartState {
@@ -53,6 +146,7 @@ impl MultipartState {
         bucket: String,
         credential_key: Arc<Vec<u8>>,
         storage_slots: Arc<Semaphore>,
+        upload_relay: UploadRelaySettings,
     ) -> Self {
         Self {
             db,
@@ -60,6 +154,7 @@ impl MultipartState {
             bucket,
             credential_key,
             storage_slots,
+            upload_relay,
         }
     }
 }
@@ -102,10 +197,18 @@ pub fn router(state: MultipartState) -> Router {
             post(sign_part),
         )
         .route(
+            "/sessions/{session_id}/evidence/{object_id}/relay",
+            put(relay_single_object),
+        )
+        .route(
+            "/sessions/{session_id}/evidence/{object_id}/multipart/parts/{part_number}/relay",
+            put(relay_multipart_part),
+        )
+        .route(
             "/sessions/{session_id}/evidence/{object_id}/multipart/complete",
             post(complete_upload),
         )
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(PART_SIZE_BYTES as usize))
         .with_state(state)
 }
 
@@ -188,7 +291,7 @@ async fn grant_for_session(
     if !constant_time_equal(row.0.as_bytes(), calculated.as_bytes()) {
         return Err(unauthorized());
     }
-    if row.1 <= chrono::Utc::now() || row.2 == "revoked" {
+    if !upload_deadline_is_open(row.1, chrono::Utc::now()) || row.2 == "revoked" {
         return Err(unauthorized());
     }
     if !row.3.iter().any(|scope| scope == "evidence:write") {
@@ -287,6 +390,8 @@ struct EvidenceObject {
     size_bytes: i64,
     object_key: String,
     sha256: String,
+    content_md5: String,
+    content_type: String,
     state: String,
     upload_deadline: DateTime<chrono::Utc>,
 }
@@ -296,16 +401,385 @@ async fn evidence_object(
     session_id: Uuid,
     object_id: Uuid,
 ) -> Result<EvidenceObject, ApiError> {
-    sqlx::query_as::<_, (i64, String, String, String, DateTime<chrono::Utc>)>(
-        "SELECT e.size_bytes,e.object_key,e.sha256,e.state,s.upload_deadline FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2",
+    sqlx::query_as::<_, (i64, String, String, String, String, String, DateTime<chrono::Utc>)>(
+        "SELECT e.size_bytes,e.object_key,e.sha256,e.content_md5,e.content_type,e.state,s.upload_deadline FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2",
     )
     .bind(session_id)
     .bind(object_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| unavailable())?
-    .map(|row| EvidenceObject { size_bytes: row.0, object_key: row.1, sha256: row.2, state: row.3, upload_deadline: row.4 })
+    .map(|row| EvidenceObject {
+        size_bytes: row.0,
+        object_key: row.1,
+        sha256: row.2,
+        content_md5: row.3,
+        content_type: row.4,
+        state: row.5,
+        upload_deadline: row.6,
+    })
     .ok_or_else(not_found)
+}
+
+async fn relay_permit(state: &MultipartState) -> Result<Transaction<'static, Postgres>, ApiError> {
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    for slot in 0..state.upload_relay.max_concurrent {
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1,$2)")
+            .bind(RELAY_LOCK_NAMESPACE)
+            .bind(slot)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+        if acquired {
+            return Ok(tx);
+        }
+    }
+    tx.rollback().await.map_err(|_| unavailable())?;
+    Err(unavailable())
+}
+
+async fn pace_relay_bytes(
+    state: &MultipartState,
+    direction: &str,
+    bytes: usize,
+) -> Result<(), ApiError> {
+    let rate = match direction {
+        "ingress" => state.upload_relay.ingress_bytes_per_second,
+        "egress" => state.upload_relay.egress_bytes_per_second,
+        _ => return Err(unavailable()),
+    };
+    let seconds = bytes as f64 / rate as f64;
+    // Hold the direction row lock until this slice has consumed its scheduled
+    // time. If the request deadline cancels pacing, the transaction rolls
+    // back and cannot leave the global queue artificially blocked.
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let delay: f64 = sqlx::query_scalar(
+        "UPDATE upload_relay_rate_limits SET next_available_at=GREATEST(next_available_at,clock_timestamp())+($1::double precision*interval '1 second') WHERE direction=$2 RETURNING GREATEST(EXTRACT(EPOCH FROM (next_available_at-clock_timestamp())),0)::double precision",
+    )
+    .bind(seconds)
+    .bind(direction)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    if delay.is_finite() && delay > 0.0 {
+        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+    }
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(())
+}
+
+async fn pace_relay_bytes_before_deadline(
+    state: &MultipartState,
+    direction: &str,
+    bytes: usize,
+    deadline: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    tokio::time::timeout(
+        upload_deadline_remaining(deadline)?,
+        pace_relay_bytes(state, direction, bytes),
+    )
+    .await
+    .map_err(|_| forbidden())?
+}
+
+fn validate_relay_content_length(
+    content_length: Option<&axum::http::HeaderValue>,
+    expected_size: i64,
+) -> Result<(), ApiError> {
+    if expected_size <= 0 || expected_size > PART_SIZE_BYTES {
+        return Err(integrity_error());
+    }
+    let declared = content_length
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| invalid_request())?
+                .parse::<i64>()
+                .map_err(|_| invalid_request())
+        })
+        .transpose()?;
+    if declared.is_some_and(|size| size != expected_size) {
+        return Err(integrity_error());
+    }
+    Ok(())
+}
+
+async fn read_relay_body(
+    state: &MultipartState,
+    body: Body,
+    content_length: Option<&axum::http::HeaderValue>,
+    expected_size: i64,
+    upload_deadline: DateTime<Utc>,
+) -> Result<Bytes, ApiError> {
+    validate_relay_content_length(content_length, expected_size)?;
+    let mut collected = Vec::with_capacity(expected_size as usize);
+    let mut chunks = body.into_data_stream();
+    loop {
+        let chunk =
+            tokio::time::timeout(upload_deadline_remaining(upload_deadline)?, chunks.next())
+                .await
+                .map_err(|_| forbidden())?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let chunk = chunk.map_err(|_| invalid_request())?;
+        if collected.len().saturating_add(chunk.len()) > expected_size as usize {
+            return Err(integrity_error());
+        }
+        for piece in chunk.chunks(RELAY_STREAM_CHUNK_BYTES) {
+            pace_relay_bytes_before_deadline(state, "ingress", piece.len(), upload_deadline)
+                .await?;
+            collected.extend_from_slice(piece);
+        }
+    }
+    if collected.len() != expected_size as usize {
+        return Err(integrity_error());
+    }
+    Ok(Bytes::from(collected))
+}
+
+struct RelayBody {
+    receiver: std::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>,
+}
+
+impl http_body::Body for RelayBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let Ok(mut receiver) = this.receiver.lock() else {
+            return Poll::Ready(Some(Err(std::io::Error::other(
+                "relay body receiver lock failed",
+            ))));
+        };
+        match Pin::new(&mut *receiver).poll_recv(context) {
+            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(http_body::Frame::data(bytes)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.receiver
+            .lock()
+            .is_ok_and(|receiver| receiver.is_closed() && receiver.is_empty())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::default()
+    }
+}
+
+fn paced_relay_stream(
+    state: MultipartState,
+    bytes: Bytes,
+    upload_deadline: DateTime<Utc>,
+) -> ByteStream {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        for chunk in bytes.chunks(RELAY_STREAM_CHUNK_BYTES) {
+            if pace_relay_bytes_before_deadline(&state, "egress", chunk.len(), upload_deadline)
+                .await
+                .is_err()
+                || sender.send(Bytes::copy_from_slice(chunk)).await.is_err()
+            {
+                return;
+            }
+        }
+    });
+    ByteStream::from_body_1_x(RelayBody {
+        receiver: std::sync::Mutex::new(receiver),
+    })
+}
+
+fn relay_enabled(state: &MultipartState) -> Result<(), ApiError> {
+    if state.upload_relay.enabled {
+        Ok(())
+    } else {
+        Err(not_found())
+    }
+}
+
+async fn relay_single_object(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<StatusCode, ApiError> {
+    relay_enabled(&state)?;
+    let grant = grant_for_session(&state, session_id, &headers).await?;
+    let evidence = evidence_object(&state, session_id, object_id).await?;
+    if evidence.state != "uploading"
+        || evidence.size_bytes > PART_SIZE_BYTES
+        || !upload_deadline_is_open(evidence.upload_deadline, Utc::now())
+        || evidence.upload_deadline != grant.upload_deadline
+    {
+        return Err(forbidden());
+    }
+    let multipart_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2 AND state IN ('active','checking','completing','completed'))",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| unavailable())?;
+    if multipart_active {
+        return Err(conflict());
+    }
+    let permit = relay_permit(&state).await?;
+    let bytes = read_relay_body(
+        &state,
+        body,
+        headers.get(axum::http::header::CONTENT_LENGTH),
+        evidence.size_bytes,
+        evidence.upload_deadline,
+    )
+    .await?;
+    if STANDARD.encode(Md5::digest(&bytes)) != evidence.content_md5
+        || hex::encode(Sha256::digest(&bytes)) != evidence.sha256
+    {
+        return Err(integrity_error());
+    }
+    if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) {
+        return Err(forbidden());
+    }
+    let checksum_sha256 =
+        STANDARD.encode(hex::decode(&evidence.sha256).map_err(|_| integrity_error())?);
+    let _slot = storage_slot(&state).await?;
+    let result = tokio::time::timeout(
+        upload_deadline_remaining(evidence.upload_deadline)?,
+        state
+            .storage
+            .put_object()
+            .bucket(&state.bucket)
+            .key(&evidence.object_key)
+            .content_type(&evidence.content_type)
+            .content_length(evidence.size_bytes)
+            .content_md5(&evidence.content_md5)
+            .checksum_sha256(checksum_sha256)
+            .body(paced_relay_stream(
+                state.clone(),
+                bytes,
+                evidence.upload_deadline,
+            ))
+            .send(),
+    )
+    .await;
+    match result {
+        Err(_) => return Err(forbidden()),
+        Ok(Err(_)) if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) => {
+            return Err(forbidden());
+        }
+        Ok(Err(_)) => return Err(unavailable()),
+        Ok(Ok(_)) => {}
+    }
+    permit.commit().await.map_err(|_| unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn relay_multipart_part(
+    State(state): State<MultipartState>,
+    Path((session_id, object_id, part_number)): Path<(Uuid, Uuid, i32)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<StatusCode, ApiError> {
+    relay_enabled(&state)?;
+    let grant = grant_for_session(&state, session_id, &headers).await?;
+    let evidence = evidence_object(&state, session_id, object_id).await?;
+    if evidence.state != "uploading"
+        || !upload_deadline_is_open(evidence.upload_deadline, Utc::now())
+        || evidence.upload_deadline != grant.upload_deadline
+    {
+        return Err(forbidden());
+    }
+    let expected_count = expected_part_count(evidence.size_bytes)?;
+    let expected_size = expected_part_size(evidence.size_bytes, expected_count, part_number)?;
+    let content_md5 = headers
+        .get("content-md5")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(invalid_request)?
+        .to_owned();
+    valid_md5_b64(&content_md5)?;
+    let (upload_id, part_size) = active_upload(&state, session_id, object_id).await?;
+    if part_size != PART_SIZE_BYTES {
+        return Err(conflict());
+    }
+    let permit = relay_permit(&state).await?;
+    let bytes = read_relay_body(
+        &state,
+        body,
+        headers.get(axum::http::header::CONTENT_LENGTH),
+        expected_size,
+        evidence.upload_deadline,
+    )
+    .await?;
+    if STANDARD.encode(Md5::digest(&bytes)) != content_md5 {
+        return Err(integrity_error());
+    }
+    if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) {
+        return Err(forbidden());
+    }
+    // Invalid bytes must not reserve the immutable part digest and block a
+    // later valid retry for this evidence object.
+    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO evidence_multipart_parts(session_id,object_id,part_number,size_bytes,content_md5) VALUES($1,$2,$3,$4,$5) ON CONFLICT(session_id,object_id,part_number) DO NOTHING")
+        .bind(session_id)
+        .bind(object_id)
+        .bind(part_number)
+        .bind(expected_size)
+        .bind(&content_md5)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+    let reserved: (i64, String) = sqlx::query_as(
+        "SELECT size_bytes,content_md5 FROM evidence_multipart_parts WHERE session_id=$1 AND object_id=$2 AND part_number=$3",
+    )
+    .bind(session_id)
+    .bind(object_id)
+    .bind(part_number)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| unavailable())?;
+    if reserved.0 != expected_size || reserved.1 != content_md5 {
+        return Err(conflict());
+    }
+    tx.commit().await.map_err(|_| unavailable())?;
+    let _slot = storage_slot(&state).await?;
+    let result = tokio::time::timeout(
+        upload_deadline_remaining(evidence.upload_deadline)?,
+        state
+            .storage
+            .upload_part()
+            .bucket(&state.bucket)
+            .key(&evidence.object_key)
+            .upload_id(&upload_id)
+            .part_number(part_number)
+            .content_length(expected_size)
+            .content_md5(&content_md5)
+            .body(paced_relay_stream(
+                state.clone(),
+                bytes,
+                evidence.upload_deadline,
+            ))
+            .send(),
+    )
+    .await;
+    match result {
+        Err(_) => return Err(forbidden()),
+        Ok(Err(_)) if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) => {
+            return Err(forbidden());
+        }
+        Ok(Err(_)) => return Err(unavailable()),
+        Ok(Ok(_)) => {}
+    }
+    permit.commit().await.map_err(|_| unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn active_upload(
@@ -405,7 +879,7 @@ async fn start_upload(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
-    if evidence.3 <= chrono::Utc::now() {
+    if !upload_deadline_is_open(evidence.3, chrono::Utc::now()) {
         return Err(forbidden());
     }
     if let Some((upload_id, upload_state, part_size, stale_operation, multipart_object_key)) =
@@ -816,7 +1290,9 @@ async fn sign_part(
     let grant = grant_for_session(&state, session_id, &headers).await?;
     valid_md5_b64(&body.content_md5)?;
     let evidence = evidence_object(&state, session_id, object_id).await?;
-    if evidence.state != "uploading" || evidence.upload_deadline <= chrono::Utc::now() {
+    if evidence.state != "uploading"
+        || !upload_deadline_is_open(evidence.upload_deadline, chrono::Utc::now())
+    {
         return Err(forbidden());
     }
     let expected_count = expected_part_count(evidence.size_bytes)?;
@@ -932,7 +1408,7 @@ async fn complete_upload(
             review_status: "pending".into(),
         }));
     }
-    if evidence.upload_deadline <= chrono::Utc::now() {
+    if !upload_deadline_is_open(evidence.upload_deadline, chrono::Utc::now()) {
         return Err(forbidden());
     }
     let (
@@ -1431,6 +1907,42 @@ mod tests {
             composite_etag(&parts).unwrap(),
             hex::encode(Md5::digest(b"firstsecond"))
         );
+    }
+
+    #[test]
+    fn relay_requires_explicit_positive_limits_and_caps_concurrency() {
+        assert!(relay_limits_valid(1, 1, 1));
+        assert!(relay_limits_valid(8, 1024, 2048));
+        assert!(!relay_limits_valid(0, 1024, 2048));
+        assert!(!relay_limits_valid(9, 1024, 2048));
+        assert!(!relay_limits_valid(2, 0, 2048));
+        assert!(!relay_limits_valid(2, 1024, 0));
+    }
+
+    #[test]
+    fn upload_recovery_cannot_cross_the_original_deadline() {
+        let deadline = DateTime::from_timestamp(100, 0).unwrap();
+        assert!(upload_deadline_is_open(
+            deadline,
+            DateTime::from_timestamp(99, 999_999_999).unwrap()
+        ));
+        assert!(!upload_deadline_is_open(deadline, deadline));
+        assert!(!upload_deadline_is_open(
+            deadline,
+            DateTime::from_timestamp(101, 0).unwrap()
+        ));
+    }
+
+    #[test]
+    fn relay_body_size_is_bounded_even_without_a_content_length_header() {
+        let exact = HeaderValue::from_static("8");
+        let wrong = HeaderValue::from_static("9");
+        let invalid = HeaderValue::from_static("unknown");
+        assert!(validate_relay_content_length(None, 8).is_ok());
+        assert!(validate_relay_content_length(Some(&exact), 8).is_ok());
+        assert!(validate_relay_content_length(Some(&wrong), 8).is_err());
+        assert!(validate_relay_content_length(Some(&invalid), 8).is_err());
+        assert!(validate_relay_content_length(None, PART_SIZE_BYTES + 1).is_err());
     }
 
     #[test]
