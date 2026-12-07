@@ -121,6 +121,12 @@ and [desktop setup](../record/install-desktop.md) tasks to submit and review a s
 recording. For network paths, metrics, upgrades, and recovery, see
 [Operate and recover](operate-and-recover.md).
 
+These checks verify the installation and database connection; they do not
+qualify a production rollout. Before production, complete the [release
+verification requirements](../reference/verification.md). The published
+v0.1.4 release is qualified only with virtual sources in CI; physical-device
+and production-capacity qualification remain outstanding.
+
 ## BelOAI production on FRA1
 
 Build and publish the chart and images in CI. Install and upgrade the standalone

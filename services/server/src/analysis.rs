@@ -839,19 +839,22 @@ async fn next_sequence(
     .execute(&mut **tx)
     .await
     .map_err(|_| unavailable())?;
-    let column = if transcript {
-        "transcript_sequence"
-    } else {
-        "finding_sequence"
-    };
-    let sql = format!(
-        "UPDATE session_analysis_counters SET {column}={column}+1 WHERE session_id=$1 RETURNING {column}"
-    );
-    sqlx::query_scalar(&sql)
+    let sequence = if transcript {
+        sqlx::query_scalar::<_, i64>(
+            "UPDATE session_analysis_counters SET transcript_sequence=transcript_sequence+1 WHERE session_id=$1 RETURNING transcript_sequence",
+        )
         .bind(session_id)
         .fetch_one(&mut **tx)
         .await
-        .map_err(|_| unavailable())
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "UPDATE session_analysis_counters SET finding_sequence=finding_sequence+1 WHERE session_id=$1 RETURNING finding_sequence",
+        )
+        .bind(session_id)
+        .fetch_one(&mut **tx)
+        .await
+    };
+    sequence.map_err(|_| unavailable())
 }
 
 async fn write_outbox(

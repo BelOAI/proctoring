@@ -6,7 +6,7 @@ members = ["crates/contracts", "crates/client-core", "crates/analysis-runtime", 
 version = "0.1.5"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

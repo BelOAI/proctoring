@@ -2,6 +2,19 @@
 
 The v0.1.4 release manifest records `virtualized-ci-only` qualification. In hosted CI, the toolkit installs and runs with virtual sources on Windows x64, Linux x64, and Apple Silicon macOS. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
 
+The physical-device, production-capacity, and final-deployer-pilot checks below
+are required before production rollout; they are not completed results in the
+published manifest. A successful Helm install, `/readyz` response, or virtual
+source run does not satisfy these checks.
+
+## Rust dependency advisory scan
+
+CI audits both committed API lockfiles with RustSec `cargo-audit`. The current
+scans have no vulnerability findings. They report `chrono 0.4.45` as
+unmaintained (RUSTSEC-2026-0543); RustSec lists no fixed release. This remains a
+visible maintenance warning and should be reassessed when a maintained release
+or compatible replacement is available.
+
 | Check | What to inspect |
 | --- | --- |
 | Published installer | OS and architecture, SHA-256, source commit, and build workflow from the [release manifest](downloads.md). |

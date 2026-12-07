@@ -105,6 +105,21 @@ jobs:
       - name: Test load harness target and credential safeguards
         run: python -W error::ResourceWarning -m unittest discover -s scripts -p 'test_*.py'
       - run: ruby -ryaml -e 'YAML.load_file("docs/openapi.yaml")'
+  rust-dependency-audit:
+    name: Audit Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned RustSec auditor
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit committed API dependency lockfiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          for lockfile in Cargo.lock services/platform-entitlements/Cargo.lock; do
+            cargo audit --file "$lockfile"
+          done
   desktop:
     name: Desktop compile + recovery tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -465,6 +480,7 @@ jobs:
     needs:
       - native-capture
       - review-package
+      - rust-dependency-audit
       - desktop
       - desktop-toolkit-bundle
       - rust
