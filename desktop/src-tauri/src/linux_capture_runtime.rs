@@ -230,6 +230,7 @@ impl LinuxEvidenceRecorder {
                     CoverageState::Unavailable => "configured source produced no first sample",
                     CoverageState::Gap => "source produced no samples during capture",
                     CoverageState::Captured => unreachable!(),
+                    CoverageState::Pending => unreachable!(),
                 };
                 self.record_range(&source, start_ns, end_ns, state, reason)?;
                 if let Some(liveness) = self.source_liveness.get_mut(&source) {
@@ -1070,6 +1071,7 @@ impl LinuxEvidenceRecorder {
                 CoverageState::Gap => ("capture.coverage_gap", "gap"),
                 CoverageState::Unavailable => ("capture.source_unavailable", "unavailable"),
                 CoverageState::Captured => unreachable!(),
+                CoverageState::Pending => unreachable!(),
             };
             let payload = serde_json::json!({
                 "sourceId": range.source_id,

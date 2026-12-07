@@ -4423,6 +4423,7 @@ fn record_coverage_event(
             CoverageState::Captured => "captured",
             CoverageState::Gap => "gap",
             CoverageState::Unavailable => "unavailable",
+            CoverageState::Pending => unreachable!(),
         },
         "reason": reason,
     });

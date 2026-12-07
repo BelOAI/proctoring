@@ -420,7 +420,7 @@ async fn run_background_sync(
                 }
                 let start = next_session.fetch_add(1, Ordering::Relaxed) % candidates.len();
                 candidates.rotate_left(start);
-                let mut config = interactive_upload_config(api_base);
+                let mut config = interactive_upload_config(api_base.to_owned());
                 config.operation_timeout =
                     Duration::from_secs(if events_only { 5 } else { 12 * 60 });
                 config.request_timeout = Duration::from_secs(if events_only { 5 } else { 120 });

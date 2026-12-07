@@ -242,6 +242,7 @@ pub(crate) fn record_source_state(
         || ended_at_ms <= started_at_ms
         || reason.len() > 2048
         || state == CoverageState::Captured
+        || state == CoverageState::Pending
     {
         return Err(SinkError::InvalidTimeline);
     }
@@ -249,6 +250,7 @@ pub(crate) fn record_source_state(
         CoverageState::Gap => "gap",
         CoverageState::Unavailable => "unavailable",
         CoverageState::Captured => unreachable!(),
+        CoverageState::Pending => unreachable!(),
     };
     let mut journal = journal.lock().map_err(|_| SinkError::JournalLock)?;
     journal.record_coverage(
