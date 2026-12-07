@@ -4,7 +4,8 @@ import { pathToFileURL } from "node:url";
 
 const [fixturePath, reportPath] = process.argv.slice(2);
 const require = createRequire(pathToFileURL(`${process.env.REVIEW_BROWSER_ROOT ?? "/opt/review-browser"}/package.json`));
-const { createServer } = await import(pathToFileURL(require.resolve("vite")));
+const vitePackage = pathToFileURL(require.resolve("vite/package.json"));
+const { createServer } = await import(new URL("./dist/node/index.js", vitePackage));
 const { chromium, webkit, devices } = require("playwright");
 if (fixturePath === "--streaming" || fixturePath === "--streaming-serve") {
   const { verifyStreamingReview } = await import("./react-review-browser/verify-streaming.mjs");
