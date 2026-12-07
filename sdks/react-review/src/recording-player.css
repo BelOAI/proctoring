@@ -6,6 +6,10 @@
   min-width: 0;
   min-height: min(440px, 70dvh);
 }
+.beloai-review-workspace:focus-visible {
+  outline: 2px solid var(--g-color-line-brand);
+  outline-offset: -2px;
+}
 .beloai-review-mediaStage {
   grid-area: media;
   position: relative;
@@ -23,7 +27,7 @@
   color: #f1f3f6;
 }
 .beloai-review-mediaDeck[data-multiple="true"] {
-  --preview-height: clamp(100px, calc(100cqh - 56.25cqw), 176px);
+  --preview-height: clamp(136px, calc(100cqh - 56.25cqw), 176px);
   --preview-width: min(calc(var(--preview-height) * 16 / 9), calc((100cqw - 4px * var(--preview-count)) / var(--preview-count)));
   grid-template: minmax(0, 1fr) var(--preview-height) / minmax(0, 1fr) repeat(var(--preview-count), minmax(0, var(--preview-width)));
 }
@@ -75,7 +79,16 @@
   pointer-events: auto;
   flex-shrink: 0;
 }
-.beloai-review-captureBadge { position: absolute; inset-block-end: 8px; inset-inline-start: 9px; z-index: 1; font-size: 12px; }
+.beloai-review-captureBadge {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  position: absolute;
+  inset-block-end: 8px;
+  inset-inline-start: 9px;
+  z-index: 1;
+  font-size: 12px;
+}
 .beloai-review-stageStatus {
   position: absolute;
   z-index: 2;
@@ -116,7 +129,7 @@
   padding-inline: var(--g-spacing-4);
   border-bottom: 1px solid var(--g-color-line-generic);
 }
-.beloai-review-inspectorTabs { flex: 1; min-width: 0; }
+.beloai-review-inspectorTabs { flex: 1; flex-wrap: nowrap; min-width: 0; overflow-x: auto; }
 .beloai-review-inspectorContent {
   flex: 1;
   min-height: 0;
@@ -248,6 +261,15 @@
 .beloai-review-mobilePanel { display: contents; }
 .beloai-review-timecode { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .beloai-review-timecode span { color: var(--g-color-text-secondary); }
+.beloai-review-speedSelect {
+  padding: 2px 4px;
+  border: 1px solid var(--g-color-line-generic);
+  border-radius: var(--g-border-radius-s);
+  background: var(--g-color-base-background);
+  color: var(--g-color-text-primary);
+  font: inherit;
+}
+.g-root_theme_dark .beloai-review-speedSelect { color-scheme: dark; }
 .beloai-review-timelineGrid {
   position: relative;
   border-block-start: 1px solid var(--g-color-line-generic);
@@ -328,8 +350,9 @@
   background: var(--g-color-base-warning-heavy);
 }
 .beloai-review-marker[data-kind="mark"]::before { border-radius: 1px; transform: rotate(45deg); background: var(--g-color-base-brand); }
+.beloai-review-marker[data-kind="gap"]::before { background: var(--g-color-base-warning-heavy); }
 .beloai-review-marker[data-kind="contest"]::before { border-radius: 2px; background: var(--g-color-base-info-heavy); }
-.beloai-review-marker[data-kind="contest-start"]::before {
+.beloai-review-marker[data-kind="anchor"]::before, .beloai-review-marker[data-kind="contest-start"]::before {
   border: 2px solid var(--g-color-base-info-heavy);
   border-radius: 1px;
   transform: rotate(45deg);

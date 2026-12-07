@@ -44,6 +44,7 @@ export const styles = {
   stageStatus: "beloai-review-stageStatus",
   streamList: "beloai-review-streamList",
   streamRow: "beloai-review-streamRow",
+  speedSelect: "beloai-review-speedSelect",
   tick: "beloai-review-tick",
   timecode: "beloai-review-timecode",
   timeline: "beloai-review-timeline",

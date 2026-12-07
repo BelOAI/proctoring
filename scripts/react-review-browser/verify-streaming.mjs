@@ -15,7 +15,7 @@ async function samples(directory) {
   const historical = join(directory, "historical.mp4");
   const base = ["-v", "error", "-f", "lavfi", "-t", "5", "-i"];
   const fragmented = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"];
-  execFileSync("ffmpeg", [...base, "testsrc2=size=320x180:rate=25", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+  execFileSync("ffmpeg", [...base, "testsrc2=size=640x360:rate=25", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "18",
     "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", ...fragmented, video]);
   execFileSync("ffmpeg", [...base, "sine=frequency=440:sample_rate=48000", "-c:a", "aac",
     "-frag_duration", "1000000", ...fragmented, audio]);
@@ -28,6 +28,7 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
   const media = await samples(directory);
   let requests = [];
   let notes = [];
+  let contestLoads = 0;
   let complete;
   let release;
   let held;
@@ -61,6 +62,12 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
             json({ complete, notes: notes.length, transfers: requests.map(({ file, status, method, headers }) => ({
               file, status, method, range: Boolean(headers.range), authenticated: Boolean(headers.authorization || headers.cookie),
             })) });
+          } else if (url.pathname === "/contest-data") {
+            contestLoads++;
+            json({ entries: [
+              { id: "start", at: 700, title: "Contest start", kind: "anchor" },
+              { id: "submission", at: 5400, title: "Problem A submission", detail: "Accepted · 100 points" },
+            ], series: [{ id: "points", label: "Score", points: [{ at: 5400, value: 100, title: "Score 100" }] }] });
           } else if (url.pathname === "/recordings") {
             const item = (id, source, start, end, file) => ({
               object_id: id, source_id: source, started_at_ms: start, ended_at_ms: end, media_validation_status: "valid",
@@ -125,6 +132,7 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
     for (const profile of profiles) {
       requests = [];
       notes = [];
+      contestLoads = 0;
       complete = false;
       held = new Promise(resolve => { release = resolve; });
       const browser = await (profile === "chromium" ? chromium : webkit).launch({
@@ -136,7 +144,8 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
         page.setDefaultTimeout(10_000);
         page.on("pageerror", error => console.error(error));
         await page.context().addCookies([{ url: origin, name: "browser_fixture_session", value: "synthetic" }]);
-        await page.goto(origin);
+        const theme = profile === "webkit" ? "dark" : "light";
+        await page.goto(`${origin}?theme=${theme}`);
         const video = page.getByLabel("camera:0", { exact: true });
         await video.waitFor({ timeout: 12_000 });
         const primarySize = await video.boundingBox();
@@ -145,6 +154,14 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
         assert(primarySize.width >= page.viewportSize().width * (mobile ? 0.9 : 0.65));
         assert(primarySize.height >= page.viewportSize().height * (mobile ? 0.38 : 0.55));
         assert(previewSize.width >= (mobile ? 160 : 175));
+        await page.waitForFunction(dark => {
+          const color = getComputedStyle(document.body).backgroundColor;
+          const channels = color.match(/[\d.]+/g)?.map(Number);
+          if (!channels || channels.length < 3 || channels[3] === 0) return false;
+          return channels.slice(0, 3).every(channel => channel < 127) === dark;
+        }, theme === "dark");
+        await page.getByRole("button", { name: "Network recovered", exact: true }).waitFor();
+        assert.equal(contestLoads, 0);
         const seek = page.getByRole("slider", { name: "Recording timeline" });
         await page.getByRole("button", { name: "Play", exact: true }).click();
         await page.waitForFunction(() => {
@@ -153,30 +170,62 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
           const audio = document.querySelector("audio");
           return camera?.currentTime > 0.5 && screen?.currentTime > 0.5 && audio?.currentTime > 0.5
             && Math.abs(camera.currentTime - audio.currentTime) < 0.35;
-        }, undefined, { timeout: 12_000 });
+        }, undefined, { timeout: 12_000 }).catch(async error => {
+          console.error(await page.locator("video, audio").evaluateAll(media => media.map(element => ({
+            label: element.getAttribute("aria-label"), time: element.currentTime, paused: element.paused,
+            ready: element.readyState, error: element.error?.code,
+          }))));
+          console.error(requests.map(({ file, status }) => ({ file, status })));
+          throw error;
+        });
         assert(!complete, "playback started after the complete transfer");
         assert.equal(requests.filter(entry => entry.file === "video").length, 1, "init and media must use one GET");
         assert.equal(requests.filter(entry => entry.file === "expired").length, 1);
         assert.equal(requests.filter(entry => entry.file === "screen").length, 1);
+        if (process.env.REVIEW_BROWSER_SCREENSHOTS) await page.screenshot({
+          path: join(process.env.REVIEW_BROWSER_SCREENSHOTS, `review-${profile}-${theme}.png`),
+        });
         release();
         await page.getByRole("button", { name: "Pause", exact: true }).click();
         await seek.press("End");
         await seek.press("ArrowLeft");
         await page.waitForFunction(() => document.querySelector('video[aria-label="camera:0"]')?.readyState >= 2, undefined, { timeout: 12_000 });
         assert(requests.some(entry => entry.file === "historical"), "historical MP4 did not load");
-        if (mobile) await page.getByRole("button", { name: "Review log", exact: true }).click();
+        if (mobile) await page.getByRole("button", { name: "Review panel", exact: true }).click();
         await page.getByRole("button", { name: "Add note", exact: true }).click();
         await page.getByRole("textbox", { name: "Review note" }).fill("Synthetic review note");
         await page.getByRole("button", { name: "Save", exact: true }).click();
         await page.getByRole("button", { name: "Synthetic review note", exact: true }).waitFor();
         assert.equal(notes.length, 1);
         assert.match(notes[0].annotation_id, /^[a-f0-9-]{36}$/);
+        await page.getByRole("tab", { name: "Contest", exact: true }).click();
+        await page.getByRole("button", { name: /\d:\d\d Problem A submission/ }).waitFor();
+        await page.getByRole("button", { name: "Score 100", exact: true }).waitFor();
+        assert.equal(contestLoads, 1);
+        await page.getByRole("tab", { name: "Device telemetry", exact: true }).click();
+        await page.getByRole("button", { name: /Network recovered Connection restored/ }).click();
+        await page.waitForFunction(() => document.body.dataset.position === "2200");
+        const player = page.getByRole("region", { name: "Recording review", exact: true });
+        await player.press("ArrowRight");
+        await page.waitForFunction(() => document.body.dataset.position === "7200");
+        await player.press("ArrowLeft");
+        await page.waitForFunction(() => document.body.dataset.position === "2200");
+        await player.press("Home");
+        await page.waitForFunction(() => document.body.dataset.position === "0");
+        await player.press("End");
+        await page.waitForFunction(() => document.body.dataset.position === "16000");
+        await player.press("m");
+        assert.equal(await page.getByRole("button", { name: "Toggle audio" }).getAttribute("aria-pressed"), "true");
+        await player.press("Space");
+        await page.getByRole("button", { name: "Pause", exact: true }).waitFor();
+        await player.press("Space");
+        await page.getByRole("button", { name: "Play", exact: true }).waitFor();
         for (const request of requests) {
           assert.equal(request.method, "GET");
           assert.notEqual(request.status, 206);
           for (const header of ["range", "authorization", "cookie"]) assert.equal(request.headers[header], undefined);
         }
-        console.log(`${profile}: progressive playback, synchronized tracks, expired URL retry, historical MP4, keyboard seek and annotation passed`);
+        console.log(`${profile} ${theme}: progressive playback, synchronized tracks, expired URL retry, historical MP4, keyboard seek, annotation and data sources passed`);
       } finally {
         release();
         await browser.close();

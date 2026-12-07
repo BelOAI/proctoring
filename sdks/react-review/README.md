@@ -12,3 +12,13 @@ inside a Gravity UI theme. Pass review data from the TypeScript SDK's
 your host's access issuer and the recording client. The player fetches media
 from signed storage URLs and reports position in milliseconds through
 `onPosition`. The root entry point continues to export `ReviewWorkspace`.
+
+Provide `dataSources` to attach other review evidence. Each source has a stable
+`id` and a localized `label`, with inline `data` or an abortable `load(signal)`.
+Set `loadOnOpen: true` to defer a loader until the reviewer selects its tab.
+Entries and numeric series use milliseconds from the start of the recording.
+For a custom panel, return a `render` function that receives the current
+position and a seek callback.
+
+With the player focused, press Space to play or pause, Left or Right to seek
+five seconds, Home or End to jump to the recording bounds, and M to toggle audio.

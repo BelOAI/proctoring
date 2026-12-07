@@ -1,16 +1,20 @@
 "use client";
 
-import { Button, Text, TextArea } from "@gravity-ui/uikit";
+import { ArrowsExpand, ChartLine, CircleExclamation, Comment, FileText, Sliders, Volume, VolumeXmark, Xmark } from "@gravity-ui/icons";
+import { Button, Icon, Select, Switch, Tab, TabList, TabPanel, TabProvider, Text, TextArea } from "@gravity-ui/uikit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { analysisResultsToItems, type ReviewFinding, type ReviewTranscript } from "./analysis-review.js";
 import type { ReviewCoverage } from "./index.js";
 import { RecordingMedia } from "./recording-media.js";
+import type { RecordingReviewDataSource, RecordingReviewEntry, RecordingReviewSourceData } from "./recording-data-source.js";
 import { defaultTranslate, type Translate } from "./recording-messages.js";
 import { groupRecordingTracks, signedRecordingUrl, type RecordingObject, type RecordingTrack } from "./recording-playlist.js";
 import { styles } from "./recording-style.js";
 import { ProctoringReviewTimeline } from "./recording-timeline.js";
 import { technicalEventsToItems, type ReviewTechnicalEvent } from "./technical-events.js";
+
+export type { RecordingReviewDataSource, RecordingReviewEntry, RecordingReviewSeries, RecordingReviewSourceData } from "./recording-data-source.js";
 
 export type RecordingReviewData = {
   objects: RecordingObject[];
@@ -35,9 +39,58 @@ export type RecordingReviewPlayerProps = {
   sourceLabel?: (sourceId: string) => string;
   contestMarkers?: RecordingReviewContestMarker[];
   score?: { at: number; value: number }[];
+  dataSources?: readonly RecordingReviewDataSource[];
   contestPanel?: ReactNode;
   onContestOpen?: () => void;
 };
+
+const emptySources: readonly RecordingReviewDataSource[] = [];
+const reportIcons = { event: ChartLine, gap: CircleExclamation, mark: Comment, transcript: FileText };
+
+function ReportCard({ entry, selected, onSelect }: {
+  entry: RecordingReviewEntry & { icon?: keyof typeof reportIcons };
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const kind = entry.icon ?? (entry.kind === "anchor" ? "event" : entry.kind) ?? "event";
+  const time = formatPosition(entry.at) + (entry.endedAt == null ? "" : `–${formatPosition(entry.endedAt)}`);
+  return <li className={styles.reportCard} data-kind={kind} data-current={selected}>
+    <Button width="max" view="flat" className={styles.reportRow} aria-current={selected ? "time" : undefined}
+      onClick={onSelect}>
+      <span className={styles.reportRowContent}>
+        <span className={styles.reportIcon} aria-hidden="true"><Icon data={reportIcons[kind]} size={14} /></span>
+        <span className={styles.reportCopy}>
+          <span className={styles.reportByline}>
+            <span className={styles.reportAttribution}>{entry.attribution}</span>
+            <span className={styles.reportTime}>{time}</span>
+          </span>
+          <span className={styles.reportText}>{entry.title}</span>
+          {entry.detail && <span className={styles.reportMeta}>{entry.detail}</span>}
+        </span>
+      </span>
+    </Button>
+  </li>;
+}
+
+type SourceResult = { status: "ready"; data: RecordingReviewSourceData } | { status: "loading" | "error" };
+
+function SourceLoader({ source, update }: {
+  source: RecordingReviewDataSource;
+  update: (source: RecordingReviewDataSource, result: SourceResult) => void;
+}) {
+  useEffect(() => {
+    if (!source.load) return;
+    const controller = new AbortController();
+    update(source, { status: "loading" });
+    void Promise.resolve().then(() => source.load?.(controller.signal)).then(data => {
+      if (data && !controller.signal.aborted) update(source, { status: "ready", data });
+    }, () => {
+      if (!controller.signal.aborted) update(source, { status: "error" });
+    });
+    return () => controller.abort();
+  }, [source, update]);
+  return null;
+}
 
 function formatPosition(position: number) {
   const seconds = Math.max(0, Math.floor(position / 1000));
@@ -58,7 +111,7 @@ function unavailable(track: RecordingTrack, position: number) {
 export function RecordingReviewPlayer({
   data, onRefresh, onCreateNote, onPosition, initialPosition = 0, seekTarget,
   translate: t = defaultTranslate, sourceLabel = id => id,
-  contestMarkers = [], score = [], contestPanel, onContestOpen,
+  contestMarkers = [], score = [], dataSources = emptySources, contestPanel, onContestOpen,
 }: RecordingReviewPlayerProps) {
   const tracks = useMemo(() => groupRecordingTracks(data.objects, data.coverage), [data.objects, data.coverage]);
   const duration = useMemo(() => tracks.reduce((max, track) =>
@@ -72,7 +125,12 @@ export function RecordingReviewPlayer({
   const [muted, setMuted] = useState(false);
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const [primary, setPrimary] = useState("");
-  const [tab, setTab] = useState<"sources" | "reports" | "contest">("reports");
+  const [tab, setTab] = useState("reports");
+  const [openedSources, setOpenedSources] = useState<Set<string>>(() => new Set());
+  const [sourceResults, setSourceResults] = useState(new Map<string, { source: RecordingReviewDataSource; result: SourceResult }>());
+  const updateSource = useCallback((source: RecordingReviewDataSource, result: SourceResult) => {
+    setSourceResults(previous => new Map(previous).set(source.id, { source, result }));
+  }, []);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState("");
@@ -130,7 +188,7 @@ export function RecordingReviewPlayer({
       if (advancing) void element.play().catch(error => {
         if (error instanceof DOMException && error.name === "NotAllowedError") setPlaying(false);
       });
-      else element.pause();
+      else if (!playing || element.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) element.pause();
     }
     if (!advancing) return;
     let frame = 0;
@@ -151,7 +209,7 @@ export function RecordingReviewPlayer({
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [advancing, activeKey, duration, rate]);
+  }, [advancing, activeKey, duration, playing, rate]);
 
   useEffect(() => {
     for (const { track, run } of activeRuns) {
@@ -204,10 +262,31 @@ export function RecordingReviewPlayer({
 
   const events = useMemo(() => [
     ...data.annotations.map(note => ({ id: note.annotation_id, atMs: note.at_ms,
-      type: "comment" as const, title: note.text, detail: note.ended_at_ms == null ? undefined : formatPosition(note.ended_at_ms) })),
+      type: "comment" as const, title: note.text, endMs: note.ended_at_ms ?? undefined })),
     ...analysisResultsToItems(data.transcripts, data.findings),
     ...technicalEventsToItems(data.technical_events),
-  ].sort((a, b) => a.atMs - b.atMs), [data]);
+    ...data.coverage.filter(range => range.state === "gap").map(range => ({
+      id: `gap:${range.source_id}:${range.started_at_ms}`, atMs: range.started_at_ms, endMs: range.ended_at_ms,
+      type: "gap" as const, title: t("gap"), sourceId: range.source_id,
+    })),
+  ].sort((a, b) => a.atMs - b.atMs), [data, t]);
+  const hasLegacyContest = Boolean(onContestOpen || contestPanel || contestMarkers.length || score.length);
+  const external = dataSources.map(source => {
+    const entry = sourceResults.get(source.id);
+    const result: SourceResult | undefined = source.data ? { status: "ready", data: source.data }
+      : entry?.source === source ? entry.result : undefined;
+    return { source, result, data: result?.status === "ready" ? result.data : undefined };
+  });
+  const currentSource = external.find(item => tab === `data:${item.source.id}`);
+  const activeTab = tab === "sources" || (tab === "contest" && hasLegacyContest) || currentSource ? tab : "reports";
+  const externalTracks = external.flatMap(({ source, data: loaded }) => loaded?.entries?.length ? [{
+    id: source.id, label: source.label, points: loaded.entries.map(entry => ({
+      id: entry.id, at: entry.at, title: entry.title,
+      kind: entry.kind ?? "event" as const,
+    })),
+  }] : []);
+  const externalSeries = external.flatMap(({ source, data: loaded }) => (loaded?.series ?? [])
+    .map(series => ({ ...series, id: `${source.id}:${series.id}` })));
   const timelineTracks = useMemo(() => tracks.map(track => ({
     id: track.id, label: sourceLabel(track.id),
     ranges: track.runs.map(run => ({ start: run.start, end: run.end })),
@@ -237,11 +316,44 @@ export function RecordingReviewPlayer({
       return;
     }
     if (positionRef.current >= duration) seek(0);
-    if (!buffering) for (const element of media.current.values()) void element.play().catch(() => {});
+    for (const element of media.current.values()) void element.play().catch(() => {});
     setPlaying(true);
   }
 
-  return <section className={styles.workspace} data-inspector-open={inspectorOpen} aria-label={t("recording")}>
+  function onShortcut(event: KeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
+        !(event.target instanceof HTMLElement) || event.target.closest(
+          'button, input, select, textarea, a, [contenteditable], [role="button"], [role="slider"], [role="tab"]',
+        )) return;
+    switch (event.key.toLowerCase()) {
+      case " ":
+        if (!event.repeat && duration > 0) togglePlayback();
+        break;
+      case "m":
+        if (!event.repeat) setMuted(value => !value);
+        break;
+      case "arrowleft":
+        seek(positionRef.current - 5000);
+        break;
+      case "arrowright":
+        seek(positionRef.current + 5000);
+        break;
+      case "home":
+        seek(0);
+        break;
+      case "end":
+        seek(duration);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+  }
+
+  return <section className={styles.workspace} data-inspector-open={inspectorOpen} aria-label={t("recording")}
+    tabIndex={0} aria-keyshortcuts="Space ArrowLeft ArrowRight Home End M" onKeyDown={onShortcut}>
+    {dataSources.filter(source => source.load && (!source.loadOnOpen || openedSources.has(source.id)))
+      .map(source => <SourceLoader key={source.id} source={source} update={updateSource} />)}
     <div className={styles.mediaStage}>
       <div className={styles.mediaDeck} data-multiple={videos.length > 1}
         style={{ "--preview-count": Math.max(1, videos.length - 1) } as CSSProperties}>
@@ -260,9 +372,15 @@ export function RecordingReviewPlayer({
               onFailure={unsupported => setFailures(previous => ({ ...previous, [key]: unsupported ? "unsupported" : "unavailable" }))} />
               : track.video && <span className={styles.stageMessage} role="status">{t(failure ?? unavailable(track, position))}</span>}
             {track.video && <div className={styles.videoCaption}>
-              <span>{label}</span>
-              {track.id !== selectedVideo && <Button size="s" view="flat" onClick={() => setPrimary(track.id)}>{t("primary")}</Button>}
+              <span title={track.id}>{label}</span>
+              {track.id !== selectedVideo && <Button size="s" view="normal" onClick={() => setPrimary(track.id)}
+                aria-label={t("primary")} title={t("primary")}><Icon data={ArrowsExpand} size={14} /></Button>}
             </div>}
+            {track.video && track.ranges.some(range => range.state === "gap"
+              && range.started_at_ms <= position && position < range.ended_at_ms)
+              && <span className={styles.captureBadge} role="status">
+                <Icon data={CircleExclamation} size={14} />{t("gap")}
+              </span>}
           </div>;
         })}
         {!videos.length && <div className={styles.stageMessage}>{t("noEvidence")}</div>}
@@ -270,32 +388,60 @@ export function RecordingReviewPlayer({
       {(refreshError || Object.values(failures).includes("unsupported")) &&
         <p className={styles.stageStatus} role="alert">{t(refreshError ? "unavailable" : "unsupported")}</p>}
     </div>
-    <aside className={styles.inspector} data-open={inspectorOpen}>
+    <aside className={styles.inspector} data-open={inspectorOpen} aria-label={t("openPanel")}>
+      <TabProvider value={activeTab} onUpdate={value => {
+        if (value === "contest") onContestOpen?.();
+        if (value.startsWith("data:")) setOpenedSources(previous => new Set(previous).add(value.slice(5)));
+        setTab(value);
+      }}>
       <div className={styles.inspectorHeader}>
-        {(["sources", "reports", ...(onContestOpen || contestPanel ? ["contest"] : [])] as const).map(value =>
-          <Button key={value} view={tab === value ? "normal" : "flat"} onClick={() => {
-            if (value === "contest") onContestOpen?.();
-            setTab(value === "sources" || value === "contest" ? value : "reports");
-          }}>{t(value)}</Button>)}
+        <TabList size="m" className={styles.inspectorTabs} aria-label={t("openPanel")}>
+          <Tab value="sources">{t("sources")}</Tab>
+          <Tab value="reports">{t("reports")}</Tab>
+          {hasLegacyContest && <Tab value="contest">{t("contest")}</Tab>}
+          {external.map(({ source }) => <Tab key={source.id} value={`data:${source.id}`}>{source.label}</Tab>)}
+        </TabList>
+        <span className={styles.mobilePanel}>
+          <Button size="s" view="flat" onClick={() => setInspectorOpen(false)}
+            aria-label={t("closePanel")} title={t("closePanel")}><Icon data={Xmark} size={16} /></Button>
+        </span>
       </div>
-      <div className={styles.inspectorContent}>
-        {tab === "sources" ? <ul className={styles.streamList}>
+      <TabPanel value={activeTab} className={styles.inspectorContent}>
+        {activeTab === "sources" ? <ul className={styles.streamList}>
           {tracks.map(track => <li key={track.id} className={styles.streamRow}>
-            <span>{sourceLabel(track.id)}</span>
-            <Button size="s" view="flat" onClick={() => setHidden(previous => {
+            <Switch size="m" checked={!hidden.has(track.id)} disabled={!track.runs.length}
+              onUpdate={enabled => setHidden(previous => {
               const next = new Set(previous);
-              if (next.has(track.id)) next.delete(track.id); else next.add(track.id);
+              if (enabled) next.delete(track.id); else next.add(track.id);
               return next;
-            })}>{t(hidden.has(track.id) ? "show" : "hide")}</Button>
+            })}>{sourceLabel(track.id)}</Switch>
+            {track.id === selectedVideo ? <Text color="secondary" variant="caption-2">{t("primaryStream")}</Text>
+              : track.video && !hidden.has(track.id) && <Button size="s" view="flat"
+                aria-label={t("primary")} title={t("primary")} onClick={() => setPrimary(track.id)}>
+                <Icon data={ArrowsExpand} size={14} />
+              </Button>}
           </li>)}
-        </ul> : tab === "contest" ? contestPanel ?? <ul className={styles.reportList}>
-          {contestMarkers.map(marker => <li className={styles.streamRow} key={marker.id}>
-            <Button view="flat" onClick={() => seek(marker.at)}>{formatPosition(marker.at)} · {marker.title}</Button>
-          </li>)}
+        </ul> : currentSource ? <>
+          {currentSource.result?.status === "error" ? <Text as="p" className={styles.panelNote} role="alert">
+            {t("sourceUnavailable")}
+          </Text> : !currentSource.data ? <Text as="p" className={styles.panelNote} role="status">
+            {t("sourceLoading")}
+          </Text> : currentSource.data.render ? currentSource.data.render({ position, seek }) : <>
+            <ul className={styles.reportList}>
+              {currentSource.data.entries?.map(entry => <ReportCard key={entry.id} entry={entry}
+                selected={position === entry.at} onSelect={() => seek(entry.at)} />)}
+            </ul>
+            {!currentSource.data.entries?.length && <Text as="p" className={styles.panelNote}>{t("noReports")}</Text>}
+          </>}
+        </> : activeTab === "contest" ? contestPanel ?? <ul className={styles.reportList}>
+          {contestMarkers.map(({ id, at, title }) => <ReportCard key={id} entry={{ id, at, title }}
+            selected={position === at} onSelect={() => seek(at)} />)}
         </ul> : <>
-          <div className={styles.streamRow}>
-            {["all", "comment", "finding", "technical", "transcript"].map(kind =>
-              <Button key={kind} size="s" view={filter === kind ? "normal" : "flat"} onClick={() => setFilter(kind)}>{t(kind)}</Button>)}
+          <div className={styles.reportToolbar}>
+            <Select size="s" width="max" label={t("reportType")} value={[filter]} onUpdate={([value]) => setFilter(value ?? "all")}
+              options={["all", "comment", "finding", "technical", "transcript", "gap"].map(kind => ({
+                value: kind, content: t(kind),
+              }))} />
           </div>
           {onCreateNote && <div className={styles.composer}>
             {draft ? <>
@@ -314,34 +460,37 @@ export function RecordingReviewPlayer({
           </div>}
           {message && <p className={styles.panelNote} role="status">{message}</p>}
           <ul className={styles.reportList}>
-            {events.filter(item => filter === "all" || filter === item.type).map(item => <li key={item.id}
-              className={styles.reportCard} data-current={selected === item.id}>
-              <Button width="max" view="flat" className={styles.reportRow} onClick={() => { setSelected(item.id); seek(item.atMs); }}>
-                <span className={styles.reportCopy}>
-                  <span className={styles.reportByline}><span>{t(item.type)}</span><span>{formatPosition(item.atMs)}</span></span>
-                  <span className={styles.reportText}>{item.title}</span>
-                  {item.detail && <span className={styles.reportMeta}>{item.detail}</span>}
-                </span>
-              </Button>
-            </li>)}
+            {events.filter(item => filter === "all" || filter === item.type).map(item => <ReportCard key={item.id}
+              selected={selected === item.id} onSelect={() => { setSelected(item.id); seek(item.atMs); }}
+              entry={{ id: item.id, at: item.atMs, title: item.title, endedAt: item.endMs,
+                icon: item.type === "comment" ? "mark" : item.type === "gap" || item.type === "transcript" ? item.type : "event",
+                detail: "detail" in item ? item.detail : undefined,
+                attribution: "sourceId" in item && item.sourceId ? `${t(item.type)} · ${sourceLabel(item.sourceId)}` : t(item.type),
+              }} />)}
           </ul>
           {!events.length && <Text as="p" className={styles.panelNote}>{t("noReports")}</Text>}
         </>}
-      </div>
+      </TabPanel>
+      </TabProvider>
     </aside>
     <ProctoringReviewTimeline t={t} duration={duration} position={position} tracks={timelineTracks}
-      markers={events.map(item => ({ id: item.id, at: item.atMs, title: item.title, kind: item.type === "comment" ? "mark" : "event" }))}
-      contestMarkers={contestMarkers} score={score} playing={playing} buffering={buffering}
+      markers={events.map(item => ({ id: item.id, at: item.atMs, title: item.title,
+        kind: item.type === "comment" ? "mark" : item.type === "gap" ? "gap" : "event" }))}
+      contestMarkers={contestMarkers} score={score} externalTracks={externalTracks} externalSeries={externalSeries}
+      playing={playing} buffering={buffering}
       ready={duration > 0 && tracks.some(track => track.runs.length > 0)}
       onPlay={togglePlayback} onSeek={seek} onReload={() => void reload().then(() => {
         if (Object.keys(failures).length) seek(positionRef.current);
       }).catch(() => {})}
       status={<>
-        <Button size="s" view="flat" selected={muted} onClick={() => setMuted(value => !value)}>{t("sound")}</Button>
-        <select aria-label={t("speed")} value={rate} onChange={event => setRate(Number(event.currentTarget.value))}>
+        <Button size="s" view="flat" selected={muted} onClick={() => setMuted(value => !value)}
+          aria-label={t("sound")} title={t("sound")}><Icon data={muted ? VolumeXmark : Volume} size={16} /></Button>
+        <select className={styles.speedSelect} aria-label={t("speed")} value={rate} onChange={event => setRate(Number(event.currentTarget.value))}>
           {[0.5, 1, 1.5, 2].map(value => <option key={value} value={value}>{value}×</option>)}
         </select>
       </>}
-      mobilePanel={<Button size="s" view="flat" selected={inspectorOpen} onClick={() => setInspectorOpen(open => !open)}>{t("reports")}</Button>} />
+      mobilePanel={<span className={styles.mobilePanel}><Button size="s" view="flat" selected={inspectorOpen}
+        aria-expanded={inspectorOpen} aria-label={t("openPanel")} title={t("openPanel")}
+        onClick={() => setInspectorOpen(open => !open)}><Icon data={Sliders} size={16} /></Button></span>} />
   </section>;
 }

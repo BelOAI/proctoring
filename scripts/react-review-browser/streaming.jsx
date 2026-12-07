@@ -5,6 +5,28 @@ import "@gravity-ui/uikit/styles/styles.css";
 import { RecordingReviewPlayer } from "../../sdks/react-review/dist/recording-player.js";
 import "../../sdks/react-review/dist/recording-player.css";
 
+const search = new URLSearchParams(location.search);
+const theme = search.get("theme") === "dark" ? "dark" : "light";
+const dataSources = [
+  {
+    id: "telemetry",
+    label: "Device telemetry",
+    data: {
+      entries: [{ id: "recovered", at: 2200, title: "Network recovered", kind: "event", detail: "Connection restored" }],
+      series: [{ id: "rtt", label: "Latency", points: [{ at: 3000, value: 95, title: "Latency 95 ms" }] }],
+    },
+  },
+  {
+    id: "contest",
+    label: "Contest",
+    loadOnOpen: true,
+    load: async signal => {
+      const response = await fetch("/contest-data", { signal });
+      return response.json();
+    },
+  },
+];
+
 function App({ initial }) {
   const [data, setData] = useState(initial);
   async function refresh() {
@@ -13,8 +35,8 @@ function App({ initial }) {
     setData(next);
     return next;
   }
-  return <ThemeProvider theme="light">
-    <RecordingReviewPlayer data={data} initialPosition={250} onRefresh={refresh}
+  return <ThemeProvider theme={theme}>
+    <RecordingReviewPlayer data={data} dataSources={dataSources} initialPosition={250} onRefresh={refresh}
       onPosition={ms => document.body.dataset.position = String(ms)}
       onCreateNote={async note => {
         const response = await fetch("/notes", { method: "POST", body: JSON.stringify(note) });

@@ -60,12 +60,12 @@ jobs:
         env:
           PACKAGES_DIR: ${{ runner.temp }}/proctoring-sdk-packages
         run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          sdk_version="$(node -p 'require("./sdks/typescript/package.json").version')"
+          review_version="$(node -p 'require("./sdks/react-review/package.json").version')"
           python_version="$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/python/pyproject.toml", "rb"))["project"]["version"])')"
-          test "$version" = "$python_version"
           bash examples/docs/integrate/smoke.sh \
-            "$PACKAGES_DIR/beloai-proctoring-sdk-$version.tgz" \
-            "$PACKAGES_DIR/beloai-proctoring-review-$version.tgz" \
+            "$PACKAGES_DIR/beloai-proctoring-sdk-$sdk_version.tgz" \
+            "$PACKAGES_DIR/beloai-proctoring-review-$review_version.tgz" \
             "$PACKAGES_DIR/beloai_proctoring_sdk-$python_version-py3-none-any.whl"
       - run: npm run build --prefix docs
       - uses: actions/upload-artifact@v4

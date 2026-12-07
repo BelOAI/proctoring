@@ -8,10 +8,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { styles } from "./recording-style.js";
 import type { Translate } from "./recording-messages.js";
+import type { RecordingReviewSeries } from "./recording-data-source.js";
 
 type Span = { start: number; end: number };
 type Track = { id: string; label: string; ranges: Span[]; gaps: Span[] };
-type Marker = { id: string; at: number; title: string; kind: "event" | "mark" | "contest-start" | "contest" | "score"; top?: number };
+type Marker = { id: string; at: number; title: string; kind: "event" | "gap" | "mark" | "anchor" | "contest-start" | "contest" | "score"; top?: number };
 type ScorePoint = { at: number; value: number };
 
 function timestamp(ms: number) {
@@ -30,7 +31,8 @@ function scaleTicks(start: number, end: number, columns: number) {
 }
 
 export function ProctoringReviewTimeline({
-  duration, position, tracks, markers, contestMarkers, score, status, playing, buffering, ready, onPlay, onSeek, onReload, mobilePanel, t,
+  duration, position, tracks, markers, contestMarkers, score, externalTracks, externalSeries,
+  status, playing, buffering, ready, onPlay, onSeek, onReload, mobilePanel, t,
 }: {
   duration: number;
   position: number;
@@ -38,6 +40,8 @@ export function ProctoringReviewTimeline({
   markers: Marker[];
   contestMarkers: Marker[];
   score: ScorePoint[];
+  externalTracks: { id: string; label: string; points: Marker[] }[];
+  externalSeries: RecordingReviewSeries[];
   status?: React.ReactNode;
   playing: boolean;
   buffering: boolean;
@@ -128,12 +132,23 @@ export function ProctoringReviewTimeline({
     </div>;
   }
 
-  const maxScore = Math.max(1, ...score.map(point => point.value));
-  const scoreFill = score.map((point, index) => {
-    const style = rangeStyle({ start: point.at, end: score[index + 1]?.at ?? duration });
-    return style ? <i key={point.at} className={styles.scoreFill} style={{ ...style,
-      height: `${point.value / maxScore * 86}%` }} /> : null;
-  });
+  function seriesTrack({ label, points }: RecordingReviewSeries, hint?: string) {
+    const sorted = points.filter(point => Number.isFinite(point.at) && Number.isFinite(point.value))
+      .sort((a, b) => a.at - b.at);
+    if (!sorted.length) return null;
+    const min = sorted.reduce((lowest, point) => Math.min(lowest, point.value), 0);
+    const max = sorted.reduce((highest, point) => Math.max(highest, point.value), 0);
+    const height = (value: number) => (value - min) / (max - min || 1) * 86;
+    const fill = sorted.map((point, index) => {
+      const style = rangeStyle({ start: point.at, end: sorted[index + 1]?.at ?? duration });
+      return style ? <i key={index} className={styles.scoreFill}
+        style={{ ...style, height: `${height(point.value)}%` }} /> : null;
+    });
+    return pointTrack(label, sorted.map((point, index) => ({
+      id: String(index), at: point.at, kind: "score",
+      title: point.title ?? `${label} · ${point.value}`, top: Math.min(82, 100 - height(point.value)),
+    })), fill, hint);
+  }
 
   return (
     <section className={styles.timeline} aria-label={t("timeline")}>
@@ -190,11 +205,14 @@ export function ProctoringReviewTimeline({
         </div>
         <div className={styles.timelineTracks}>
           {contestMarkers.length ? pointTrack(t("contestTrack"), contestMarkers) : null}
-          {score.length ? pointTrack(t("scoreTrack"),
-            score.slice(1).map(point => ({ id: String(point.at), at: point.at, kind: "score",
-              title: t("scoreAt", { score: point.value }), top: Math.min(82, 100 - point.value / maxScore * 86) })),
-            scoreFill, t("scoreHint")) : null}
-          {pointTrack(t("reports"), markers)}
+          {seriesTrack({ id: "score", label: t("scoreTrack"), points: score.map(point => ({
+            ...point, title: t("scoreAt", { score: point.value }),
+          })) }, t("scoreHint"))}
+          {externalTracks.map(track => <div key={track.id}>{pointTrack(track.label, track.points)}</div>)}
+          {externalSeries.map(series => <div key={series.id}>{seriesTrack(series)}</div>)}
+          {pointTrack(t("reportTrack"), markers.filter(marker => marker.kind !== "mark"))}
+          {markers.some(marker => marker.kind === "mark") ? pointTrack(t("marksTrack"),
+            markers.filter(marker => marker.kind === "mark")) : null}
           {tracks.map(track => <div key={track.id} className={styles.trackRow}>
             <span title={track.label}>{track.label}</span>
             <div className={styles.trackPlot}>

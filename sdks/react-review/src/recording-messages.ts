@@ -14,6 +14,8 @@ const english: Record<string, string> = {
   timelineZoomIn: "Zoom in", timelineZoomOut: "Zoom out", scoreAt: "Score {score}",
   scoreHint: "Best score", scoreTrack: "Score", contestTrack: "Contest", reportTrack: "Review",
   marksTrack: "Notes", loading: "Loading recording", range: "End of note interval",
+  reportType: "Report type", primaryStream: "Primary stream", openPanel: "Review panel", closePanel: "Close review panel",
+  sourceLoading: "Loading review data…", sourceUnavailable: "Review data is temporarily unavailable",
 };
 export const defaultTranslate: Translate = (key, values) =>
   (english[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name: string) => String(values?.[name] ?? placeholder));
