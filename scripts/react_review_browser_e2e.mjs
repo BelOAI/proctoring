@@ -58,7 +58,7 @@ async function verifyReviewFixture() {
   const gapMarker = page.locator(".proctor-review__coverage.is-gap[title='gap: 00:02–00:03']");
   await gapMarker.waitFor({ state: "attached" });
   await seekTo(2_500);
-  await page.getByRole("status").filter({ hasText: "Evidence gap or unavailable source at this time." }).waitFor();
+  await page.getByRole("status").filter({ hasText: "Capture reported a gap for this interval." }).waitFor();
 
   await seekTo(1_000);
   await video.waitFor({ state: "visible" });
