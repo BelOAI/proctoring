@@ -1,6 +1,6 @@
 {
   "name": "@beloai/proctoring-review",
-  "version": "0.1.6",
+  "version": "0.1.7-review.1",
   "type": "module",
   "license": "Apache-2.0",
   "repository": "https://github.com/BelOAI/proctoring.git",
@@ -8,7 +8,10 @@
     "registry": "https://npm.pkg.github.com"
   },
   "peerDependencies": {
-    "react": ">=18"
+    "react": ">=18",
+    "@gravity-ui/uikit": "^7.51.1",
+    "@gravity-ui/icons": "^2.23.0",
+    "react-dom": ">=18"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -17,7 +20,11 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@gravity-ui/icons": "2.23.0",
+    "@gravity-ui/uikit": "7.51.1",
     "@types/react": "^19.0.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
     "typescript": "~5.8.0"
   },
   "files": [
@@ -33,6 +40,26 @@
       "types": "./dist/review-watcher.d.ts",
       "import": "./dist/review-watcher.js"
     },
-    "./style.css": "./dist/style.css"
+    "./style.css": "./dist/style.css",
+    "./recording-player": {
+      "types": "./dist/recording-player.d.ts",
+      "import": "./dist/recording-player.js"
+    },
+    "./recording-player.css": "./dist/recording-player.css"
+  },
+  "dependencies": {
+    "hls.js": "1.7.4",
+    "mp4box": "2.6.0"
+  },
+  "peerDependenciesMeta": {
+    "@gravity-ui/uikit": {
+      "optional": true
+    },
+    "@gravity-ui/icons": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
   }
 }

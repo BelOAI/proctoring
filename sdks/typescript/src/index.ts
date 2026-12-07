@@ -323,3 +323,149 @@ function validateRelayBase(value: string): string {
   }
   return value.replace(/\/+$/, "");
 }
+
+export type RecordingReviewAccess = {
+  session_id: string;
+  api_origin: string;
+  access_token: string;
+  expires_at: number;
+  can_comment: boolean;
+};
+
+/** A single-recording client. Dispose when the host session or recording changes. */
+export function createRecordingReviewClient(
+  sessionId: string,
+  issueAccess: (signal: AbortSignal) => Promise<RecordingReviewAccess>,
+  fetcher: typeof fetch = fetch,
+) {
+  const lifetime = new AbortController();
+  let access: RecordingReviewAccess | undefined;
+  let renewal: Promise<RecordingReviewAccess> | undefined;
+  let apiOrigin: string | undefined;
+
+  async function authorize(force = false): Promise<RecordingReviewAccess> {
+    lifetime.signal.throwIfAborted();
+    if (renewal) return renewal;
+    if (!force && access && access.expires_at * 1000 - Date.now() > 30_000) return access;
+    renewal = issueAccess(lifetime.signal).then(next => {
+      lifetime.signal.throwIfAborted();
+      const url = new URL(next.api_origin);
+      if (next.session_id !== sessionId || url.protocol !== "https:" ||
+          url.origin !== next.api_origin || (apiOrigin && apiOrigin !== url.origin) ||
+          typeof next.can_comment !== "boolean" || !next.access_token ||
+          !Number.isSafeInteger(next.expires_at) || next.expires_at * 1000 <= Date.now()) {
+        throw new Error("Invalid recording review access");
+      }
+      apiOrigin = url.origin;
+      return access = next;
+    }).catch(error => {
+      access = undefined;
+      throw error;
+    }).finally(() => { renewal = undefined; });
+    return renewal;
+  }
+
+  async function request<T>(
+    run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>,
+    signal: AbortSignal,
+    initial: RecordingReviewAccess,
+  ) {
+    const call = (grant: RecordingReviewAccess) => run(createProctoringClient(
+      grant.api_origin, async () => grant.access_token,
+      (input, init) => {
+        const url = new URL(String(input));
+        if (url.origin !== grant.api_origin) throw new Error("Invalid recording review origin");
+        return fetcher(input, { ...init, signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+      },
+    ));
+    signal.throwIfAborted();
+    try {
+      return await call(initial);
+    } catch (error) {
+      if (!(error instanceof ProctoringApiError) || error.status !== 401) throw error;
+      signal.throwIfAborted();
+      const current = await authorize(access === initial);
+      signal.throwIfAborted();
+      return await call(current);
+    }
+  }
+
+  async function pages<T, C extends string | number>(
+    read: (cursor: C) => Promise<{ items: T[]; next: C | null | undefined }>,
+    first: C,
+  ) {
+    const result: T[] = [];
+    let cursor = first;
+    const seen = new Set([cursor]);
+    for (let page = 0; page < 201; page++) {
+      const { items, next } = await read(cursor);
+      if (!Array.isArray(items) || result.length + items.length > 20_000) break;
+      result.push(...items);
+      if (next == null) return result;
+      if (typeof next !== typeof first || seen.has(next) ||
+          (typeof next === "number" && (!Number.isSafeInteger(next) || next <= Number(cursor))) ||
+          (typeof next === "string" && !next)) break;
+      seen.add(next);
+      cursor = next;
+    }
+    throw new Error("Invalid or oversized recording review pages");
+  }
+
+  return {
+    async load(options: { reauthorize?: boolean; signal?: AbortSignal } = {}) {
+      const batch = new AbortController();
+      const parents = [lifetime.signal, ...(options.signal ? [options.signal] : [])];
+      const abort = () => batch.abort();
+      for (const parent of parents) {
+        if (parent.aborted) abort();
+        else parent.addEventListener("abort", abort, { once: true });
+      }
+      try {
+        batch.signal.throwIfAborted();
+        const grant = await authorize(options.reauthorize);
+        const read = <T>(run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>) =>
+          request(run, batch.signal, grant);
+        const [objects, coverage, annotations, transcripts, findings, technical_events] = await Promise.all([
+          pages(async (after: string) => {
+            const page = await read(client => client.playback(sessionId, after || undefined));
+            return { items: page.items, next: page.next_object_id };
+          }, ""),
+          pages(async (after: number) => {
+            const page = await read(client => client.coverage(sessionId, after, 500));
+            return { items: page.items, next: page.next_index };
+          }, 0),
+          pages(async (after: number) => {
+            const page = await read(client => client.annotations(sessionId, after, 500));
+            return { items: page.items, next: page.next_sequence };
+          }, 0),
+          pages(async (after: number) => {
+            const page = await read(client => client.transcripts(sessionId, after, 500));
+            return { items: page.items, next: page.next_sequence };
+          }, 0),
+          pages(async (after: number) => {
+            const page = await read(client => client.findings(sessionId, after, 500));
+            return { items: page.items, next: page.next_sequence };
+          }, 0),
+          pages(async (after: number) => {
+            const page = await read(client => client.technicalEvents(sessionId, after, 500));
+            return { items: page.items, next: page.next_sequence };
+          }, 0),
+        ]);
+        return { objects, coverage, annotations, transcripts, findings, technical_events,
+          canComment: access?.can_comment ?? false };
+      } finally {
+        for (const parent of parents) parent.removeEventListener("abort", abort);
+        batch.abort();
+      }
+    },
+    async annotate(annotation: ReviewAnnotationCreate) {
+      const grant = await authorize();
+      if (!grant.can_comment) throw new ProctoringApiError(403, "forbidden", "Annotation is not allowed");
+      return request(client => client.createAnnotation(sessionId, annotation), lifetime.signal, grant);
+    },
+    dispose() {
+      access = undefined;
+      lifetime.abort();
+    },
+  };
+}

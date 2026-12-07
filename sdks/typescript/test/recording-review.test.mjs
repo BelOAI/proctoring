@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRecordingReviewClient, ProctoringApiError } from "../src/index.ts";
+
+const origin = "https://proctoring.example.test";
+const session = "f6000c99-c2b9-4a1d-91f2-4a19a74b7117";
+const access = (token, canComment = true) => ({
+  session_id: session,
+  api_origin: origin,
+  access_token: token,
+  expires_at: Math.floor(Date.now() / 1000) + 900,
+  can_comment: canComment,
+});
+
+test("review reads share a renewal and annotation retries preserve identity", async () => {
+  let grants = 0;
+  const writes = [];
+  const client = createRecordingReviewClient(session, async () => access(`token-${++grants}`),
+    async (input, init) => {
+      const url = new URL(input);
+      const headers = new Headers(init.headers);
+      const token = headers.get("Authorization");
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.redirect, "error");
+      assert.equal(url.origin, origin);
+      assert(url.pathname.startsWith(`/v1/sessions/${session}/`));
+      if (init.method === "POST") {
+        writes.push(JSON.parse(init.body));
+        return token === "Bearer token-2" ? Response.json({}, { status: 401 }) : Response.json(writes.at(-1));
+      }
+      return token === "Bearer token-1" ? Response.json({}, { status: 401 }) : Response.json({ items: [] });
+    });
+  await client.load({ reauthorize: true });
+  assert.equal(grants, 2);
+  const annotation = { annotation_id: crypto.randomUUID(), at_ms: 42, text: "Synthetic note" };
+  assert.deepEqual(await client.annotate(annotation), annotation);
+  assert.deepEqual(writes, [annotation, annotation]);
+  assert.equal(grants, 3);
+  client.dispose();
+  await assert.rejects(client.load(), { name: "AbortError" });
+});
+
+test("read-only, wrong-recording, and withdrawn grants stop requests", async () => {
+  let next = access("read-only", false);
+  let denied = false;
+  let calls = 0;
+  const client = createRecordingReviewClient(session, async () => {
+    if (denied) throw new ProctoringApiError(403, "forbidden", "Access withdrawn");
+    return next;
+  }, async () => {
+    calls++;
+    return Response.json({ items: [] });
+  });
+  await client.load();
+  await assert.rejects(client.annotate({ annotation_id: crypto.randomUUID(), at_ms: 0, text: "Denied" }), { status: 403 });
+  assert.equal(calls, 6);
+  next = { ...next, session_id: crypto.randomUUID() };
+  await assert.rejects(client.load({ reauthorize: true }), /Invalid recording review access/);
+  denied = true;
+  await assert.rejects(client.load({ reauthorize: true }), { status: 403 });
+  assert.equal(calls, 6);
+});

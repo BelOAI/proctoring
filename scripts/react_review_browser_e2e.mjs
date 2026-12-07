@@ -1,8 +1,16 @@
 import fs from "node:fs/promises";
-import { createServer } from "/opt/review-browser/node_modules/vite/dist/node/index.js";
-import { chromium } from "/opt/review-browser/node_modules/playwright/index.mjs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 const [fixturePath, reportPath] = process.argv.slice(2);
+const require = createRequire(pathToFileURL(`${process.env.REVIEW_BROWSER_ROOT ?? "/opt/review-browser"}/package.json`));
+const { createServer } = await import(pathToFileURL(require.resolve("vite")));
+const { chromium, webkit, devices } = require("playwright");
+if (fixturePath === "--streaming" || fixturePath === "--streaming-serve") {
+  const { verifyStreamingReview } = await import("./react-review-browser/verify-streaming.mjs");
+  await verifyStreamingReview({ createServer, chromium, webkit, devices, serve: fixturePath === "--streaming-serve" });
+  process.exit(0);
+}
 if (!fixturePath || !reportPath) throw new Error("usage: node react_review_browser_e2e.mjs FIXTURE REPORT");
 const fixture = JSON.parse(await fs.readFile(fixturePath, "utf8"));
 const appRoot = "/opt/review-browser";
