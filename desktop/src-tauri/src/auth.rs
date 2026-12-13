@@ -924,7 +924,10 @@ pub async fn sync_session(
 
 fn interactive_upload_config(api_base: String) -> UploadConfig {
     let mut config = UploadConfig::new(api_base);
+    // Managed builds pin the operator's R2 account for both PUT paths.
+    config.evidence_host = option_env!("PROCTORING_EVIDENCE_HOST");
     match env::var("PROCTORING_UPLOAD_TRANSPORT").as_deref() {
+        _ if config.evidence_host.is_some() => {}
         Ok("direct") | Err(_) => {}
         Ok("api_relay") => {
             let relay_base = env::var("PROCTORING_UPLOAD_RELAY_BASE")
