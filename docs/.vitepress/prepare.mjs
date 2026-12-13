@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 // published-release downloads. Keep the strict release check for explicit
 // release verification, while allowing ordinary source docs builds.
 process.env.ALLOW_UNRELEASED_API_CONTRACT ??= '1'
-const { compatibility, downloadUrl, installers, packages, releaseUrl, tag } = await import('./release.mjs')
+const { compatibility, downloadUrl, installers, packages, prerelease, releaseUrl, tag } = await import('./release.mjs')
 
 const generated = new URL('../public/generated/', import.meta.url)
 mkdirSync(generated, { recursive: true })
@@ -45,7 +45,7 @@ const table = [
 ]
 const asset = (file, label = file) => `[${label}](${downloadUrl(file)})`
 writeFileSync(new URL('./release.generated.md', import.meta.url), [
-  `These downloads are from [${tag}](${releaseUrl}), built from [\`${compatibility.desktop.source_commit.slice(0, 7)}\`](https://github.com/BelOAI/proctoring/commit/${compatibility.desktop.source_commit}).`,
+  `These downloads are from ${prerelease ? 'the evaluation prerelease ' : ''}[${tag}](${releaseUrl}), built from [\`${compatibility.desktop.source_commit.slice(0, 7)}\`](https://github.com/BelOAI/proctoring/commit/${compatibility.desktop.source_commit}).`,
   '',
   ...table,
   '',

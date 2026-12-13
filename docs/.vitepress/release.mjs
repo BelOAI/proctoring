@@ -11,6 +11,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 export const compatibility = JSON.parse(read('compatibility.json'))
 export const installers = JSON.parse(read('desktop-installers.json'))
 export const tag = `v${compatibility.version}`
+export const prerelease = compatibility.qualification_scope === 'virtualized-ci-only'
 export const releaseUrl = `https://github.com/${repo}/releases/tag/${tag}`
 export const downloadUrl = (file) => `https://github.com/${repo}/releases/download/${tag}/${file}`
 export const checksums = Object.fromEntries(
@@ -49,8 +50,9 @@ if (process.argv.includes('--remote')) {
   const manifest = JSON.parse(execFileSync('gh', [
     'api', `repos/${repo}/releases/tags/${tag}`,
   ], { encoding: 'utf8' }))
+  assert.equal(manifest.tag_name, tag)
   assert.equal(manifest.draft, false)
-  assert.equal(manifest.prerelease, false)
+  assert.equal(manifest.prerelease, prerelease)
   const assets = new Map(manifest.assets.map((asset) => [asset.name, asset]))
   assert.equal(assets.get('SHA256SUMS')?.digest, `sha256:${sha256(read('SHA256SUMS'))}`)
   for (const [file, checksum] of Object.entries(checksums)) {

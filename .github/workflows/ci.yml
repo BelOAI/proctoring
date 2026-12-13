@@ -35,7 +35,10 @@ jobs:
         if: matrix.manifest != ''
       - name: Install Linux capture development dependencies
         if: matrix.target == 'Linux x64'
-        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev pkg-config
+        run: |
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev pkg-config
       - name: Test Rust capture crate
         if: matrix.manifest != ''
         env:
@@ -213,6 +216,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/configure-ci-ubuntu-apt.sh
           sudo apt-get update
           script="$RUNNER_TEMP/llvm.sh"
           wget -O "$script" https://apt.llvm.org/llvm.sh
@@ -291,6 +295,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install native analysis build dependencies
         run: |
+          bash scripts/configure-ci-ubuntu-apt.sh
           sudo apt-get update
           sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
       - run: cargo fmt --all -- --check
@@ -402,6 +407,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/configure-ci-ubuntu-apt.sh
           sudo apt-get update
           sudo apt-get install -y build-essential clang libclang-dev curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
           script="$RUNNER_TEMP/llvm.sh"
