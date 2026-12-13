@@ -350,7 +350,6 @@ pub struct UploadConfig {
     pub api_base: String,
     /// API relay remains unused unless this is explicitly selected.
     pub transport: UploadTransport,
-    pub evidence_host: Option<&'static str>,
     /// Optional API relay root, for example `https://upload.example/v1`.
     pub relay_base_url: Option<String>,
     /// Per-request timeout; each request is also capped by the operation deadline.
@@ -368,7 +367,6 @@ impl UploadConfig {
         Self {
             api_base: api_base.into(),
             transport: UploadTransport::Direct,
-            evidence_host: None,
             relay_base_url: None,
             request_timeout: Duration::from_secs(30),
             operation_timeout: Duration::from_secs(15 * 60),
@@ -1012,7 +1010,6 @@ fn upload_once(
                 UploadError::Protocol("uploading registration omitted URL expiry".into())
             })?;
             ensure_signed_url_fresh(Some(expires_at))?;
-            validate_evidence_url(config, url)?;
             let mut request = client.put(url);
             for (name, value) in &registered.required_headers {
                 request = request.header(name, value);
@@ -1153,7 +1150,6 @@ fn upload_multipart(
                     ));
                 }
                 ensure_signed_url_fresh(Some(upload.expires_at))?;
-                validate_evidence_url(config, &upload.upload_url)?;
                 let mut request = client.put(&upload.upload_url);
                 for (name, value) in upload.required_headers {
                     request = request.header(name, value);
@@ -1385,48 +1381,6 @@ fn relay_root(config: &UploadConfig) -> Result<String, UploadError> {
     };
     validate_api_base(base)?;
     Ok(api_root(base))
-}
-
-fn validate_evidence_url(config: &UploadConfig, raw: &str) -> Result<(), UploadError> {
-    let Some(host) = config.evidence_host else {
-        return Ok(());
-    };
-    if reqwest::Url::parse(raw).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some(host)
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-            && url
-                .query_pairs()
-                .any(|(k, v)| k.eq_ignore_ascii_case("X-Amz-Signature") && !v.is_empty())
-    }) {
-        Ok(())
-    } else {
-        Err(UploadError::Protocol(
-            "unexpected evidence storage destination".into(),
-        ))
-    }
-}
-
-#[test]
-fn restrict_direct_storage_to_the_configured_account() {
-    let mut config = UploadConfig::new("https://api.example/v1");
-    config.evidence_host = Some("account.r2.cloudflarestorage.com");
-    for (origin, ok) in [
-        ("https://account.r2.cloudflarestorage.com", true),
-        ("https://account.r2.cloudflarestorage.com.invalid", false),
-        ("https://user@account.r2.cloudflarestorage.com", false),
-        ("http://account.r2.cloudflarestorage.com", false),
-        ("https://account.r2.cloudflarestorage.com:8443", false),
-    ] {
-        assert_eq!(
-            validate_evidence_url(&config, &format!("{origin}/object?X-Amz-Signature=test"))
-                .is_ok(),
-            ok
-        );
-    }
 }
 
 fn validate_upload_config(config: &UploadConfig) -> Result<(), UploadError> {

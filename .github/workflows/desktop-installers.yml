@@ -210,7 +210,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$BUILD_IDENTITY" == release ]]; then
-            export PROCTORING_EVIDENCE_HOST=ce204f20c639f2d617074333a889de40.r2.cloudflarestorage.com
             [[ "$PROCTORING_API_BASE" == https://proctoring.beloai.by/v1 ]]
             [[ -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
           else
@@ -371,10 +370,6 @@ jobs:
               "file": target.name,
               "sha256": digest,
           }
-          if fmt == "nsis" and build_identity == "release":
-              executable = target_dir / "release/proctoring-desktop.exe"
-              metadata["recorder_sha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
-              metadata["evidence_host"] = "ce204f20c639f2d617074333a889de40.r2.cloudflarestorage.com"
           (output / "build.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
           if fmt == "appimage" and build_identity == "release":
               version = metadata["version"]
