@@ -801,7 +801,7 @@ fn walk_playback_pages(
         if page.next_object_id.is_some() && page.next_object_id != page_last {
             return Err("Playback API returned a non-advancing cursor".into());
         }
-        if page.next_object_id == after {
+        if page.next_object_id.is_some() && page.next_object_id == after {
             return Err("Playback API returned a non-advancing cursor".into());
         }
         for item in page.items {
@@ -3244,6 +3244,39 @@ mod tests {
         .unwrap();
         assert_eq!(fetch_count, 2);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn terminal_first_page_can_be_empty_or_contain_a_single_object() {
+        for size in [0, 1] {
+            let count = walk_playback_pages(
+                |cursor| {
+                    assert!(cursor.is_none());
+                    Ok(PlaybackPage {
+                        items: (0..size).map(|_| item(10, 20)).collect(),
+                        next_object_id: None,
+                    })
+                },
+                |_| Ok(1),
+            )
+            .unwrap();
+            assert_eq!(count, size);
+        }
+    }
+
+    #[test]
+    fn repeated_nonempty_playback_cursor_still_fails() {
+        let id = Uuid::from_u128(100);
+        let result = walk_playback_pages(
+            |_| {
+                Ok(PlaybackPage {
+                    items: vec![item_with_id(id)],
+                    next_object_id: Some(id),
+                })
+            },
+            |_| Ok(1),
+        );
+        assert!(result.unwrap_err().contains("non-advancing cursor"));
     }
 
     fn item_with_id(object_id: Uuid) -> PlaybackItem {
