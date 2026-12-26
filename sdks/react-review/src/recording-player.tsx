@@ -9,7 +9,7 @@ import type { ReviewCoverage } from "./index.js";
 import { RecordingMedia } from "./recording-media.js";
 import type { RecordingReviewDataSource, RecordingReviewEntry, RecordingReviewSourceData } from "./recording-data-source.js";
 import { defaultTranslate, type Translate } from "./recording-messages.js";
-import { groupRecordingTracks, signedRecordingUrl, type RecordingObject, type RecordingTrack } from "./recording-playlist.js";
+import { groupRecordingTracks, signedRecordingUrl, type RecordingObject, type RecordingTrack, type ServerPlaylist } from "./recording-playlist.js";
 import { styles } from "./recording-style.js";
 import { ProctoringReviewTimeline } from "./recording-timeline.js";
 import { technicalEventsToItems, type ReviewTechnicalEvent } from "./technical-events.js";
@@ -18,6 +18,11 @@ export type { RecordingReviewDataSource, RecordingReviewEntry, RecordingReviewSe
 
 export type RecordingReviewData = {
   objects: RecordingObject[];
+  playlists: ServerPlaylist[];
+  interval?: { startMs: number; endMs: number };
+  duration_ms?: number;
+  recovery?: { id: number; start_ms: number; end_ms: number; source_id: string; detector: string;
+    result: { status: string; count?: number; rule_ids?: number[]; partial?: boolean; reason?: string } | null }[];
   coverage: ReviewCoverage[];
   annotations: { annotation_id: string; at_ms: number; ended_at_ms?: number | null; text: string }[];
   transcripts: ReviewTranscript[];
@@ -30,7 +35,7 @@ export type RecordingReviewContestMarker = { id: string; at: number; title: stri
 
 export type RecordingReviewPlayerProps = {
   data: RecordingReviewData;
-  onRefresh: () => Promise<RecordingReviewData>;
+  onRefresh: (positionMs: number) => Promise<RecordingReviewData>;
   onCreateNote?: (note: RecordingReviewNote) => Promise<void>;
   onPosition?: (positionMs: number) => void;
   initialPosition?: number;
@@ -113,9 +118,9 @@ export function RecordingReviewPlayer({
   translate: t = defaultTranslate, sourceLabel = id => id,
   contestMarkers = [], score = [], dataSources = emptySources, contestPanel, onContestOpen,
 }: RecordingReviewPlayerProps) {
-  const tracks = useMemo(() => groupRecordingTracks(data.objects, data.coverage), [data.objects, data.coverage]);
+  const tracks = useMemo(() => groupRecordingTracks(data.objects, data.coverage, data.playlists), [data.objects, data.coverage, data.playlists]);
   const duration = useMemo(() => tracks.reduce((max, track) =>
-    [...track.objects, ...track.ranges].reduce((end, item) => Math.max(end, item.ended_at_ms), max), 0), [tracks]);
+    [...track.objects, ...track.ranges].reduce((end, item) => Math.max(end, item.ended_at_ms), max), data.duration_ms ?? 0), [tracks, data.duration_ms]);
   const first = useRef(Math.max(0, Math.min(duration, Number.isFinite(initialPosition) ? initialPosition : 0)));
   const [position, setPosition] = useState(first.current);
   const positionRef = useRef(first.current);
@@ -179,7 +184,9 @@ export function RecordingReviewPlayer({
     const key = readyKey(track.id, run!.id);
     return !ready[key] && !failures[key];
   });
-  const advancing = playing && !buffering;
+  const outside = Boolean(data.interval && (position < data.interval.startMs ||
+    (position >= data.interval.endMs && position < duration)));
+  const advancing = playing && !buffering && !outside;
 
   useEffect(() => {
     const elements = [...media.current.values()];
@@ -222,7 +229,7 @@ export function RecordingReviewPlayer({
 
   const reload = useCallback(async () => {
     try {
-      const next = await refreshRef.current();
+      const next = await refreshRef.current(Math.floor(positionRef.current));
       setRefreshError(false);
       return next;
     } catch (error) {
@@ -230,6 +237,10 @@ export function RecordingReviewPlayer({
       throw error;
     }
   }, []);
+
+  useEffect(() => {
+    if (outside) void reload().catch(() => setPlaying(false));
+  }, [outside, seekVersion, reload]);
 
   useEffect(() => {
     const expiries = data.objects.flatMap(item => item.url && item.expires_at ? [item.expires_at * 1000] : []);
@@ -265,6 +276,13 @@ export function RecordingReviewPlayer({
       type: "comment" as const, title: note.text, endMs: note.ended_at_ms ?? undefined })),
     ...analysisResultsToItems(data.transcripts, data.findings),
     ...technicalEventsToItems(data.technical_events),
+    ...(data.recovery ?? []).map(item => ({
+      id: `recovery:${item.id}`, atMs: item.start_ms, endMs: item.end_ms, sourceId: item.source_id,
+      type: "technical" as const, title: t(!item.result || item.result.status === "unavailable" ? "missedCheck" : "serverSample"),
+      detail: [item.detector, item.result?.reason, item.result?.partial ? t("partialResult") : undefined,
+        item.result?.count == null ? undefined : t("faceCount", { count: item.result.count }),
+        item.result?.rule_ids?.length ? item.result.rule_ids.join(", ") : undefined].filter(Boolean).join(" · "),
+    })),
     ...data.coverage.filter(range => range.state === "gap").map(range => ({
       id: `gap:${range.source_id}:${range.started_at_ms}`, atMs: range.started_at_ms, endMs: range.ended_at_ms,
       type: "gap" as const, title: t("gap"), sourceId: range.source_id,

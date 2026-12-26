@@ -123,11 +123,6 @@ jobs:
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: release
-      proctoring_api_base: https://proctoring.beloai.by/v1
-      oidc_issuer: https://auth.beloai.by/ory/hydra/public
-      oidc_client_id: proctoring-standalone
-      oidc_audience: beloai-proctoring
-      proctoring_claim_path: ext.proctoring
     permissions:
       contents: read
 
@@ -259,7 +254,7 @@ jobs:
       - name: Install native analysis build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
       - name: Check server and contract
         if: github.event_name != 'workflow_dispatch'
         run: |
@@ -389,6 +384,19 @@ jobs:
           name: workstation-client-linux
           path: ${{ runner.temp }}/proctoring-workstation-client
 
+      - name: Download universal repack inputs
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
+          pattern: repack-release-*
+          path: ${{ runner.temp }}/universal
+      - name: Check and publish repack inputs and instructions
+        env:
+          SOURCE_SHA: ${{ needs.release-evidence.outputs.source_sha }}
+        run: |
+          python3 scripts/attach_repack.py "$RUNNER_TEMP/universal" dist
+          cp scripts/repack.py desktop/src-tauri/installation/*.json docs/record/repack.md dist/
       - name: Attach desktop installers to the release bundle
         env:
           INSTALLERS_DIR: ${{ runner.temp }}/proctoring-desktop-installers
@@ -441,10 +449,10 @@ jobs:
           archive_name = f"beloai-proctoring-{os.environ['VERSION']}-linux-x64.tar.gz"
           if (manifest.get("schemaVersion") != 1 or manifest.get("version") != os.environ["VERSION"]
                   or manifest.get("platforms") != ["linux"]
-                  or manifest.get("sourceProject") != "BelOAI/proctoring"
+                  or manifest.get("sourceProject") != os.environ["GITHUB_REPOSITORY"]
                   or manifest.get("sourceTag") != os.environ["SOURCE_TAG"]
                   or manifest.get("sourceCommit") != os.environ["SOURCE_SHA"]
-                  or not re.fullmatch(r"https://github\.com/BelOAI/proctoring/actions/runs/[0-9]+",
+                  or not re.fullmatch(re.escape(os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"]) + r"/actions/runs/[0-9]+",
                                       manifest.get("sourceWorkflow", ""))):
               raise SystemExit("Workstation client provenance does not match this protected release tag")
           files = manifest.get("files")
@@ -742,7 +750,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$RELEASE_TAG" dist/* --generate-notes --verify-tag --prerelease \
-            --notes 'Documentation and compatibility guides are available at https://beloai.github.io/proctoring/.'
+            --notes 'Universal unsigned clients require downstream provisioning. See the attached repack.md and installation.schema.json.'
 
       - name: Retain incomplete release bundle for recovery
         if: failure()

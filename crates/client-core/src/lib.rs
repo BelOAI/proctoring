@@ -180,6 +180,38 @@ pub struct Journal {
     media_write_failure_after_bytes: Option<u64>,
 }
 
+fn ocr_bytes(raw: &[u8]) -> Vec<u8> {
+    let value = serde_json::from_slice(raw).unwrap_or(serde_json::Value::Null);
+    proctoring_contracts::ocr::summary(&value)
+        .to_string()
+        .into_bytes()
+}
+
+// Preserve sequence numbers and acknowledgements, including rows copied
+// from the original Tauri journal. Bound memory to one legacy row.
+fn migrate_ocr(db: &Connection, table: &str) -> Result<(), JournalError> {
+    let tx = db.unchecked_transaction()?;
+    let mut read=tx.prepare(&format!("SELECT rowid,CAST(payload AS BLOB) FROM {table} WHERE kind='analysis.ocr' AND rowid>?1 ORDER BY rowid LIMIT 1"))?;
+    let mut write = tx.prepare(&format!("UPDATE {table} SET payload=?1 WHERE rowid=?2"))?;
+    let mut last = 0i64;
+    while let Some((row, raw)) = read
+        .query_row([last], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .optional()?
+    {
+        let safe = ocr_bytes(&raw);
+        if safe != raw {
+            write.execute(params![safe, row])?;
+        }
+        last = row;
+    }
+    drop(read);
+    drop(write);
+    tx.commit()?;
+    Ok(())
+}
+
 impl Journal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let path = path.as_ref();
@@ -383,6 +415,7 @@ impl Journal {
                 |row| row.get(0),
             )?;
             if has_event_outbox {
+                migrate_ocr(&db, "event_outbox")?;
                 db.execute(
                     "INSERT OR IGNORE INTO outbox(id,session_id,sequence,kind,payload,created_at,acknowledged) SELECT id,session_id,sequence,kind,payload,created_at,acknowledged FROM event_outbox",
                     [],
@@ -393,6 +426,7 @@ impl Journal {
             "UPDATE outbox SET occurred_at_ms=created_at*1000 WHERE occurred_at_ms=0",
             [],
         )?;
+        migrate_ocr(&db, "outbox")?;
         let journal = Self {
             db,
             media_root,
@@ -791,6 +825,13 @@ impl Journal {
         occurred_at_ms: i64,
         payload: &[u8],
     ) -> Result<(), JournalError> {
+        let filtered;
+        let payload = if kind == proctoring_contracts::ocr::EVENT {
+            filtered = ocr_bytes(payload);
+            filtered.as_slice()
+        } else {
+            payload
+        };
         if occurred_at_ms <= 0 {
             return Err(JournalError::InvalidMetadata(
                 "session event time must be a positive session timeline offset",
@@ -1202,6 +1243,13 @@ impl Journal {
         occurred_at_ms: i64,
         payload: &[u8],
     ) -> Result<bool, JournalError> {
+        let filtered;
+        let payload = if kind == proctoring_contracts::ocr::EVENT {
+            filtered = ocr_bytes(payload);
+            filtered.as_slice()
+        } else {
+            payload
+        };
         self.db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM outbox WHERE session_id=?1 AND kind=?2 AND occurred_at_ms=?3 AND payload=?4)",
@@ -1256,6 +1304,15 @@ impl Journal {
         )?;
         tx.commit()?;
         Ok(attempts)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn defer_managed(&mut self, object_id: Uuid) -> Result<(), JournalError> {
+        let updated=self.db.execute("UPDATE local_segments SET state='finalized',last_error=NULL,last_error_reason=NULL,upload_retry_at=unixepoch()+10,updated_at=unixepoch() WHERE object_id=?1 AND state='uploading'",[object_id.to_string()])?;
+        if updated != 1 {
+            return Err(JournalError::SegmentNotFound);
+        }
+        Ok(())
     }
 
     pub fn record_upload_failure(
@@ -2685,6 +2742,54 @@ mod tests {
         journal.record_coverage(session, &range).unwrap();
         journal.record_coverage(session, &range).unwrap();
         assert_eq!(journal.coverage_ranges(session).unwrap(), vec![range]);
+    }
+
+    #[test]
+    fn old_and_pending_ocr_rows_are_safe_after_repeated_recovery() {
+        let temp = TempDir::new();
+        let session = Uuid::new_v4();
+        let mut j = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
+        admit(&mut j, session);
+        let raw=serde_json::json!({"result":{"sourceId":"display:1","status":"complete","text":"confidential".repeat(5000),"words":[{"text":"confidential"}]}}).to_string();
+        for seq in 1..=2 {
+            j.append_event(session, seq, "analysis.ocr", seq, raw.as_bytes())
+                .unwrap();
+            assert!(
+                j.event_exists_exact(session, "analysis.ocr", seq, raw.as_bytes())
+                    .unwrap()
+            );
+        }
+        assert!(
+            !serde_json::to_string(&j.pending_session_events(session, 10).unwrap())
+                .unwrap()
+                .contains("confidential")
+        );
+        j.acknowledge_session_events(session, 1).unwrap();
+        j.db.execute("UPDATE outbox SET payload=?1", [raw.as_bytes()])
+            .unwrap();
+        drop(j);
+        for _ in 0..2 {
+            let mut j = Journal::open_with_media_root(temp.db(), temp.media()).unwrap();
+            let events = j.pending_session_events(session, 10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].sequence, 2);
+            assert_eq!(events[0].payload["wordCount"], 1);
+            assert_eq!(
+                j.db.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE instr(payload,'confidential')>0",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            j.append_event(session, 2, "analysis.ocr", 2, raw.as_bytes())
+                .unwrap();
+            assert!(
+                j.append_event(session, 2, "analysis.ocr", 2, br#"{"wordCount":2}"#)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

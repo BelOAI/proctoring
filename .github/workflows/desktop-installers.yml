@@ -7,26 +7,6 @@ on:
         description: "test builds use an isolated CI identifier; release builds use the production identifier"
         required: true
         type: string
-      proctoring_api_base:
-        required: false
-        type: string
-        default: ""
-      oidc_issuer:
-        required: false
-        type: string
-        default: ""
-      oidc_client_id:
-        required: false
-        type: string
-        default: ""
-      oidc_audience:
-        required: false
-        type: string
-        default: ""
-      proctoring_claim_path:
-        required: false
-        type: string
-        default: "ext.proctoring"
 
 permissions:
   contents: read
@@ -154,20 +134,9 @@ jobs:
           BUNDLE: ${{ matrix.bundle }}
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
-          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
-          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
-          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
-          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
-          if [[ "$BUILD_IDENTITY" == release ]]; then
-            [[ -n "$PROCTORING_API_BASE" && -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
-            [[ "$PROCTORING_API_BASE" == https://*/*/v1 || "$PROCTORING_API_BASE" == https://*/v1 ]]
-          else
-            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
-          fi
           bash scripts/tauri-linux-build-retry.sh --bundles "$BUNDLE" --config "$CONFIG_PATH"
       - name: Install Windows cross compilation tools
         if: matrix.format == 'nsis'
@@ -201,20 +170,9 @@ jobs:
         env:
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
-          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
-          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
-          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
-          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
-          if [[ "$BUILD_IDENTITY" == release ]]; then
-            [[ "$PROCTORING_API_BASE" == https://proctoring.beloai.by/v1 ]]
-            [[ -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
-          else
-            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
-          fi
           # Tauri links static VC runtime with the system UCRT. Tell xwin
           # to select that hybrid mode instead of excluding ucrt.lib.
           export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib"
@@ -226,19 +184,9 @@ jobs:
         env:
           CONFIG_PATH: ${{ steps.config.outputs.config_path }}
           BUILD_IDENTITY: ${{ inputs.identity }}
-          PROCTORING_API_BASE: ${{ inputs.proctoring_api_base }}
-          PROCTORING_OIDC_ISSUER: ${{ inputs.oidc_issuer }}
-          PROCTORING_OIDC_CLIENT_ID: ${{ inputs.oidc_client_id }}
-          PROCTORING_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
-          OIDC_PROCTORING_CLAIM_PATH: ${{ inputs.proctoring_claim_path }}
           PROCTORING_KEYRING_SERVICE: ${{ inputs.identity == 'test' && 'by.beloai.proctoring.ci' || 'by.beloai.proctoring' }}
         run: |
           set -euo pipefail
-          if [[ "$BUILD_IDENTITY" == release ]]; then
-            [[ -n "$PROCTORING_API_BASE" && -n "$PROCTORING_OIDC_ISSUER" && -n "$PROCTORING_OIDC_CLIENT_ID" && -n "$PROCTORING_OIDC_AUDIENCE" ]]
-          else
-            unset PROCTORING_API_BASE PROCTORING_OIDC_ISSUER PROCTORING_OIDC_CLIENT_ID PROCTORING_OIDC_AUDIENCE OIDC_PROCTORING_CLAIM_PATH
-          fi
           bash scripts/tauri-dmg-build-retry.sh --bundles dmg --config "$CONFIG_PATH"
       - name: Verify macOS image architecture and identity
         if: runner.os == 'macOS'
@@ -413,6 +361,37 @@ jobs:
               }
               (portable_output / "CLIENT_BUILD.json").write_text(json.dumps(build, indent=2) + "\n", encoding="utf-8")
           PY
+      - name: Package portable Windows executable from the same build
+        if: matrix.format == 'nsis'
+        shell: bash
+        run: |
+          python3 scripts/windows_portable.py \
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/proctoring-desktop.exe \
+            "$RUNNER_TEMP/proctoring-installer/build.json" "$RUNNER_TEMP/windows-portable"
+      - name: Provision two independent installations from one executable
+        shell: bash
+        run: |
+          python3 scripts/repack.py "${{ matrix.suffix }}" --stage --out "$RUNNER_TEMP/repack"
+          if [[ "${{ matrix.format }}" != nsis ]]; then
+            python3 scripts/repack.py "${{ matrix.suffix }}" --source "$RUNNER_TEMP/repack" \
+              --config desktop/src-tauri/installation/alpha.json --out "$RUNNER_TEMP/alpha"
+            python3 scripts/repack.py "${{ matrix.suffix }}" --source "$RUNNER_TEMP/repack" \
+              --config desktop/src-tauri/installation/beta.json --out "$RUNNER_TEMP/beta"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repack-${{ inputs.identity }}-${{ matrix.suffix }}
+          path: ${{ runner.temp }}/repack
+          if-no-files-found: error
+          retention-days: 5
+      - name: Upload Windows portable candidate
+        if: matrix.format == 'nsis'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ inputs.identity }}-windows-portable-x64
+          path: ${{ runner.temp }}/windows-portable
+          if-no-files-found: error
+          retention-days: 5
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -440,3 +419,36 @@ jobs:
             ${{ runner.temp }}/proctoring-nsis-install.log
           if-no-files-found: ignore
           retention-days: 14
+
+  windows-repack:
+    needs: installer
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: repack-${{ inputs.identity }}-windows-nsis-x64
+          path: inputs
+      - run: npm ci --prefix desktop
+      - name: Exercise both Windows configurations and portable executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($label in 'alpha','beta') {
+            python scripts/repack.py windows-nsis-x64 --source inputs --config "desktop/src-tauri/installation/$label.json" --out $label
+            if ($LASTEXITCODE) { throw 'Repack failed' }
+            $hash = (Get-Content "$label/repack.json" -Raw | ConvertFrom-Json).configuration
+            Expand-Archive -Path "$label/*.zip" -DestinationPath "$label/portable"
+            if (!(Test-Path "$label/portable/resources/portable")) { throw 'Missing portable marker' }
+            $exe = "$label/portable/proctoring-desktop.exe"
+            if ((Start-Process $exe "--check-installation=$hash" -Wait -PassThru).ExitCode) { throw 'Portable startup failed' }
+            $installer = (Get-ChildItem "$label/*.exe").FullName
+            $dir = "$env:RUNNER_TEMP\installed-$label"
+            if ((Start-Process $installer "/S /D=$dir" -Wait -PassThru).ExitCode) { throw 'Install failed' }
+            if ((Start-Process "$dir/proctoring-desktop.exe" "--check-installation=$hash" -Wait -PassThru).ExitCode) { throw 'Installed startup failed' }
+            if ((Start-Process "$dir/uninstall.exe" '/S' -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
+          }

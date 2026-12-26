@@ -441,6 +441,7 @@ enum WorkerCommand {
 }
 
 struct ActiveCapture {
+    _monitor: crate::analysis_budget::Monitor,
     session_id: Uuid,
     recording_id: String,
     source_ids: Vec<String>,
@@ -512,8 +513,9 @@ impl MacGazeAnalysisWorker {
             .spawn(move || {
                 let mut analyzer = GazeAnalyzer::new(source_id.clone())
                     .expect("selected camera source identifier is bounded");
-                let backend = MediaPipeGazeBackend::discover_from_env();
+                let mut loaded = None;
                 while !worker_stop.load(Ordering::Acquire) {
+                    if !crate::analysis_budget::camera() { loaded = None; }
                     let input = match receiver.recv_timeout(Duration::from_millis(100)) {
                         Ok(input) => input,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -522,6 +524,9 @@ impl MacGazeAnalysisWorker {
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
+                    if !crate::analysis_budget::camera() { continue; }
+                    let backend = &*loaded.get_or_insert_with(MediaPipeGazeBackend::discover_from_env);
+                    if !crate::analysis_budget::camera() { continue; }
                     let sample_timestamp_nanoseconds = match &input {
                         MacGazeInput::Frame(frame) => frame.timestamp_nanoseconds,
                         MacGazeInput::Unavailable { timestamp_ns, .. } => *timestamp_ns,
@@ -861,25 +866,62 @@ pub async fn mac_capture_start(
         expected_policy.as_ref(),
     )
     .await?;
+    let mut source_ids = source_ids;
+    let rules = live_settings.policy.device_policy;
+    let mut skipped = Vec::new();
     if capture_all == Some(true) {
         let inventory = mac_capture_devices().await?;
-        let expected = inventory
+        let displays = inventory
             .iter()
-            .filter(|source| source.id != "systemAudio:auto")
-            .map(|source| source.id.as_str())
+            .filter(|d| d.id.starts_with("display:"))
+            .map(|d| &d.id)
             .collect::<std::collections::HashSet<_>>();
-        let requested = source_ids
-            .iter()
-            .map(String::as_str)
-            .filter(|id| *id != "systemAudio:auto")
-            .collect::<std::collections::HashSet<_>>();
-        if expected != requested {
+        if displays
+            != source_ids
+                .iter()
+                .filter(|id| id.starts_with("display:"))
+                .collect()
+        {
             return Err(ParticipantError::new(
                 FailureReason::DevicesChanged,
-                "The available recording devices changed. Refresh devices and try again.",
+                "The displays changed. Refresh devices and try again.",
             ));
         }
+        for (kind, prefix, required) in [
+            ("camera", "camera:", rules.require_camera),
+            ("microphone", "microphone:", rules.require_microphone),
+        ] {
+            let available = inventory
+                .iter()
+                .filter(|d| !d.unavailable)
+                .filter_map(|d| d.id.strip_prefix(prefix))
+                .collect::<std::collections::HashSet<_>>();
+            skipped.extend(crate::live_policy::reconcile_inputs(
+                kind,
+                source_ids.iter().filter_map(|id| id.strip_prefix(prefix)),
+                available.iter().copied(),
+                required,
+                rules.strict,
+            )?);
+            source_ids.retain(|id| {
+                id.strip_prefix(prefix)
+                    .is_none_or(|id| available.contains(id))
+            });
+        }
     }
+    let count = |prefix: &str| {
+        source_ids
+            .iter()
+            .filter(|id| id.starts_with(prefix) && id.len() > prefix.len())
+            .count()
+    };
+    rules.check(
+        count("display:"),
+        count("camera:"),
+        count("microphone:"),
+        !skipped.is_empty(),
+    )?;
+    crate::live_policy::report_skipped(&state.journal, session_uuid, &skipped)?;
     let (process_risk_policy, process_risk_unavailable_reason) =
         match crate::auth::cached_session_process_risk_policy(session_uuid) {
             Ok(Some(policy)) => (Some(policy), None),
@@ -1804,7 +1846,9 @@ fn start_capture(
         );
         return Err(message);
     }
-    if let Err(error) = engine.set_gaze_analysis_enabled(true, 5_000) {
+    if let Err(error) = engine
+        .set_gaze_analysis_enabled(source_ids.iter().any(|id| id.starts_with("camera:")), 5_000)
+    {
         let message = format!("could not enable bounded macOS gaze sampling: {error}");
         let _ = engine.stop();
         set_failure(status, message.clone());
@@ -1819,7 +1863,7 @@ fn start_capture(
         .iter()
         .find(|source| source.starts_with("camera:"))
         .cloned()
-        .ok_or_else(|| "macOS recording did not select a camera source".to_owned())?;
+        .unwrap_or_default();
     let selected_display_id = source_ids
         .iter()
         .find(|source| source.starts_with("display:"))
@@ -1862,15 +1906,24 @@ fn start_capture(
             "Complete gaze calibration to enable screen coordinates.".into()
         });
     }
-    let gaze_analysis = MacGazeAnalysisWorker::start(
+    let monitor = crate::analysis_budget::Monitor::start(
         session_id,
-        camera_source_id.clone(),
-        origin_nanoseconds,
         Arc::clone(journal),
-        Arc::clone(gaze_calibration),
+        (MacCaptureEngine::host_time_nanoseconds().saturating_sub(origin_nanoseconds) / 1_000_000)
+            as i64,
     );
+    let gaze_analysis = (!camera_source_id.is_empty()).then(|| {
+        MacGazeAnalysisWorker::start(
+            session_id,
+            camera_source_id.clone(),
+            origin_nanoseconds,
+            Arc::clone(journal),
+            Arc::clone(gaze_calibration),
+        )
+    });
     let ocr_analysis = MacOcrSampler::start(session_id, origin_nanoseconds, Arc::clone(journal));
     *active = Some(ActiveCapture {
+        _monitor: monitor,
         session_id,
         recording_id: recording_id.clone(),
         source_ids: source_ids.to_vec(),
@@ -1884,7 +1937,7 @@ fn start_capture(
         live_audio_tap: None,
         live_camera_tap: None,
         live_system_audio_tap: None,
-        gaze_analysis: Some(gaze_analysis),
+        gaze_analysis,
         ocr_analysis: Some(ocr_analysis),
         gaze_frame_interval_ms: 5_000,
         next_gaze_sample_at: Instant::now() + Duration::from_secs(5),
@@ -2220,6 +2273,9 @@ fn poll_live_system_audio_tap(capture: &mut ActiveCapture) {
 }
 
 fn poll_ocr_frame_tap(capture: &mut ActiveCapture) {
+    if !crate::analysis_budget::screen() {
+        return;
+    }
     let Some(ocr) = capture.ocr_analysis.as_mut() else {
         return;
     };

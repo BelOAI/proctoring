@@ -1,5 +1,10 @@
 //! Versioned wire types shared by the server and client toolkit.
+mod device_policy;
 pub mod fmp4;
+pub use device_policy::DevicePolicy;
+pub mod ocr;
+pub mod recovery;
+pub use recovery::RecoveryPolicy;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -193,6 +198,10 @@ pub struct SessionCapabilities {
     pub process_risk_policy: Option<ProcessRiskPolicySpec>,
     /// Host-issued requirements and allowlist for live publication.
     pub live_media_policy: LiveMediaPolicy,
+    #[serde(default, skip_serializing_if = "DevicePolicy::is_default")]
+    pub device_policy: DevicePolicy,
+    #[serde(default, skip_serializing_if = "RecoveryPolicy::disabled")]
+    pub recovery_policy: RecoveryPolicy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

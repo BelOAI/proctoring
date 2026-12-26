@@ -10,9 +10,25 @@ follow [First session](../start/first-session.md).
 
 Ask your organizer for the Proctoring app configured for their deployment.
 Public evaluation packages may have no issuer or API configuration and cannot
-start a session until an organizer [builds a configured client](build-desktop.md). The app uses
-your default browser for sign-in and returns through the `proctoring://` link
-handler. Install and launch it in the same user account that will sign in.
+start a session until an organizer [builds a configured client](build-desktop.md). Installed clients use
+your default browser for sign-in and return through the `proctoring://` link
+handler. Install and launch the app in the same user account that will sign in.
+
+### Portable candidates
+
+Extract the Windows ZIP with its `resources/portable` marker beside the
+executable. Windows needs the WebView2 runtime. On Linux, use the supplied
+launcher or run the AppImage. Portable sign-in uses a temporary listener on
+`127.0.0.1` and skips protocol registration. Configure the native OIDC client
+for a loopback redirect at `http://127.0.0.1:{port}/oauth/callback` with a
+dynamic port. The authorization request and token exchange use the same port.
+If the client exits during browser sign-in, start a new sign-in attempt.
+
+Keep the same OS account and credential store until submission finishes.
+The portable package keeps the journal and unconfirmed media in the user's
+app data. Moving the executable alone does not move evidence. Portable
+clients disable the installer update flow. Replace the package after the
+session and verify the organizer's checksum before launching it.
 
 The desktop app currently targets Windows 10/11 x64, macOS 13 or later on Intel
 or Apple Silicon, and Linux x64 with glibc 2.35 or later on X11 or Wayland.

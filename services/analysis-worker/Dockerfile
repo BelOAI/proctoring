@@ -14,7 +14,7 @@ RUN cargo build --locked --release -p proctoring-analysis-worker
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libavcodec59 libavformat59 libavutil57 libswresample4 libswscale6 \
+    libavcodec59 libavformat59 libavutil57 libswresample4 libswscale6 libtesseract5 tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 proctoring
 COPY --from=build /src/target/release/proctoring-analysis-worker /usr/local/bin/proctoring-analysis-worker

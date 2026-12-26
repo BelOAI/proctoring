@@ -281,7 +281,7 @@ pub async fn complete_session_work(
                     "A completed session receipt is required before removing local files.",
                 ));
             }
-            let api_base = option_env!("PROCTORING_API_BASE")
+            let api_base = crate::installation::api_base()
                 .ok_or_else(|| "No proctoring API is configured.".to_owned())?
                 .to_owned();
             ensure_upload_window(&journal, session_id)?;
@@ -327,7 +327,7 @@ pub async fn complete_session_work(
 /// Run two separate media workers. A slow PUT holds only its own slot;
 /// the other worker can claim another object and commit its receipt promptly.
 pub fn start_background_sync(app: AppHandle) {
-    let Some(api_base) = option_env!("PROCTORING_API_BASE") else {
+    let Some(api_base) = crate::installation::api_base() else {
         return;
     };
     let admission_app = app.clone();
@@ -553,6 +553,10 @@ async fn resume_pending_admission(app: &AppHandle) {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingAuthorization {
+    #[serde(default)]
+    exchange_started: bool,
+    #[serde(default)]
+    loopback_port: Option<u16>,
     state: String,
     code_verifier: String,
     code: Option<String>,
@@ -573,6 +577,15 @@ struct PendingAuthorization {
     entitlement_id: Option<String>,
     idempotency_key: Uuid,
     created_at: i64,
+}
+
+impl PendingAuthorization {
+    fn redirect_uri(&self) -> String {
+        self.loopback_port.map_or_else(
+            || REDIRECT_URI.to_owned(),
+            |port| format!("http://127.0.0.1:{port}/oauth/callback"),
+        )
+    }
 }
 
 impl Drop for PendingAuthorization {
@@ -887,7 +900,7 @@ pub async fn sync_session(
 ) -> Result<SessionSyncReport, ParticipantError> {
     let session_id =
         Uuid::parse_str(&session_id).map_err(|_| "Session identifier is invalid.".to_owned())?;
-    let api_base = option_env!("PROCTORING_API_BASE")
+    let api_base = crate::installation::api_base()
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
         .to_owned();
     let state = app.state::<DesktopState>();
@@ -924,14 +937,20 @@ pub async fn sync_session(
 
 fn interactive_upload_config(api_base: String) -> UploadConfig {
     let mut config = UploadConfig::new(api_base);
-    match env::var("PROCTORING_UPLOAD_TRANSPORT").as_deref() {
-        Ok("direct") | Err(_) => {}
-        Ok("api_relay") => {
-            let relay_base = env::var("PROCTORING_UPLOAD_RELAY_BASE")
-                .expect("PROCTORING_UPLOAD_RELAY_BASE is required for API relay uploads");
-            config.use_api_relay(relay_base);
+    #[cfg(target_os = "linux")]
+    if crate::installation::get().is_some_and(|c| c.managed_linux) {
+        config.managed_socket = Some("/run/proctoring-transfer/transfer.sock".into());
+    }
+    if crate::installation::get().is_none() {
+        match env::var("PROCTORING_UPLOAD_TRANSPORT").as_deref() {
+            Ok("direct") | Err(_) => {}
+            Ok("api_relay") => {
+                let relay_base = env::var("PROCTORING_UPLOAD_RELAY_BASE")
+                    .expect("PROCTORING_UPLOAD_RELAY_BASE is required for API relay uploads");
+                config.use_api_relay(relay_base);
+            }
+            Ok(_) => panic!("PROCTORING_UPLOAD_TRANSPORT must be direct or api_relay"),
         }
-        Ok(_) => panic!("PROCTORING_UPLOAD_TRANSPORT must be direct or api_relay"),
     }
     config.operation_timeout = Duration::from_secs(45);
     config.request_timeout = Duration::from_secs(15);
@@ -961,7 +980,7 @@ pub(crate) async fn session_capabilities_result(
         message,
         unavailable: false,
     };
-    let api_base = option_env!("PROCTORING_API_BASE")
+    let api_base = crate::installation::api_base()
         .ok_or_else(|| rejected("No proctoring API is configured.".into()))?;
     let credential = read_session_credential(session_id).map_err(rejected)?;
     let client = Client::builder()
@@ -1178,13 +1197,13 @@ async fn begin_authorization_inner(
     requested_entitlement: Option<String>,
     attempt: Uuid,
 ) -> Result<(), String> {
-    let issuer = option_env!("PROCTORING_OIDC_ISSUER")
+    let issuer = crate::installation::issuer()
         .ok_or_else(|| "This branded build has no OIDC issuer configured.".to_owned())?
         .to_owned();
-    let client_id = option_env!("PROCTORING_OIDC_CLIENT_ID")
+    let client_id = crate::installation::client_id()
         .ok_or_else(|| "This branded build has no OIDC client ID configured.".to_owned())?
         .to_owned();
-    let api_base = option_env!("PROCTORING_API_BASE")
+    let api_base = crate::installation::api_base()
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?
         .to_owned();
     if client_id.trim().is_empty() || client_id.len() > 256 {
@@ -1201,10 +1220,12 @@ async fn begin_authorization_inner(
     {
         return Err("The toolkit API URL must be a trusted HTTPS /v1 endpoint.".into());
     }
-    let issuer = issuer_url.as_str().trim_end_matches('/').to_owned();
     let api_base = api_url.as_str().trim_end_matches('/').to_owned();
     let client = http_client()?;
-    let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+    let discovery_url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
     let response = client
         .get(discovery_url)
         .send()
@@ -1217,10 +1238,19 @@ async fn begin_authorization_inner(
         .json()
         .await
         .map_err(|_| "OIDC provider metadata is invalid.".to_owned())?;
-    let metadata_issuer = checked_https_url(&metadata.issuer, true)?;
-    let authorization_endpoint = checked_https_url(&metadata.authorization_endpoint, true)?;
-    let _token_endpoint = checked_https_url(&metadata.token_endpoint, true)?;
-    if metadata_issuer.as_str().trim_end_matches('/') != issuer {
+    checked_https_url(
+        &metadata.issuer,
+        cfg!(feature = "ci-installed-qualification"),
+    )?;
+    let authorization_endpoint = checked_https_url(
+        &metadata.authorization_endpoint,
+        cfg!(feature = "ci-installed-qualification"),
+    )?;
+    let _token_endpoint = checked_https_url(
+        &metadata.token_endpoint,
+        cfg!(feature = "ci-installed-qualification"),
+    )?;
+    if metadata.issuer != issuer {
         return Err("OIDC provider issuer did not match configuration.".into());
     }
 
@@ -1242,7 +1272,12 @@ async fn begin_authorization_inner(
         pending.requested_entitlement == requested_entitlement
             && pending.previous_collection.is_none()
     });
+    let callback = crate::portable::enabled()
+        .then(crate::portable::Callback::bind)
+        .transpose()?;
     let pending = PendingAuthorization {
+        exchange_started: false,
+        loopback_port: callback.as_ref().map(crate::portable::Callback::port),
         state: state.clone(),
         code_verifier,
         code: None,
@@ -1262,22 +1297,64 @@ async fn begin_authorization_inner(
     };
     write_pending(&pending)?;
 
+    if authorization_endpoint.query_pairs().any(|(k, _)| {
+        matches!(
+            k.as_ref(),
+            "client_id"
+                | "redirect_uri"
+                | "response_type"
+                | "state"
+                | "code_challenge"
+                | "code_challenge_method"
+                | "audience"
+                | "scope"
+        )
+    }) {
+        return Err("Ambiguous discovery endpoint.".into());
+    }
     let mut authorization_url = authorization_endpoint;
     authorization_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", REDIRECT_URI)
+        .append_pair("redirect_uri", &pending.redirect_uri())
         .append_pair("scope", "openid")
         .append_pair("state", &state)
         .append_pair("code_challenge", &code_challenge)
         .append_pair("code_challenge_method", "S256");
-    if let Some(audience) =
-        option_env!("PROCTORING_OIDC_AUDIENCE").filter(|value| !value.is_empty())
-    {
+    if let Some(audience) = crate::installation::audience().filter(|value| !value.is_empty()) {
         authorization_url
             .query_pairs_mut()
             .append_pair("audience", audience);
+    }
+    if let Some(callback) = callback {
+        let handle = app.clone();
+        let redirect = pending.redirect_uri();
+        let expected = Zeroizing::new(state);
+        std::thread::Builder::new()
+            .name("portable-oidc".into())
+            .spawn(move || {
+                let current = || {
+                    handle
+                        .state::<AuthorizationState>()
+                        .0
+                        .lock()
+                        .is_ok_and(|flow| flow.attempt == Some(attempt))
+                };
+                let accept = |link: &str| {
+                    parse_return(link, &redirect).is_ok_and(|(state, _, _)| {
+                        constant_time_equal(state.as_bytes(), expected.as_bytes())
+                    })
+                };
+                if let Some(link) = callback.receive(
+                    Duration::from_secs(AUTHORIZATION_TTL_SECS as u64),
+                    current,
+                    accept,
+                ) {
+                    handle_deep_link(handle, link);
+                }
+            })
+            .map_err(|_| "Could not start the browser callback listener.".to_owned())?;
     }
     open_authorization_url(app, &authorization_url)?;
     flow.browser_url = Some(authorization_url);
@@ -1435,10 +1512,15 @@ struct CallbackPayload {
 }
 
 fn validate_callback(link: &str) -> Result<CallbackPayload, String> {
-    let (returned_state, code, provider_error) = callback_parameters(link)?;
-    let code = code.unwrap_or_else(|| Zeroizing::new(String::new()));
     let pending = read_pending()?
         .ok_or_else(|| "No sign-in request is waiting for a callback.".to_owned())?;
+    let (returned_state, code, provider_error) = parse_return(link, &pending.redirect_uri())?;
+    let url = Url::parse(link).map_err(|_| "Invalid callback.")?;
+    let mut issuers = url.query_pairs().filter(|(k, _)| k == "iss");
+    if issuers.next().is_some_and(|(_, v)| v != pending.issuer) || issuers.next().is_some() {
+        return Err("Unexpected callback issuer.".into());
+    }
+    let code = code.unwrap_or_else(|| Zeroizing::new(String::new()));
     if !constant_time_equal(returned_state.as_bytes(), pending.state.as_bytes()) {
         return Err("Authorization callback state did not match.".into());
     }
@@ -1449,17 +1531,19 @@ fn validate_callback(link: &str) -> Result<CallbackPayload, String> {
     })
 }
 
+#[cfg(test)]
 fn callback_parameters(link: &str) -> Result<(String, Option<Zeroizing<String>>, bool), String> {
-    let callback = Url::parse(link).map_err(|_| "Authorization callback is invalid.".to_owned())?;
-    if callback.scheme() != "proctoring"
-        || callback.host_str() != Some("oauth")
-        || callback.path() != "/callback"
-        || callback.username() != ""
-        || callback.password().is_some()
-        || callback.fragment().is_some()
-    {
+    parse_return(link, REDIRECT_URI)
+}
+
+fn parse_return(
+    link: &str,
+    redirect: &str,
+) -> Result<(String, Option<Zeroizing<String>>, bool), String> {
+    if link.split_once('?').map(|(base, _)| base) != Some(redirect) || link.contains('#') {
         return Err("Authorization callback is not for this application.".into());
     }
+    let callback = Url::parse(link).map_err(|_| "Authorization callback is invalid.".to_owned())?;
     let mut code = None;
     let mut returned_state = None;
     let mut has_error = false;
@@ -1467,14 +1551,17 @@ fn callback_parameters(link: &str) -> Result<(String, Option<Zeroizing<String>>,
         match key.as_ref() {
             "code" if code.is_none() => code = Some(Zeroizing::new(value.into_owned())),
             "state" if returned_state.is_none() => returned_state = Some(value.into_owned()),
-            "error" => has_error = true,
-            "code" | "state" => return Err("Authorization callback is invalid.".into()),
+            "error" if !has_error => has_error = true,
+            "code" | "state" | "error" => return Err("Authorization callback is invalid.".into()),
             _ => {}
         }
     }
     let returned_state =
         returned_state.ok_or_else(|| "Authorization callback did not include state.".to_owned())?;
     if has_error {
+        if code.is_some() {
+            return Err("Conflicting authorization response.".into());
+        }
         return Ok((returned_state, None, true));
     }
     let code = code
@@ -1509,6 +1596,12 @@ async fn finish_authorization_inner(
                 "Browser sign-in expired. Start a new authorization request.",
             ));
         }
+        if pending.exchange_started {
+            return Err("Sign-in code was already submitted. Start sign-in again.".into());
+        }
+        // An interrupted exchange has an unknown outcome. Never replay its code.
+        pending.exchange_started = true;
+        write_pending(&pending)?;
         let token = exchange_code(&pending, code).await?;
         if !access_token_is_current(token.as_str(), unix_time()?) {
             return Err(AuthorizationFailure::expired(
@@ -1576,7 +1669,10 @@ async fn exchange_code(
     code: &str,
 ) -> Result<Zeroizing<String>, String> {
     let client = http_client()?;
-    let discovery_url = format!("{}/.well-known/openid-configuration", pending.issuer);
+    let discovery_url = format!(
+        "{}/.well-known/openid-configuration",
+        pending.issuer.trim_end_matches('/')
+    );
     let response = client
         .get(discovery_url)
         .send()
@@ -1589,9 +1685,15 @@ async fn exchange_code(
         .json()
         .await
         .map_err(|_| "OIDC provider metadata is invalid.".to_owned())?;
-    let metadata_issuer = checked_https_url(&metadata.issuer, true)?;
-    let token_endpoint = checked_https_url(&metadata.token_endpoint, true)?;
-    if metadata_issuer.as_str().trim_end_matches('/') != pending.issuer {
+    checked_https_url(
+        &metadata.issuer,
+        cfg!(feature = "ci-installed-qualification"),
+    )?;
+    let token_endpoint = checked_https_url(
+        &metadata.token_endpoint,
+        cfg!(feature = "ci-installed-qualification"),
+    )?;
+    if metadata.issuer != pending.issuer {
         return Err("OIDC provider issuer did not match configuration.".into());
     }
     let response = client
@@ -1600,7 +1702,7 @@ async fn exchange_code(
             ("grant_type", "authorization_code"),
             ("client_id", pending.client_id.as_str()),
             ("code", code),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", pending.redirect_uri().as_str()),
             ("code_verifier", pending.code_verifier.as_str()),
         ])
         .send()
@@ -1677,6 +1779,15 @@ async fn request_admission(
     })
 }
 
+fn matches_identity(claims: &serde_json::Value, issuer: &str, audience: &str) -> bool {
+    claims["iss"].as_str() == Some(issuer)
+        && (claims["aud"].as_str() == Some(audience)
+            || claims["aud"].as_array().is_some_and(|list| {
+                list.iter().all(|x| x.is_string())
+                    && list.iter().any(|x| x.as_str() == Some(audience))
+            }))
+}
+
 fn participant_entitlement(
     access_token: &str,
     requested: Option<&str>,
@@ -1694,7 +1805,12 @@ fn participant_entitlement(
     );
     let claims: serde_json::Value = serde_json::from_slice(payload.as_slice())
         .map_err(|_| "Identity provider returned an invalid access token.".to_owned())?;
-    let claim_path = option_env!("OIDC_PROCTORING_CLAIM_PATH").unwrap_or("ext.proctoring");
+    if let Some(c) = crate::installation::get() {
+        if !matches_identity(&claims, &c.issuer, &c.audience) {
+            return Err("Unexpected access token issuer or audience.".into());
+        }
+    }
+    let claim_path = crate::installation::claim_path().unwrap_or("ext.proctoring");
     let grants = claim_path
         .split('.')
         .try_fold(&claims, |value, key| value.get(key))
@@ -1739,7 +1855,8 @@ fn participant_entitlement(
 }
 
 fn recovery_code(pending: &PendingAuthorization, now: i64) -> Option<Zeroizing<String>> {
-    if pending.access_token.is_some()
+    if pending.exchange_started
+        || pending.access_token.is_some()
         || now.saturating_sub(pending.created_at) > AUTHORIZATION_TTL_SECS
     {
         return None;
@@ -1845,8 +1962,16 @@ fn read_pending() -> Result<Option<PendingAuthorization>, String> {
     read_keyring_entry(PENDING_FLOW_USER)?
         .map(|value| {
             let value = Zeroizing::new(value);
-            serde_json::from_str(value.as_str())
-                .map_err(|_| "Stored browser authorization state is invalid.".to_owned())
+            let record: PendingAuthorization = serde_json::from_str(value.as_str())
+                .map_err(|_| "Stored browser authorization state is invalid.".to_owned())?;
+            if crate::installation::get().is_some_and(|c| {
+                c.issuer != record.issuer
+                    || c.api_base != record.api_base
+                    || c.client_id != record.client_id
+            }) {
+                return Err("Stored authorization belongs to a different installation.".to_owned());
+            }
+            Ok(record)
         })
         .transpose()
 }
@@ -1897,7 +2022,9 @@ fn cache_session_process_risk_policy(
 }
 
 fn credential_entry(username: &str) -> Result<Entry, String> {
-    let service = KEYRING_SERVICE;
+    let scoped =
+        crate::installation::get().map(|c| format!("{}.{}", KEYRING_SERVICE, c.namespace()));
+    let service = scoped.as_deref().unwrap_or(KEYRING_SERVICE);
     #[cfg(feature = "ci-installed-qualification")]
     let demo_service = crate::demo_bench::enabled()
         .then(|| std::env::var("PROCTORING_DEMO_KEYRING_SERVICE").ok())
@@ -2058,6 +2185,13 @@ mod tests {
     }
 
     #[test]
+    fn token_identity_is_exact() {
+        let c = serde_json::json!({"iss":"https://id.test/","aud":["another","a"]});
+        assert!(matches_identity(&c, "https://id.test/", "a"));
+        assert!(!matches_identity(&c, "https://id.test", "a"));
+        assert!(!matches_identity(&c, "https://id.test/", "b"));
+    }
+    #[test]
     fn callback_state_comparison_and_url_validation_are_strict() {
         assert!(constant_time_equal(b"same-state", b"same-state"));
         assert!(!constant_time_equal(b"same-state", b"other-state"));
@@ -2069,6 +2203,12 @@ mod tests {
 
     #[test]
     fn callback_parser_requires_the_exact_protocol_shape_and_unique_parameters() {
+        let target = "http://127.0.0.1:49152/oauth/callback";
+        let link = format!("{target}?code=test&state=xyz");
+        assert!(parse_return(&link, target).is_ok());
+        assert!(parse_return(&link, REDIRECT_URI).is_err());
+        assert!(parse_return(&link, "http://127.0.0.1:49153/oauth/callback").is_err());
+        assert!(parse_return(&format!("{link}&error=denied"), target).is_err());
         let (state, code, provider_error) =
             callback_parameters("proctoring://oauth/callback?code=abc&state=xyz").unwrap();
         assert_eq!(state, "xyz");
@@ -2172,6 +2312,8 @@ mod tests {
     #[test]
     fn pending_flow_round_trips_consumed_code_and_short_lived_token_for_restart() {
         let pending = PendingAuthorization {
+            exchange_started: false,
+            loopback_port: None,
             state: "state".into(),
             code_verifier: "verifier".into(),
             code: Some("ephemeral-code".into()),
@@ -2208,6 +2350,8 @@ mod tests {
     #[test]
     fn recovery_retries_only_a_saved_code_within_the_authorization_window() {
         let mut pending = PendingAuthorization {
+            exchange_started: false,
+            loopback_port: None,
             state: "state".into(),
             code_verifier: "verifier".into(),
             code: Some("one-time-code".into()),
@@ -2229,6 +2373,9 @@ mod tests {
         );
         assert!(recovery_code(&pending, 1_000 + AUTHORIZATION_TTL_SECS + 1).is_none());
 
+        pending.exchange_started = true;
+        assert!(recovery_code(&pending, 1_001).is_none());
+        pending.exchange_started = false;
         pending.access_token = Some("already-exchanged-token".into());
         assert!(recovery_code(&pending, 1_001).is_none());
     }
@@ -2236,6 +2383,8 @@ mod tests {
     #[test]
     fn admission_key_is_stable_for_an_unfinished_operation_but_fresh_for_a_new_one() {
         let prior = PendingAuthorization {
+            exchange_started: false,
+            loopback_port: None,
             state: "old-state".into(),
             code_verifier: "old-verifier".into(),
             code: None,

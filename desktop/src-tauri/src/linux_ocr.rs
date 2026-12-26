@@ -105,6 +105,13 @@ impl LinuxOcrSampler {
     /// Sample at most one frame per source every ten seconds. `try_send` and
     /// the one-item channel ensure overload never back-pressures capture.
     pub fn submit(&mut self, frame: &VideoFrame) {
+        if !crate::analysis_budget::screen() {
+            return;
+        }
+        self.enqueue(frame);
+    }
+
+    fn enqueue(&mut self, frame: &VideoFrame) {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
@@ -241,11 +248,18 @@ fn run_worker(
     dropped_samples: Arc<Mutex<HashMap<String, DroppedSample>>>,
     errors: Arc<Mutex<Vec<String>>>,
 ) {
-    let backend = discover_or_unavailable(&["eng", "rus", "bel"]);
+    let mut backend_cache = None;
     while let Ok(job) = receiver.recv() {
         for error in append_dropped_events(&journal, session_id, &dropped_samples) {
             record_worker_error(&errors, error);
         }
+        if !crate::analysis_budget::screen() {
+            backend_cache = None;
+            slot_occupied.store(false, Ordering::Release);
+            continue;
+        }
+        let backend =
+            &**backend_cache.get_or_insert_with(|| discover_or_unavailable(&["eng", "rus", "bel"]));
         let (output, timeline_offset_ns) = match job {
             OcrJob::Invalid {
                 source_id,
@@ -253,7 +267,7 @@ fn run_worker(
                 captured_at_ms,
                 reason,
             } => (
-                failed_output(&*backend, &source_id, captured_at_ms, reason),
+                failed_output(backend, &source_id, captured_at_ms, reason),
                 timeline_offset_ns,
             ),
             OcrJob::Frame(frame) => (
@@ -276,7 +290,7 @@ fn run_worker(
                             image: &image,
                         }),
                         Err(reason) => {
-                            failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
+                            failed_output(backend, &frame.source_id, frame.captured_at_ms, reason)
                         }
                     },
                 },
@@ -488,12 +502,12 @@ mod tests {
             dropped_samples: Arc::new(Mutex::new(HashMap::new())),
             errors: Arc::new(Mutex::new(Vec::new())),
         };
-        sampler.submit(&frame(1_000_000_000));
+        sampler.enqueue(&frame(1_000_000_000));
         assert!(matches!(receiver.try_recv(), Ok(OcrJob::Frame(_))));
         slot_occupied.store(false, Ordering::Release);
-        sampler.submit(&frame(5_000_000_000));
+        sampler.enqueue(&frame(5_000_000_000));
         assert!(receiver.try_recv().is_err());
-        sampler.submit(&frame(12_000_000_000));
+        sampler.enqueue(&frame(12_000_000_000));
         assert!(matches!(receiver.try_recv(), Ok(OcrJob::Frame(_))));
         assert!(receiver.try_recv().is_err());
     }

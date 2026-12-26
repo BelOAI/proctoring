@@ -1,7 +1,8 @@
 import type { PlaybackObject, ReviewCoverage } from "./index.js";
 
 export type RecordingObject = PlaybackObject & { expires_at?: number | null; size_bytes?: number };
-export type RecordingRun = { id: string; start: number; end: number; objects: RecordingObject[] };
+export type ServerPlaylist = { source_id: string; start_ms: number; end_ms: number; object_ids: string[]; manifest: string };
+export type RecordingRun = { manifest: string; id: string; start: number; end: number; objects: RecordingObject[] };
 export type RecordingTrack = {
   id: string;
   video: boolean;
@@ -10,13 +11,11 @@ export type RecordingTrack = {
   runs: RecordingRun[];
 };
 
-const WINDOW_MS = 300_000;
-const MAX_OBJECTS = 16;
 const validSpan = (value: { started_at_ms: number; ended_at_ms: number }) =>
   Number.isSafeInteger(value.started_at_ms) && value.started_at_ms >= 0 &&
   Number.isSafeInteger(value.ended_at_ms) && value.ended_at_ms > value.started_at_ms;
 
-export function groupRecordingTracks(objects: RecordingObject[], coverage: ReviewCoverage[]): RecordingTrack[] {
+export function groupRecordingTracks(objects: RecordingObject[], coverage: ReviewCoverage[], playlists: ServerPlaylist[]): RecordingTrack[] {
   const tracks = new Map<string, RecordingTrack>();
   const track = (id: string) => {
     const previous = tracks.get(id);
@@ -33,43 +32,33 @@ export function groupRecordingTracks(objects: RecordingObject[], coverage: Revie
     source.objects.push(object);
   }
 
+  const byId = new Map(objects.map(object => [object.object_id, object]));
+  for (const playlist of playlists) {
+    const source = track(playlist.source_id);
+    let offset = playlist.start_ms;
+    if (!playlist.object_ids.length || playlist.object_ids.length > 16 ||
+        !playlist.manifest.startsWith("#EXTM3U\n") || !playlist.manifest.endsWith("#EXT-X-ENDLIST\n")) {
+      throw new Error("Invalid server playlist");
+    }
+    const media = playlist.object_ids.map(id => {
+      const item = byId.get(id);
+      if (!item?.url || !validSpan(item) || item.media_validation_status !== "valid" ||
+          item.source_id !== source.id || item.started_at_ms !== offset) throw new Error("Invalid playlist object");
+      offset = item.ended_at_ms;
+      return item;
+    });
+    if (offset !== playlist.end_ms) throw new Error("Playlist does not match the recording timeline");
+    source.runs.push({ id: playlist.object_ids.join("/"), start: playlist.start_ms, end: offset,
+      manifest: playlist.manifest, objects: media });
+  }
   for (const source of tracks.values()) {
     source.objects.sort((a, b) => a.started_at_ms - b.started_at_ms);
-    let run: RecordingRun | undefined;
-    for (const object of source.objects) {
-      if (!object.url || object.media_validation_status !== "valid") {
-        run = undefined;
-        continue;
-      }
-      const start = object.started_at_ms;
-      const end = object.ended_at_ms;
-      if (run && start < run.end) throw new Error("Recording contains overlapping playback objects");
-      if (!run || start !== run.end || end - run.start > WINDOW_MS || run.objects.length >= MAX_OBJECTS) {
-        run = { id: "", start, end, objects: [] };
-        source.runs.push(run);
-      }
-      run.objects.push(object);
-      run.end = end;
-      run.id = run.objects.map(item => item.object_id).join("/");
+    source.runs.sort((a, b) => a.start - b.start);
+    if (source.runs.some((run, i) => i > 0 && run.start < source.runs[i-1].end)) {
+      throw new Error("Recording contains overlapping playback runs");
     }
   }
   return [...tracks.values()];
-}
-
-const objectUri = (id: string) => `https://recording.invalid/${encodeURIComponent(id)}`;
-
-export function recordingPlaylist(run: RecordingRun) {
-  const durations = run.objects.map(object => (object.ended_at_ms - object.started_at_ms) / 1000);
-  const lines = [
-    "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MEDIA-SEQUENCE:0",
-    `#EXT-X-TARGETDURATION:${Math.ceil(Math.max(...durations))}`,
-  ];
-  for (const [index, object] of run.objects.entries()) {
-    if (index) lines.push("#EXT-X-DISCONTINUITY");
-    const uri = objectUri(object.object_id);
-    lines.push(`#EXT-X-MAP:URI="${uri}"`, `#EXTINF:${durations[index].toFixed(3)},`, uri);
-  }
-  return [...lines, "#EXT-X-ENDLIST", ""].join("\n");
 }
 
 export function signedRecordingUrl(value: string) {

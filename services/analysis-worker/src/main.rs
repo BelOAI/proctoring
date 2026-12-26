@@ -1,4 +1,5 @@
 mod audio_decode;
+mod recovery;
 
 #[cfg(feature = "native-speech-onnx")]
 use proctoring_analysis_runtime::speech_overlap::OnnxSpeechOverlapBackend;
@@ -234,9 +235,21 @@ impl Api {
         })
     }
 
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("/internal/v1/analysis/") {
+            format!(
+                "{}{}",
+                self.root.strip_suffix("/v1").expect("versioned API root"),
+                path
+            )
+        } else {
+            format!("{}{}", self.root, path)
+        }
+    }
+
     fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
         self.check_heartbeat()?;
-        let url = format!("{}{}", self.root, path);
+        let url = self.url(path);
         let token = self
             .token
             .lock()
@@ -251,7 +264,7 @@ impl Api {
         body: &B,
     ) -> Result<T, String> {
         self.check_heartbeat()?;
-        let url = format!("{}{}", self.root, path);
+        let url = self.url(path);
         let token = self
             .token
             .lock()
@@ -290,6 +303,7 @@ impl Api {
 
 #[derive(Serialize)]
 struct QueueIdentity {
+    recovery_v1: bool,
     worker_id: Uuid,
 }
 
@@ -371,6 +385,7 @@ impl QueueClient {
         let response: ClaimResponse = self.post(
             "/jobs/claim",
             &QueueIdentity {
+                recovery_v1: true,
                 worker_id: self.worker_id,
             },
         )?;
@@ -565,7 +580,7 @@ fn run() -> Result<(), String> {
         .token
         .as_ref()
         .ok_or_else(|| "PROCTORING_ANALYSIS_TOKEN is required outside queue mode")?;
-    run_session(&config, session, token, None)
+    run_session(&config, session, token, None, 1)
 }
 
 fn run_queue(config: &Config) -> Result<(), String> {
@@ -582,7 +597,7 @@ fn run_queue(config: &Config) -> Result<(), String> {
         match client.claim() {
             Ok(Some(job)) => {
                 if job.collection_id.is_nil()
-                    || job.profile_version != 1
+                    || !matches!(job.profile_version, 1 | 2)
                     || job.retention_deadline <= now_seconds()
                     || job.lease_expires_at <= now_seconds()
                 {
@@ -596,7 +611,13 @@ fn run_queue(config: &Config) -> Result<(), String> {
                     heartbeat_path: heartbeat_path.clone(),
                     lease_expires_at: Arc::new(AtomicI64::new(job.lease_expires_at)),
                 };
-                let result = run_session(config, job.session_id, &job.task_credential, Some(lease));
+                let result = run_session(
+                    config,
+                    job.session_id,
+                    &job.task_credential,
+                    Some(lease),
+                    job.profile_version,
+                );
                 match result {
                     Ok(()) => {
                         if let Err(error) = client.complete(job.id) {
@@ -688,6 +709,7 @@ fn run_session(
     session: Uuid,
     token: &str,
     lease: Option<QueueLease>,
+    profile: i32,
 ) -> Result<(), String> {
     let store = Store::open(config.state_dir.join(format!("session-{session}.sqlite3")))?;
     if store
@@ -710,6 +732,10 @@ fn run_session(
         return Ok(());
     }
     store.set_retention_deadline(retention.retention_deadline)?;
+    if profile == 2 {
+        audio_decode::initialize()?;
+        recovery::run(&api, config, session, retention.retention_deadline)?;
+    }
     let backend = match WhisperCppBackend::discover() {
         Ok(backend)
             if matches!(
@@ -777,9 +803,12 @@ fn for_each_playback(
             let cursor = after
                 .map(|value| format!("&after_object_id={value}"))
                 .unwrap_or_default();
-            api.get_json(&format!(
-                "/sessions/{session}/playback?limit={PAGE_SIZE}{cursor}"
-            ))
+            let endpoint = if api.heartbeat.is_some() {
+                format!("/internal/v1/analysis/sessions/{session}/audio")
+            } else {
+                format!("/sessions/{session}/playback")
+            };
+            api.get_json(&format!("{endpoint}?limit={PAGE_SIZE}{cursor}"))
         },
         process,
     )

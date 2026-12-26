@@ -156,6 +156,8 @@ components:
             Optional host-owned exact-basename policy. Include only when current
             host policy explicitly authorizes analysis:process-risk; the toolkit
             does not define prohibited applications.
+        recovery_policy: { $ref: '#/components/schemas/RecoveryPolicy' }
+        device_policy: { $ref: '#/components/schemas/DevicePolicy' }
         live_media_policy:
           $ref: '#/components/schemas/LiveMediaPolicy'
           description: >-
@@ -175,6 +177,21 @@ components:
           type: integer
           format: int64
           description: Resolved season retention boundary; must not precede upload_deadline.
+    RecoveryPolicy:
+      type: object
+      additionalProperties: false
+      description: Explicit consent for server recovery of skipped checks on submitted recordings. Both permissions default to false.
+      properties:
+        face_presence: { type: boolean, default: false }
+        screen_ocr: { type: boolean, default: false }
+    DevicePolicy:
+      type: object
+      additionalProperties: false
+      description: Missing settings require both devices and all additional inputs. Displays are always mandatory.
+      properties:
+        require_camera: { type: boolean, default: true }
+        require_microphone: { type: boolean, default: true }
+        strict: { type: boolean, default: true }
     LiveMediaPolicy:
       type: object
       additionalProperties: false

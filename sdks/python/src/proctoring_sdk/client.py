@@ -7,7 +7,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .generated.openapi_models import EvidenceIntegrityVerification
+from .generated.openapi_models import EvidenceIntegrityVerification, RecoveryPage, ReviewWindow
 
 
 def _validate_relay_base(value: str) -> str:
@@ -63,7 +63,20 @@ class LiveMediaConsentReceipt(Contract):
     accepted_at_ms: int = Field(gt=0)
 
 
+class DevicePolicy(Contract):
+    require_camera: bool = Field(default=True, strict=True)
+    require_microphone: bool = Field(default=True, strict=True)
+    strict: bool = Field(default=True, strict=True)
+
+
+class RecoveryPolicy(Contract):
+    face_presence: bool = Field(default=False, strict=True)
+    screen_ocr: bool = Field(default=False, strict=True)
+
+
 class SessionCapabilities(Contract):
+    recovery_policy: RecoveryPolicy = Field(default_factory=RecoveryPolicy)
+    device_policy: DevicePolicy = Field(default_factory=DevicePolicy)
     session_id: str
     media_profile: Literal["fmp4-v1"] | None = None
     allowed_operations: list[str]
@@ -339,7 +352,7 @@ class ReviewTechnicalEvent(Contract):
     kind: Literal[
         "capture.started", "capture.stopped", "capture.interrupted", "capture.deadline_reached",
         "capture.source_started", "capture.source_state", "capture.source_failure",
-        "capture.source_unavailable", "capture.coverage_gap", "analysis.input_activity",
+        "capture.source_unavailable", "capture.coverage_gap", "analysis.capacity", "analysis.input_activity",
         "analysis.process_risk", "analysis.audio_level", "analysis.ocr_overload",
         "analysis.ocr", "analysis.gaze", "analysis.face_presence",
     ]
@@ -489,6 +502,22 @@ class ProctoringClient:
         result = await self._request("GET", f"/sessions/{quote(session_id, safe='')}/analysis/findings"
                                      f"?after_sequence={after_sequence}&limit={limit}", self.host_token)
         return AutomatedFindingPage.model_validate(result)
+
+    async def review_window(self, session_id: str, start_ms: int, end_ms: int,
+                            source_id: str | None = None) -> ReviewWindow:
+        if start_ms < 0 or not 0 < end_ms - start_ms <= 300_000:
+            raise ValueError("invalid review interval")
+        params = {"start_ms": start_ms, "end_ms": end_ms}
+        query = urlencode(params) + ("&" + urlencode({"source_id": source_id}) if source_id else "")
+        data = await self._request("GET", f"/sessions/{quote(session_id, safe='')}/review/window?{query}", self.host_token)
+        return ReviewWindow.model_validate(data)
+
+    async def recovery(self, session_id: str, start_ms: int, end_ms: int, after_id: int = 0) -> RecoveryPage:
+        if after_id < 0 or start_ms < 0 or not 0 < end_ms - start_ms <= 3_600_000:
+            raise ValueError("invalid recovery interval or cursor")
+        query = urlencode({"start_ms": start_ms, "end_ms": end_ms, "after_id": after_id})
+        data = await self._request("GET", f"/sessions/{quote(session_id, safe='')}/analysis/recovery?{query}", self.host_token)
+        return RecoveryPage.model_validate(data)
 
     async def technical_events(self, session_id: str, after_sequence: int = 0,
                                limit: int = 100) -> ReviewTechnicalEventPage:

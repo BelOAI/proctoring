@@ -346,6 +346,9 @@ pub enum UploadTransport {
 
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
+    /// Set only by the managed Linux package. No direct network fallback.
+    #[cfg(unix)]
+    pub managed_socket: Option<std::path::PathBuf>,
     /// API root, for example `https://proctoring.example/v1`.
     pub api_base: String,
     /// API relay remains unused unless this is explicitly selected.
@@ -365,6 +368,8 @@ pub struct UploadConfig {
 impl UploadConfig {
     pub fn new(api_base: impl Into<String>) -> Self {
         Self {
+            #[cfg(unix)]
+            managed_socket: None,
             api_base: api_base.into(),
             transport: UploadTransport::Direct,
             relay_base_url: None,
@@ -618,6 +623,24 @@ fn transfer_claimed(
         .progress
         .as_ref()
         .map(|progress| progress.start(segment));
+    #[cfg(unix)]
+    let result = if let Some(socket) = config.managed_socket.as_deref() {
+        let deadline = lock_journal(journal)?
+            .session_sync_state(segment.session_id)?
+            .ok_or(UploadError::PendingEvidence)?
+            .1;
+        match managed::handoff(socket, segment, credential, deadline) {
+            Ok(Some(receipt)) => Ok(receipt),
+            Ok(None) => {
+                lock_journal(journal)?.defer_managed(id)?;
+                return Ok((id, Some("Managed upload queued".into()), true));
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        upload_with_retries(segment, credential, config, transfer.as_ref())
+    };
+    #[cfg(not(unix))]
     let result = upload_with_retries(segment, credential, config, transfer.as_ref());
     drop(transfer);
     let result = result.and_then(|receipt| {
@@ -2957,3 +2980,6 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(unix)]
+pub mod managed;

@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Local server and worker integration with Docker PostgreSQL and HTTP fixtures."""
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fmp4_linux_e2e import ROOT, AUDIO_FIXTURE, VIDEO_FIXTURE, request, synthetic
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass  # Signed URLs must never enter test logs.
+
+    def do_PUT(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.objects[urlsplit(self.path).path] = data
+        self.send_response(200)
+        self.end_headers()
+
+    def do_GET(self):
+        key = urlsplit(self.path).path
+        if self.headers.get("Authorization", "").startswith("Bearer "):
+            self.server.leaked = True
+        if key not in self.server.objects:
+            self.send_error(404)
+            return
+        data = self.server.objects[key]
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("x-amz-checksum-sha256", base64.b64encode(hashlib.sha256(data).digest()).decode())
+        self.send_header("ETag", '"fixture"')
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(data)
+
+    do_HEAD = do_GET
+
+
+def stop(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def transfer_restart(stack, tmp, binaries, api, offer, media):
+    root, runtime = tmp/"spool", tmp/"runtime"
+    root.mkdir(mode=0o700)
+    runtime.mkdir(mode=0o750)
+    address = str(runtime/"transfer.sock")
+    command = [binaries/"proctoring-transferd"]
+
+    def start(base):
+        env = dict(STATE_DIRECTORY=str(root), RUNTIME_DIRECTORY=str(runtime),
+                   PROCTORING_API_BASE=base+"/v1", PROCTORING_TRANSFER_QUOTA_BYTES=str(len(media)))
+        daemon = subprocess.Popen(command, env=env)
+        stack.callback(stop, daemon)
+        for _ in range(100):
+            with socket.socket(socket.AF_UNIX) as sock:
+                if not sock.connect_ex(address):
+                    break
+            assert daemon.poll() is None
+            time.sleep(.05)
+        else:
+            raise RuntimeError("handoff socket unavailable")
+        assert subprocess.run(command, env=env, stderr=subprocess.DEVNULL, timeout=3).returncode != 0
+        return daemon
+
+    def send(header, data=None):
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(address)
+            raw = json.dumps(header).encode()
+            sock.sendall(len(raw).to_bytes(4,"big")+raw)
+            with sock.makefile("rb") as f:
+                status = f.read(1)
+                if data is not None:
+                    assert status == bytes([0])
+                    sock.sendall(data)
+                    status = f.read(1)
+                if status == bytes([2]):
+                    return json.loads(f.read(int.from_bytes(f.read(4),"big")))
+                return status
+
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1",0))
+        daemon = start("http://127.0.0.1:"+str(offline.getsockname()[1]))
+        assert send(offer, bytes(len(media))) == bytes([3])
+        assert send(offer, media) == bytes([1])
+        assert send(offer) == bytes([1])
+        assert send(dict(offer, deadline=offer["deadline"]-1)) == bytes([3])
+        assert send(dict(offer, session=str(uuid.uuid4()))) == bytes([3])
+        daemon.kill()
+        daemon.wait()
+    assert len(list(root.glob("*.mp4"))) == 1
+    start(api)
+    for _ in range(100):
+        result = send(offer)
+        if isinstance(result, dict):
+            break
+        assert result == bytes([1])
+        time.sleep(.2)
+    else:
+        raise RuntimeError("no verified receipt after service restart")
+    assert send(offer) == result
+    with sqlite3.connect(root/"transfers.sqlite3") as db:
+        assert db.execute("select count(credential) from transfers").fetchone() == (0,)
+    db.close()
+    assert not list(root.glob("*.mp4"))
+    print("PASS service restart, quota, credential isolation and verified receipt")
+    return result
+
+
+def run(stack, tmp):
+    keys = synthetic.create_keypair(tmp, "test")
+    fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    fixture.objects = {"/jwks": keys["jwks"].read_bytes()}
+    fixture.leaked = False
+    threading.Thread(target=fixture.serve_forever, daemon=True).start()
+    stack.callback(fixture.server_close)
+    stack.callback(fixture.shutdown)
+    issuer = f"http://127.0.0.1:{fixture.server_port}"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    api = f"http://127.0.0.1:{port}"
+    password = secrets.token_hex(24)
+    container = subprocess.check_output([
+        "docker", "run", "--rm", "-d", "-p", "127.0.0.1::5432", "--tmpfs",
+        "/var/lib/postgresql/data:rw,size=512m", "-e", "POSTGRES_PASSWORD", "postgres:16-alpine"
+    ], env=dict(os.environ, POSTGRES_PASSWORD=password), text=True).strip()
+    stack.callback(subprocess.run, ["docker", "stop", container], stdout=subprocess.DEVNULL)
+    address = subprocess.check_output(["docker", "port", container, "5432/tcp"], text=True).strip()
+    assert address.startswith("127.0.0.1:")
+    for _ in range(60):
+        if not subprocess.run(["docker", "exec", container, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).returncode:
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("PostgreSQL startup timeout")
+
+    def sql(statement):
+        return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                                        "-U", "postgres", "-c", statement], text=True).strip()
+
+    secret = secrets.token_hex(24)
+    env = dict(os.environ, PORT=str(port), DATABASE_URL=f"postgres://postgres:{password}@{address}/postgres?sslmode=disable",
+               OIDC_ISSUER=issuer, OIDC_AUDIENCE="fixture", OIDC_JWKS_URL=issuer+"/jwks",
+               SESSION_CREDENTIAL_PEPPER=secrets.token_hex(32), ANALYSIS_WORKER_SECRET=secret,
+               LIVEKIT_URL="ws://127.0.0.1:7880", LIVEKIT_API_KEY="test", LIVEKIT_API_SECRET=secrets.token_hex(32),
+               S3_BUCKET="test", S3_ENDPOINT=issuer, S3_ACCESS_KEY_ID="test", S3_SECRET_ACCESS_KEY="fixture",
+               S3_REGION="us-east-1", RUST_LOG="warn", PROCTORING_ANALYSIS_WORKER_MODE="queue",
+               PROCTORING_WORKER_STATE_DIR=str(tmp/"state"), PROCTORING_API_BASE=api,
+               REVIEW_BROWSER_ORIGINS="https://review.example.test", PROCTORING_OCR_RULES="41=synthetic", PROCTORING_RECOVERY_OCR_LANGUAGES="eng")
+    binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
+    server = subprocess.Popen([binaries/"proctoring-server"], env=env)
+    stack.callback(stop, server)
+    for _ in range(120):
+        try:
+            if request(api+"/readyz", "GET")[0] == 200:
+                break
+        except OSError:
+            pass
+        if server.poll() is not None:
+            raise RuntimeError("server exited")
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("server readiness timeout")
+
+    def call(path, token, body=None, codes=(200, 201)):
+        code, data, _ = request(api+path, "GET" if body is None else "POST", token, body)
+        if code not in codes:
+            raise RuntimeError(f"{path} returned {code}")
+        return json.loads(data) if data and code < 400 else None
+
+    now = int(time.time())
+    policy = dict(id="fixture", kind="participant", session_id=None, collection_id=str(uuid.uuid4()),
+                  scopes=["session:create", "session:write", "evidence:write"], capture_policy_version=1,
+                  recording_deadline=now+3600, upload_deadline=now+3600+7*86400, retention_deadline=now+31*86400)
+
+    def sign(entitlement, ttl=3600):
+        return synthetic.jwt_for_session(keys["private_key"], "test", issuer, "fixture",
+                                         entitlement["kind"], entitlement, now+ttl)
+
+    admission = dict(entitlement_id="fixture", idempotency_key=str(uuid.uuid4()))
+    token = sign(dict(policy, recovery_policy={"screen_ocr": True}))
+    admitted = call("/v1/sessions/admit", token, admission)
+    session = admitted["session_id"]
+    credential = admitted["credential"]
+    prefix = "/v1/sessions/"+session
+    assert call("/v1/sessions/admit", token, admission)["session_id"] == session
+    call("/v1/sessions/admit", sign(policy), admission, (409,))
+    reviewer = sign(dict(policy, kind="reviewer", session_id=session, scopes=["review:read"]))
+    assert call(prefix+"/capabilities", credential)["recovery_policy"] == {"screen_ocr": True, "face_presence": False}
+    events = [dict(sequence=i+1, kind="analysis.capacity", occurred_at_ms=ms,
+                   payload=dict(version=1, permittedThrough=level)) for i, (ms, level) in
+              enumerate([(1000, "paused"), (1500, "screen")])]
+    call(prefix+"/events", credential, {"events": events})
+    objects, coverage = [], []
+    screen = Path(os.environ.get("PROCTORING_TEST_VIDEO", VIDEO_FIXTURE))
+    for name, path, kind in [("display:1", screen, "video/mp4"), ("camera:1", VIDEO_FIXTURE, "video/mp4"),
+                             ("microphone:1", AUDIO_FIXTURE, "audio/mp4")]:
+        media = synthetic.read_media_fixture(path, kind)
+        obj = str(uuid.uuid4())
+        interval = dict(source_id=name, started_at_ms=1000, ended_at_ms=2000)
+        registration = dict(interval, object_id=obj, segment_index=0, size_bytes=media["size"], content_type=kind,
+                            media_profile="fmp4-v1", sha256=media["sha256"], content_md5=media["content_md5"])
+        if name.startswith("microphone"):
+            transfer = "transfer." + base64.urlsafe_b64encode(hashlib.sha256(
+                b"proctoring-transfer-v1:" + credential.encode()).digest()).decode().rstrip("=")
+            call(prefix+"/capabilities", transfer, codes=(401,403))
+            call(prefix+"/events", transfer, {"events":events}, (401,403))
+            offer = dict(version=1, session=session, token=transfer,
+                         deadline=policy["upload_deadline"], registration=registration)
+            receipt = transfer_restart(stack, tmp, binaries, api, offer, media["bytes"])
+            assert receipt["sha256"] == media["sha256"] and receipt["object_id"] == obj
+        else:
+            upload = call(prefix+"/evidence", credential, registration)
+            assert upload["upload_url"].startswith(issuer+"/")
+            assert request(upload["upload_url"], "PUT", raw=media["bytes"], headers=upload["required_headers"])[0] == 200
+            receipt = call(prefix+"/evidence/"+obj+"/complete", credential, {"sha256": media["sha256"]})
+        assert receipt["state"] == "verified"
+        objects.append(obj)
+        coverage.append(dict(interval, state="captured"))
+    # Wait for partial review before the manifest. All objects may already
+    # be validated when the storage transaction closes the session.
+    for _ in range(60):
+        if sql("SELECT count(*) FROM evidence_objects WHERE media_validation_status='valid'") == "3":
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("partial validation did not finish")
+    review = api+prefix+"/review/"
+    query = "?source_id=display%3A1&start_ms=1000&end_ms=1500"
+    origin = {"Origin": "https://review.example.test"}
+    preflight = {**origin, "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"}
+    code, _, headers = request(review+"window"+query,"OPTIONS",headers=preflight)
+    assert code == 204 and headers.get("access-control-allow-origin") == origin["Origin"], (code,headers)
+    for denied in [{**preflight,"Origin":"https://other.example.test"},
+                   {**preflight,"Access-Control-Request-Headers":"x-unrelated"}]:
+        assert request(review+"window"+query,"OPTIONS",headers=denied)[0] == 403
+    browser = dict(policy, kind="reviewer", session_id=session, scopes=["review:read"])
+    for invalid in [reviewer,sign(dict(browser,session_id=None),900),sign(dict(browser,session_id=str(uuid.uuid4())),900)]:
+        assert request(review+"window"+query,"GET",invalid,headers=origin)[0] == 403
+    scoped = sign(browser, 900)
+    code, data, _ = request(review+"window"+query,"GET",scoped,headers=origin)
+    assert code == 200, code
+    page=json.loads(data)
+    assert [entry["object_id"] for entry in page["objects"]] == [objects[0]]
+    assert page["playlists"][0]["object_ids"] == [objects[0]]
+    code, playlist, _ = request(review+"playlist.m3u8"+query,"GET",scoped,headers=origin)
+    assert code == 200 and playlist.startswith(b"#EXTM3U") and playlist.endswith(b"#EXT-X-ENDLIST\n")
+    assert scoped.encode() not in playlist
+    import re
+    init_size=int(re.search(rb'BYTERANGE="(\d+)@0"',playlist)[1])
+    size,offset=map(int,re.search(rb'#EXT-X-BYTERANGE:(\d+)@(\d+)',playlist).groups())
+    assert init_size == offset and offset + size == screen.stat().st_size
+    assert screen.read_bytes()[offset+4:offset+8] in (b'moof', b'sidx')
+    assert not call(prefix+"/review/window?start_ms=2000&end_ms=3000", reviewer)["objects"]
+    filters = "?start_ms=1000&end_ms=1500"
+    events = call(prefix+"/analysis/events"+filters, scoped)["items"]
+    assert len(events)==1 and events[0]["details"]["permitted_through"]=="paused"
+    for endpoint in ["analysis/transcripts","analysis/findings","annotations","analysis/events"]:
+        call(prefix+"/"+endpoint+"?start_ms=0", reviewer, codes=(400,))
+        call(prefix+"/"+endpoint+filters, scoped)
+    note = dict(annotation_id=str(uuid.uuid4()), at_ms=1200, text="test note")
+    assert request(api+prefix+"/annotations","POST",scoped,note,headers=origin)[0]==403
+    writer = sign(dict(browser,scopes=["review:read","review:annotate"]),900)
+    assert request(api+prefix+"/annotations","POST",writer,note,headers=origin)[0] == 409
+    assert sql("SELECT count(*) FROM analysis_jobs") == "0"
+    manifest = dict(manifest_id=str(uuid.uuid4()), expected_object_ids=objects, coverage=coverage, final_event_sequence=2)
+    for _ in range(2):
+        assert call(prefix+"/manifest/complete", credential, manifest)["object_count"] == 3
+
+    for _ in range(2):
+        assert request(api+prefix+"/annotations","POST",writer,note,headers=origin)[0] in (200,201)
+    assert len(call(prefix+"/annotations"+filters, scoped)["items"])==1
+    assert not call(prefix+"/annotations?start_ms=1201&end_ms=1500", scoped)["items"]
+    internal = "/internal/v1/analysis"
+    worker_id = {"worker_id": str(uuid.uuid4())}
+    for _ in range(60):
+        if sql("SELECT media_validation_status FROM sessions") == "complete":
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("validation incomplete")
+    assert call(internal+"/jobs/claim", secret, worker_id)["job"] is None
+    job = call(internal+"/jobs/claim", secret, dict(worker_id, recovery_v1=True))["job"]
+    assert job["profile_version"] == 2
+    task = job["task_credential"]
+    route = internal+"/sessions/"+session
+    call(route+"/recovery", reviewer, codes=(401,403))
+    call(prefix+"/playback", task, codes=(403,))
+    call(internal+"/sessions/"+str(uuid.uuid4())+"/recovery", task, codes=(403,))
+    assert [i["source_id"] for i in call(route+"/audio", task)["items"]] == ["microphone:1"]
+    window = call(route+"/recovery", task)
+    assert window["media"]["source_id"] == "display:1" and window["end_ms"] == 1500
+    job_path = internal+"/jobs/"+job["id"]
+    call(job_path+"/complete", secret, worker_id, (404,409))
+    call(route+"/recovery/"+str(window["id"]), task, dict(status="ocr", text="private"), (400,))
+    assert call(job_path+"/fail", secret, dict(worker_id, error_code="temporary"))["state"] == "retry"
+    call(route+"/recovery", task, codes=(403,))
+    sql("UPDATE analysis_jobs SET next_attempt_at=now()")
+    worker = subprocess.Popen([binaries/"proctoring-analysis-worker"], env=env)
+    stack.callback(stop, worker)
+    for _ in range(90):
+        state, attempts = sql("SELECT state,attempt_count FROM analysis_jobs").split("|")
+        if state == "complete":
+            break
+        if (state == "retry" and attempts != "1") or state == "dead_letter" or worker.poll() is not None:
+            raise RuntimeError(f"worker failed with job state {state}")
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("worker timeout")
+    timeline = prefix+"/analysis/recovery"
+    rows = call(timeline+"?start_ms=1000&end_ms=1500", reviewer)["items"]
+    assert len(rows) == 1 and rows[0]["origin"] == "server"
+    assert rows[0]["result"]["status"] == "ocr"
+    if "PROCTORING_TEST_VIDEO" in os.environ:
+        assert rows[0]["result"]["rule_ids"] == [41]
+    assert not call(timeline+"?start_ms=1500&end_ms=2000", reviewer)["items"]
+    assert sql("SELECT count(*) FROM analysis_task_credentials") == "0"
+    assert sql("SELECT count(*) FROM session_events WHERE event_type='analysis.capacity'") == "2"
+    assert not fixture.leaked
+    assert not list((tmp/"state"/"tmp").iterdir())
+    assert "private" not in sql("SELECT result FROM analysis_recovery_windows").lower()
+    assert "synthetic" not in sql("SELECT result FROM analysis_recovery_windows").lower()
+    sql("UPDATE sessions SET status='revoked'")
+    assert request(review+"playlist.m3u8"+query,"GET",scoped,headers=origin)[0] in (403,409)
+    print("PASS partial HLS, byte ranges, scoped browser access, preflight, revocation")
+    print("PASS 3 verified objects, 1 scoped recovery, 2 attempts, original gaps retained, no bearer at storage")
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        run(stack, Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))))

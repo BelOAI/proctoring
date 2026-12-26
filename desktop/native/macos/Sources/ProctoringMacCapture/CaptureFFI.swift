@@ -717,8 +717,8 @@ private final class MacCaptureHandle: @unchecked Sendable {
         let completion = OperationCompletion()
         let coordinator = self.coordinator
         liveFrameQueue.selectDisplay(sourceID: "display:\(selection.displayIDs[0])")
-        primaryCameraID = "camera:\(selection.cameraUniqueIDs[0])"
-        primaryMicrophoneID = "microphone:\(selection.microphoneUniqueIDs[0])"
+        primaryCameraID = selection.cameraUniqueIDs.first.map { "camera:\($0)" } ?? ""
+        primaryMicrophoneID = selection.microphoneUniqueIDs.first.map { "microphone:\($0)" } ?? ""
         liveCameraFrameQueue.selectCamera(sourceID: primaryCameraID)
         liveSystemAudioQueue.setEnabled(false)
         Task.detached {
@@ -825,7 +825,7 @@ private final class MacCaptureHandle: @unchecked Sendable {
     }
 }
 
-private struct CaptureSelection {
+struct CaptureSelection {
     let displayIDs: [UInt32]
     let cameraUniqueIDs: [String]
     let microphoneUniqueIDs: [String]
@@ -852,8 +852,9 @@ private struct CaptureSelection {
             }
         }
         guard !displays.isEmpty else { throw CaptureFFIError.selection("at least one display source is required") }
-        guard !cameras.isEmpty else { throw CaptureFFIError.selection("at least one camera is required") }
-        guard !microphones.isEmpty else { throw CaptureFFIError.selection("at least one microphone is required") }
+        guard !cameras.contains(""), !microphones.contains("") else {
+            throw CaptureFFIError.selection("empty device identifier")
+        }
         displayIDs = displays.sorted()
         cameraUniqueIDs = cameras
         microphoneUniqueIDs = microphones
@@ -946,10 +947,10 @@ public func proctoring_macos_capture_enumerate(
     Task.detached {
         do {
             let devices = try await CaptureCoordinator.enumerateDevices()
-            let sources = devices.map { device in
-                ["id": device.id, "label": device.label, "kind": device.kind.rawValue]
+            let sources = devices.map { device -> [String: Any] in
+                ["id": device.id, "label": device.label, "kind": device.kind.rawValue, "unavailable": device.unavailable]
             }
-            let includesDisplay = sources.contains { $0["kind"] == "display" }
+            let includesDisplay = devices.contains { $0.kind == .display }
             var completeSources = sources
             if includesDisplay {
                 completeSources.append([

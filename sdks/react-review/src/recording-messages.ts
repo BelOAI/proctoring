@@ -1,5 +1,6 @@
 export type Translate = (key: string, values?: Record<string, string | number>) => string;
 const english: Record<string, string> = {
+  missedCheck: "On-device check missed", serverSample: "Server sample", partialResult: "Partial result", faceCount: "Faces detected {count}",
   recording: "Recording review", sources: "Sources", reports: "Review log", contest: "Contest",
   note: "Add note", noteSaved: "Note saved", noteError: "Could not save note", noteLabel: "Review note",
   save: "Save", cancel: "Cancel", primary: "Make primary", hide: "Hide", show: "Show",

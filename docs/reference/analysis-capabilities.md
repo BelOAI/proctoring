@@ -42,3 +42,20 @@ The native adapter provides refined face landmarks and a separately qualified
 confidence score. The existing calibration uses transient eye features to map
 estimates to the chosen display. Qualify that mapping on each supported device
 and platform before enabling it for real sessions.
+
+## Desktop resource limits
+
+Running every detector is a recommendation. The recorder samples machine
+load and the client process tree on a background thread at roughly 500 ms
+intervals. A sample at 512 MiB resident memory or 10% of total CPU capacity
+pauses optional work. The initial machine pressure thresholds are 90% CPU
+usage and less than 512 MiB of available memory. Missing and stale samples
+also prevent analysis. These thresholds govern local scheduling. Release
+qualification separately measures the four-hour workload and 60-second CPU
+windows.
+
+After 5, 10 and 15 seconds of continuous headroom, lightweight, camera and
+screen tasks respectively become eligible again. An `analysis.capacity`
+event reports the highest eligible stage. This event provides no evidence
+that any model ran or that a frame was analyzed. Check the actual detector
+results. A native call already in progress can finish after a pause.

@@ -49,7 +49,7 @@ export type UploadStatus = {
 export type RecordingPreviewFrame =
   | { kind: "video"; sourceId: string; image: string }
   | { kind: "audio"; sourceId: string; level: number };
-export type CaptureSource = { id: string; label: string; kind: "display" | "camera" | "microphone" | "systemAudio" };
+export type CaptureSource = { unavailable?: boolean; id: string; label: string; kind: "display" | "camera" | "microphone" | "systemAudio" };
 export type MacCaptureStatus = {
   state: string; sessionId: string | null; originNanoseconds: number | null;
   recordingId: string | null; sourceIds: string[];
@@ -67,6 +67,7 @@ export type LinuxCaptureStatus = {
 export type LinuxRecorderStatus = { state: string; recordingId: string | null; muxer: string; sessionId: string | null; finalizedSegments: number; coverageRecords: number; lastError: string | null };
 export type LiveMediaSource = "screen_share" | "camera" | "microphone" | "system_audio";
 export type RecordingPolicy = {
+  devicePolicy?: { require_camera: boolean; require_microphone: boolean; strict: boolean };
   sessionId: string;
   version: number;
   required: boolean;
@@ -162,7 +163,7 @@ export const engine = {
   windowsRecordingStart: (sessionId: string, displayIds: string[], cameraDeviceIds: string[], microphoneDeviceIds: string[], systemAudio: boolean, reviewerLive: boolean, expectedPolicy: RecordingPolicy) =>
     invoke<WindowsRecordingStatus>("windows_recording_start", {
       sessionId, displayIds, cameraDeviceIds, microphoneDeviceIds, systemAudio, captureAll: true, reviewerLive, expectedPolicy,
-      cameraDeviceId: cameraDeviceIds[0], microphone: microphoneDeviceIds.length > 0,
+      cameraDeviceId: cameraDeviceIds[0] ?? "", microphone: microphoneDeviceIds.length > 0,
     }),
   windowsRecordingStop: (recordingId: string) => invoke<WindowsRecordingStatus>("windows_recording_stop", { recordingId }),
   windowsGazeCalibrationStatus: () => invoke<WindowsGazeCalibrationStatus>("windows_gaze_calibration_status"),

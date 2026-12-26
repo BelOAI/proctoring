@@ -59,7 +59,7 @@ class VerifyInstallerInventory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.inventory(root, "release")
-            self.assertEqual(len(verify(root, "release", SHA, RUN)), 7)
+            self.assertEqual(len(verify(root, "release", SHA, RUN)), 8)
             manifest = root / "desktop-release-windows-nsis-x64" / "build.json"
             manifest.write_text(manifest.read_text().replace("ubuntu-24.04", "windows-latest"))
             with self.assertRaisesRegex(ValueError, "mismatched runner"):
@@ -70,7 +70,7 @@ class VerifyInstallerInventory(unittest.TestCase):
             root = Path(temp)
             self.inventory(root, "test")
             artifacts = verify(root, "test", SHA, RUN)
-            self.assertEqual(len(artifacts), 7)
+            self.assertEqual(len(artifacts), 8)
             self.assertEqual(
                 {artifact["artifact"] for artifact in artifacts if "macos-dmg" in artifact["artifact"]},
                 {"desktop-test-macos-dmg-arm64", "desktop-test-macos-dmg-x64"},
@@ -100,7 +100,7 @@ class VerifyInstallerInventory(unittest.TestCase):
                            env={**os.environ, "INSTALLERS_DIR": str(installers),
                                 "RUNNER_TEMP": str(runner), "VERSION": "0.1.5"})
             packages = json.loads((root / "dist/desktop-installers.json").read_text())
-            self.assertEqual(len(packages), 7)
+            self.assertEqual(len(packages), 8)
             for package in packages:
                 expected = "arm64" if package["runner"] == "macos-15" else "x86_64"
                 self.assertEqual(package["architecture"], expected)

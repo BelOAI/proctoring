@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { directFragmentLoader } from "./proctoring-hls-object.js";
-import { recordingPlaylist, type RecordingRun } from "./recording-playlist.js";
+import { signedRecordingUrl, type RecordingRun } from "./recording-playlist.js";
 
 export function RecordingMedia({ run, seekVersion, video, label, muted, position, resolve, register, onReady, onFailure }: {
   run: RecordingRun;
@@ -29,9 +29,15 @@ export function RecordingMedia({ run, seekVersion, video, label, muted, position
     if (!media) return;
     let disposed = false;
     let destroy: (() => void) | undefined;
-    const direct = directFragmentLoader((url, force) =>
-      latest.current.resolve(decodeURIComponent(new URL(url).pathname.slice(1)), Boolean(force)));
-    const playlist = URL.createObjectURL(new Blob([recordingPlaylist(latest.current.run)], {
+    // Keep the signed URL mapping for the lifetime of this manifest. A
+    // later grant refresh resolves the same object by its stable ID.
+    const ids = new Map(latest.current.run.objects.map(item => [signedRecordingUrl(item.url!), item.object_id]));
+    const direct = directFragmentLoader(async (url, force) => {
+      const id = ids.get(signedRecordingUrl(url));
+      if (!id) throw new Error("Unexpected playlist URL");
+      return latest.current.resolve(id, Boolean(force));
+    });
+    const playlist = URL.createObjectURL(new Blob([latest.current.run.manifest], {
       type: "application/vnd.apple.mpegurl",
     }));
     latest.current.onReady(false);

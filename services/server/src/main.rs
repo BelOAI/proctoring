@@ -44,6 +44,8 @@ mod live_view;
 mod media_validation;
 mod metrics;
 mod multipart;
+mod recovery;
+mod review;
 
 use analysis::{
     AnalysisAuthError, AnalysisAuthFuture, AnalysisAuthorizer, AnalysisGrant, AnalysisPrincipal,
@@ -110,13 +112,33 @@ async fn health() -> Json<Health> {
     })
 }
 
-fn runtime_database_pool_options(max_connections: u32) -> PgPoolOptions {
-    PgPoolOptions::new()
+async fn runtime_database_pool(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+    let warm = max_connections.min(20);
+    let pool = PgPoolOptions::new()
         .max_connections(max_connections)
         // Finish connection setup before accepting the first admission burst.
         // Keep the existing ceiling, including deployments configured below 20.
-        .min_connections(max_connections.min(20))
+        .min_connections(warm)
         .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy(url)?;
+    // Hold each lease until the whole batch connects. Sequential SQLx startup
+    // shares a single acquire deadline across all of the handshakes.
+    let acquire = || async {
+        for _ in 0..2 {
+            match pool.acquire().await {
+                Err(sqlx::Error::PoolTimedOut) => continue,
+                result => return result,
+            }
+        }
+        pool.acquire().await
+    };
+    let mut leases = Vec::with_capacity(warm as usize);
+    while leases.len() < warm as usize {
+        let count = (warm as usize - leases.len()).min(4);
+        leases.extend(futures_util::future::try_join_all((0..count).map(|_| acquire())).await?);
+    }
+    drop(leases);
+    Ok(pool)
 }
 
 async fn migrate_database(database_url: &str) -> Result<(), sqlx::Error> {
@@ -327,6 +349,10 @@ struct Entitlement {
     process_risk_policy: Option<ProcessRiskPolicySpec>,
     #[serde(default)]
     live_media_policy: Option<LiveMediaPolicy>,
+    #[serde(default)]
+    device_policy: proctoring_contracts::DevicePolicy,
+    #[serde(default)]
+    recovery_policy: proctoring_contracts::RecoveryPolicy,
     #[serde(deserialize_with = "proctoring_contracts::deserialize_oidc_epoch_seconds")]
     recording_deadline: i64,
     #[serde(deserialize_with = "proctoring_contracts::deserialize_oidc_epoch_seconds")]
@@ -347,6 +373,8 @@ struct PersistedAdmissionBinding {
     scopes: Vec<String>,
     process_risk_policy: Option<serde_json::Value>,
     live_media_policy: LiveMediaPolicy,
+    device_policy: proctoring_contracts::DevicePolicy,
+    recovery_policy: proctoring_contracts::RecoveryPolicy,
 }
 
 fn admission_binding_matches(
@@ -354,6 +382,8 @@ fn admission_binding_matches(
     persisted: &PersistedAdmissionBinding,
 ) -> bool {
     persisted.entitlement_id == entitlement.id
+        && persisted.device_policy == entitlement.device_policy
+        && persisted.recovery_policy == entitlement.recovery_policy
         && persisted.capture_policy_version == entitlement.capture_policy_version as i32
         && persisted.recording_deadline.timestamp() == entitlement.recording_deadline
         && persisted.upload_deadline.timestamp() == entitlement.upload_deadline
@@ -530,6 +560,8 @@ fn configured_proctoring_claim_path() -> Vec<String> {
     segments
 }
 struct WorkerTaskGrant {
+    worker_id: Uuid,
+    attempt: i32,
     job_id: Uuid,
     session_id: Uuid,
     collection_id: Uuid,
@@ -547,17 +579,17 @@ async fn worker_task_grant(
     token: &str,
 ) -> Result<Option<WorkerTaskGrant>, ApiError> {
     let token_hash = hex::encode(Sha256::digest([credential_key, token.as_bytes()].concat()));
-    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i32, i64, i64, i64, i64)>(
+    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i32, i64, i64, i64, i64,Uuid,i32)>(
         "SELECT j.id,s.id,s.collection_id,s.capture_policy_version,
            extract(epoch from s.recording_deadline)::bigint,
            extract(epoch from s.upload_deadline)::bigint,
            extract(epoch from s.retention_deadline)::bigint,
-           extract(epoch from c.expires_at)::bigint
+           floor(extract(epoch from least(c.expires_at,j.lease_expires_at,s.retention_deadline)))::bigint,j.worker_id,j.attempt_count
          FROM analysis_task_credentials c
          JOIN analysis_jobs j ON j.id=c.job_id
          JOIN sessions s ON s.id=j.session_id
          WHERE c.token_hash=$1 AND c.expires_at>now()
-           AND c.worker_id=j.worker_id AND j.state='leased' AND j.lease_expires_at>now()
+           AND j.collection_id=s.collection_id AND s.storage_status='complete' AND c.worker_id=j.worker_id AND j.state='leased' AND j.lease_expires_at>now()
            AND s.status='completed' AND s.retention_deadline>now()",
     )
     .bind(token_hash)
@@ -573,6 +605,8 @@ async fn worker_task_grant(
         upload_deadline: row.5,
         retention_deadline: row.6,
         expires_at: row.7,
+        worker_id: row.8,
+        attempt: row.9,
         subject: format!("system:analysis-worker:{}", row.0),
     }))
 }
@@ -673,6 +707,11 @@ async fn admit(
     )
     .to_vec();
     let credential = URL_SAFE_NO_PAD.encode(&secret);
+    let transfer =
+        Sha256::digest([b"proctoring-transfer-v1:".as_slice(), credential.as_bytes()].concat());
+    let transfer_hash = hex::encode(Sha256::digest(
+        [state.credential_key.as_slice(), &transfer[..]].concat(),
+    ));
     let digest = Sha256::digest([state.credential_key.as_slice(), &secret].concat());
     let process_risk_policy = ent
         .process_risk_policy
@@ -686,8 +725,8 @@ async fn admit(
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "WITH inserted AS ( \
-            INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy,revision) \
-            VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14,1) \
+            INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash,admission_idempotency_key,host_reference,process_risk_policy,live_media_policy,device_policy,recovery_policy,transfer_hash,revision) \
+            VALUES($1,$2,$3,$4,'admitted',$5,$6,to_timestamp($7),to_timestamp($8),to_timestamp($9),$10,$11,$12,$13,$14,$15,$16,$17,1) \
             ON CONFLICT(subject,admission_idempotency_key) DO NOTHING \
             RETURNING id \
         ), outboxed AS ( \
@@ -698,7 +737,7 @@ async fn admit(
         ) \
         SELECT inserted.id FROM inserted JOIN outboxed ON outboxed.aggregate_id=inserted.id",
     )
-        .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+        .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).bind(sqlx::types::Json(ent.device_policy)).bind(sqlx::types::Json(ent.recovery_policy)).bind(transfer_hash).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
     if inserted.is_some()
         && !participant_entitlement_is_admissible(ent, chrono::Utc::now().timestamp())
     {
@@ -708,7 +747,7 @@ async fn admit(
         return Err(forbidden());
     }
     if inserted.is_none() {
-        let prior = sqlx::query_as::<_, (Uuid,String,String,i32,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,String,Option<String>,Uuid,Vec<String>,Option<serde_json::Value>,String,serde_json::Value)>("SELECT id,entitlement_id,credential_hash,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,subject,host_reference,collection_id,scopes,process_risk_policy,status,live_media_policy FROM sessions WHERE subject=$1 AND admission_idempotency_key=$2")
+        let prior = sqlx::query_as::<_, (Uuid,String,String,i32,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,String,Option<String>,Uuid,Vec<String>,Option<serde_json::Value>,String,serde_json::Value,serde_json::Value,serde_json::Value)>("SELECT id,entitlement_id,credential_hash,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,subject,host_reference,collection_id,scopes,process_risk_policy,status,live_media_policy,device_policy,recovery_policy FROM sessions WHERE subject=$1 AND admission_idempotency_key=$2")
             .bind(&claims.sub).bind(body.idempotency_key).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(unavailable)?;
         let now = chrono::Utc::now().timestamp();
         let persisted = PersistedAdmissionBinding {
@@ -722,6 +761,8 @@ async fn admit(
             collection_id: prior.9,
             scopes: prior.10.clone(),
             process_risk_policy: prior.11.clone(),
+            recovery_policy: serde_json::from_value(prior.15.clone()).map_err(|_| unavailable())?,
+            device_policy: serde_json::from_value(prior.14.clone()).map_err(|_| unavailable())?,
             live_media_policy: serde_json::from_value(prior.13.clone())
                 .map_err(|_| unavailable())?,
         };
@@ -780,6 +821,8 @@ fn reviewer_entitlement_is_valid(ent: &Entitlement) -> bool {
         })
         && ent.process_risk_policy.is_none()
         && ent.live_media_policy.is_none()
+        && ent.device_policy.is_default()
+        && ent.recovery_policy.disabled()
 }
 
 fn entitlement_grants_session(
@@ -941,8 +984,8 @@ async fn session_capabilities(
     axum::extract::Query(query): axum::extract::Query<CapabilitiesQuery>,
 ) -> Result<Json<SessionCapabilities>, ApiError> {
     authorize_session(&state, session_id, &headers).await?;
-    let row = sqlx::query_as::<_, (Vec<String>, i32, i64, i64, i64, Option<serde_json::Value>, serde_json::Value)>(
-        "SELECT scopes,capture_policy_version,extract(epoch FROM recording_deadline)::bigint,extract(epoch FROM upload_deadline)::bigint,extract(epoch FROM retention_deadline)::bigint,process_risk_policy,live_media_policy FROM sessions WHERE id=$1 AND status <> 'revoked'",
+    let row = sqlx::query_as::<_, (Vec<String>, i32, i64, i64, i64, Option<serde_json::Value>, serde_json::Value, serde_json::Value, serde_json::Value)>(
+        "SELECT scopes,capture_policy_version,extract(epoch FROM recording_deadline)::bigint,extract(epoch FROM upload_deadline)::bigint,extract(epoch FROM retention_deadline)::bigint,process_risk_policy,live_media_policy,device_policy,recovery_policy FROM sessions WHERE id=$1 AND status <> 'revoked'",
     )
     .bind(session_id)
     .fetch_optional(&state.db)
@@ -968,6 +1011,8 @@ async fn session_capabilities(
         upload_deadline: row.3,
         retention_deadline: row.4,
         process_risk_policy,
+        recovery_policy: serde_json::from_value(row.8).map_err(|_| unavailable())?,
+        device_policy: serde_json::from_value(row.7).map_err(|_| unavailable())?,
         live_media_policy: serde_json::from_value(row.6).map_err(|_| unavailable())?,
     }))
 }
@@ -1139,15 +1184,27 @@ async fn submit_events(
     Json(batch): Json<EventBatch>,
 ) -> Result<Json<EventAck>, ApiError> {
     authorize_session(&state, session_id, &headers).await?;
+    store_events(&state.db, session_id, batch).await
+}
+
+async fn store_events(
+    db: &PgPool,
+    session_id: Uuid,
+    batch: EventBatch,
+) -> Result<Json<EventAck>, ApiError> {
     if batch.events.is_empty() || batch.events.len() > 100 {
         return Err(invalid_request());
     }
-    let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
+    let mut tx = db.begin().await.map_err(|_| unavailable())?;
     let (mut revision, mut last_sequence): (i64, i64) = sqlx::query_as("SELECT revision,last_sequence FROM sessions WHERE id=$1 AND status IN ('admitted','recording','uploading') FOR UPDATE")
         .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(forbidden)?;
     let mut coverage_states = Vec::new();
     let mut outbox_events = Vec::new();
-    for event in batch.events {
+    for mut event in batch.events {
+        let is_ocr = event.kind == proctoring_contracts::ocr::EVENT;
+        if is_ocr {
+            event.payload = proctoring_contracts::ocr::summary(&event.payload);
+        }
         if event.sequence <= 0
             || event.kind.is_empty()
             || event.kind.len() > 96
@@ -1157,10 +1214,26 @@ async fn submit_events(
             return Err(invalid_request());
         }
         if event.sequence <= last_sequence {
-            let prior: Option<(String, bool, bool)> = sqlx::query_as("SELECT event_type,payload=$3,occurred_at=to_timestamp($4::double precision/1000.0) FROM session_events WHERE session_id=$1 AND sequence=$2")
-                .bind(session_id).bind(event.sequence).bind(&event.payload).bind(event.occurred_at_ms).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-            if prior.is_some_and(|(kind, same_payload, same_time)| {
-                kind == event.kind && same_payload && same_time
+            // PostgreSQL JSONB equality is authoritative for ordinary
+            // events. An old OCR acknowledgement may have been lost before
+            // upgrade, so compare its approved projection on retry.
+            let prior: Option<(bool, Option<serde_json::Value>)> = sqlx::query_as(
+                "SELECT payload=$5,CASE WHEN event_type='analysis.ocr' THEN payload END
+                 FROM session_events WHERE session_id=$1 AND sequence=$2
+                 AND event_type=$3 AND occurred_at=to_timestamp($4::double precision/1000.0)",
+            )
+            .bind(session_id)
+            .bind(event.sequence)
+            .bind(&event.kind)
+            .bind(event.occurred_at_ms)
+            .bind(&event.payload)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+            if prior.is_some_and(|(same, legacy)| {
+                same || legacy.is_some_and(|stored| {
+                    proctoring_contracts::ocr::summary(&stored) == event.payload
+                })
             }) {
                 continue;
             }
@@ -1223,7 +1296,7 @@ async fn register_evidence(
     Query(query): Query<EvidenceUploadQuery>,
     Json(body): Json<EvidenceRegistration>,
 ) -> Result<(StatusCode, Json<EvidenceUpload>), ApiError> {
-    authorize_evidence_write(&state, session_id, &headers).await?;
+    authorize_object_transfer(&state, session_id, &headers).await?;
     validate_evidence(&body)?;
     let mut tx = state.db.begin().await.map_err(|error| {
         tracing::error!(error = %error, "evidence registration database operation failed");
@@ -1442,7 +1515,7 @@ async fn complete_evidence(
     headers: HeaderMap,
     Json(body): Json<EvidenceCompletionRequest>,
 ) -> Result<Json<EvidenceReceipt>, ApiError> {
-    authorize_evidence_write(&state, session_id, &headers).await?;
+    authorize_object_transfer(&state, session_id, &headers).await?;
     if !valid_sha256(&body.sha256) {
         return Err(invalid_request());
     }
@@ -1633,6 +1706,34 @@ async fn complete_evidence(
         media_validation_status: "pending".into(),
         review_status: "pending".into(),
     }))
+}
+
+// A delegated token may register and confirm media but cannot write events,
+// access live viewing, issue consent, or complete a manifest.
+async fn authorize_object_transfer(
+    state: &AppState,
+    session_id: Uuid,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let Some(encoded) = headers
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer transfer."))
+    else {
+        return authorize_evidence_write(state, session_id, headers).await;
+    };
+    let secret = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| unauthorized())?;
+    let hash = hex::encode(Sha256::digest(
+        [state.credential_key.as_slice(), &secret].concat(),
+    ));
+    let expected=sqlx::query_scalar::<_,String>("SELECT transfer_hash FROM sessions WHERE id=$1 AND status<>'revoked' AND upload_deadline>now() AND transfer_hash IS NOT NULL AND 'evidence:write'=ANY(scopes)")
+       .bind(session_id).fetch_optional(&state.db).await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
+    if !constant_time_equal(hash.as_bytes(), expected.as_bytes()) {
+        return Err(unauthorized());
+    }
+    Ok(())
 }
 
 async fn authorize_evidence_write(
@@ -1837,14 +1938,24 @@ async fn complete_manifest(
         return Err(conflict());
     }
     let object_ids: Vec<Uuid> = expected_ids.clone();
-    sqlx::query("INSERT INTO session_manifests(session_id,manifest_id,object_ids,coverage,final_event_sequence,sha256) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(session_id).bind(body.manifest_id).bind(&object_ids).bind(&coverage_json).bind(body.final_event_sequence).bind(&digest).execute(&mut *tx).await.map_err(|_| conflict())?;
+    sqlx::query("INSERT INTO session_manifests(session_id,manifest_id,object_ids,coverage,final_event_sequence,sha256,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(session_id).bind(body.manifest_id).bind(&object_ids).bind(&coverage_json).bind(body.final_event_sequence).bind(&digest).bind(coverage.iter().map(|c|c.ended_at_ms).max()).execute(&mut *tx).await.map_err(|_| conflict())?;
     let revision: i64 = sqlx::query_scalar("UPDATE sessions SET status='completed',capture_status='complete',storage_status='complete',revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
         .bind(session_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
     sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.storage_completed',jsonb_build_object('session_id',$1::text,'manifest_id',$3::text,'manifest_sha256',$4::text,'object_count',$5::integer,'final_event_sequence',$6::bigint,'coverage',$7::jsonb,'media_validation_status','pending','review_status','pending'))")
         .bind(session_id).bind(revision).bind(body.manifest_id).bind(&digest).bind(object_ids.len() as i32).bind(body.final_event_sequence).bind(coverage_json).execute(&mut *tx).await.map_err(|_| unavailable())?;
-    sqlx::query("INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version) VALUES($1,$2,$3,1) ON CONFLICT(session_id,profile_version) DO NOTHING")
-        .bind(Uuid::new_v4()).bind(session_id).bind(session.6).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    media_validation::update_status(&mut tx, session_id)
+        .await
+        .map_err(|_| unavailable())?;
+    let validation_status: String =
+        sqlx::query_scalar("SELECT media_validation_status FROM sessions WHERE id=$1")
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
+    let profile = recovery::stage(&mut tx, session_id).await?;
+    sqlx::query("INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version) VALUES($1,$2,$3,$4) ON CONFLICT(session_id,profile_version) DO NOTHING")
+        .bind(Uuid::new_v4()).bind(session_id).bind(session.6).bind(profile).execute(&mut *tx).await.map_err(|_| unavailable())?;
     tx.commit().await.map_err(|_| unavailable())?;
     Ok((
         StatusCode::CREATED,
@@ -1854,7 +1965,7 @@ async fn complete_manifest(
             manifest_sha256: digest,
             capture_status: "complete".into(),
             storage_status: "complete".into(),
-            media_validation_status: session.4,
+            media_validation_status: validation_status,
             review_status: session.5,
             completed_at: chrono::Utc::now().timestamp(),
         }),
@@ -2044,6 +2155,10 @@ async fn revoke_session(
     let revision: Option<i64> = sqlx::query_scalar("UPDATE sessions SET status='revoked',revision=revision+1,updated_at=now() WHERE id=$1 AND status <> 'revoked' RETURNING revision")
         .bind(session_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
     if let Some(revision) = revision {
+        sqlx::query("UPDATE analysis_jobs SET state='dead_letter',worker_id=NULL,lease_expires_at=NULL,last_error_code='revoked',updated_at=now() WHERE session_id=$1 AND state IN ('queued','leased','retry')")
+            .bind(session_id).execute(&mut *tx).await.map_err(|_|unavailable())?;
+        sqlx::query("DELETE FROM analysis_task_credentials c USING analysis_jobs j WHERE c.job_id=j.id AND j.session_id=$1")
+            .bind(session_id).execute(&mut *tx).await.map_err(|_|unavailable())?;
         sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.revoked',jsonb_build_object('session_id',$1::text,'reason',$3::text,'actor',$4::text))")
             .bind(session_id).bind(revision).bind(body.reason.trim()).bind(&claims.sub).execute(&mut *tx).await.map_err(|_| unavailable())?;
     }
@@ -2282,7 +2397,7 @@ async fn authorized_review_session(
     let claims = request_claims(state, headers).await?;
     let grants = state.oidc.proctoring_entitlements(&claims)?;
     let session = sqlx::query_as::<_, (Uuid, String, String, i64, i64)>(
-        "SELECT s.collection_id,s.status,s.storage_status,GREATEST(COALESCE((SELECT max((coverage.coverage_range->>'ended_at_ms')::bigint) FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) AS coverage(coverage_range) WHERE m.session_id=s.id),0),COALESCE((SELECT max(e.ended_at_ms) FROM evidence_objects e WHERE e.session_id=s.id),0)),extract(epoch from s.retention_deadline)::bigint FROM sessions s WHERE s.id=$1",
+        "SELECT s.collection_id,s.status,s.storage_status,GREATEST(COALESCE((SELECT duration_ms FROM session_manifests m WHERE m.session_id=s.id),0),COALESCE((SELECT max(e.ended_at_ms) FROM evidence_objects e WHERE e.session_id=s.id),0)),extract(epoch from s.retention_deadline)::bigint FROM sessions s WHERE s.id=$1",
     )
     .bind(session_id)
     .fetch_optional(&state.db)
@@ -2325,9 +2440,50 @@ async fn playback_page(
     axum::extract::Query(query): axum::extract::Query<PlaybackQuery>,
 ) -> Result<Json<PlaybackPage>, ApiError> {
     let (actor, _, _, token_expiry, retention_deadline) =
-        authorized_review_session(&state, session_id, &headers, "review:read").await?;
+        authorized_review_session(&state, session_id, &headers, "review:annotation:read").await?;
+    media_page(
+        &state,
+        session_id,
+        query,
+        &actor,
+        token_expiry,
+        retention_deadline,
+        MediaScope::Review,
+    )
+    .await
+}
+
+enum MediaScope {
+    Review,
+    Audio,
+    Recovery(Uuid),
+    Window(i64, i64, Option<String>),
+}
+
+async fn media_page(
+    state: &AppState,
+    session_id: Uuid,
+    query: PlaybackQuery,
+    actor: &str,
+    token_expiry: i64,
+    retention_deadline: i64,
+    scope: MediaScope,
+) -> Result<Json<PlaybackPage>, ApiError> {
     let after = query.after_object_id.unwrap_or(Uuid::nil());
-    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let (start, end, source) = match &scope {
+        MediaScope::Window(start, end, source) => (Some(*start), Some(*end), source.as_deref()),
+        _ => (None, None, None),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(100)
+        .clamp(1, if start.is_some() { 500 } else { 100 });
+    let (audio, object, action) = match scope {
+        MediaScope::Window(..) => (false, None, "review.window_issued"),
+        MediaScope::Review => (false, None, "review.playback_urls_issued"),
+        MediaScope::Audio => (true, None, "analysis.audio_urls_issued"),
+        MediaScope::Recovery(object) => (false, Some(object), "analysis.recovery_url_issued"),
+    };
     let rows = sqlx::query_as::<
         _,
         (
@@ -2347,11 +2503,16 @@ async fn playback_page(
             Option<String>,
         ),
     >(
-        "SELECT e.object_id,e.source_id,e.segment_index,e.started_at_ms,e.ended_at_ms,e.stored_size_bytes,e.content_type,e.sha256,e.media_validation_status,e.object_key,e.storage_etag,m.state,m.completed_etag,e.media_profile FROM evidence_objects e LEFT JOIN evidence_multipart_uploads m ON m.session_id=e.session_id AND m.object_id=e.object_id WHERE e.session_id=$1 AND e.state='verified' AND e.object_id>$2 ORDER BY e.object_id LIMIT $3",
+        "SELECT e.object_id,e.source_id,e.segment_index,e.started_at_ms,e.ended_at_ms,e.stored_size_bytes,e.content_type,e.sha256,e.media_validation_status,e.object_key,e.storage_etag,m.state,m.completed_etag,e.media_profile FROM evidence_objects e LEFT JOIN evidence_multipart_uploads m ON m.session_id=e.session_id AND m.object_id=e.object_id WHERE e.session_id=$1 AND e.state='verified' AND e.object_id>$2
+        AND (NOT $4 OR (e.content_type LIKE 'audio/%' AND (e.source_id LIKE 'microphone:%' OR e.source_id LIKE 'audio:%' OR e.source_id LIKE 'systemAudio:%')))
+        AND ($5::uuid IS NULL OR (e.object_id=$5 AND e.media_validation_status='valid' AND e.content_type='video/mp4'))
+        AND ($6::bigint IS NULL OR (e.media_profile='fmp4-v1' AND e.started_at_ms >= $6-30000 AND e.started_at_ms<$7 AND e.ended_at_ms>$6 AND ($8::text IS NULL OR e.source_id=$8)))
+        ORDER BY e.object_id LIMIT $3",
     )
     .bind(session_id)
     .bind(after)
     .bind(limit + 1)
+    .bind(audio).bind(object).bind(start).bind(end).bind(source)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -2434,7 +2595,7 @@ async fn playback_page(
         &state.db,
         session_id,
         &actor,
-        "review.playback_urls_issued",
+        action,
         serde_json::json!({ "object_ids": object_ids }),
     )
     .await?;
@@ -2641,7 +2802,7 @@ async fn audit_events(
                 session_id,
                 actor_subject,
                 action,
-                details,
+                details: proctoring_contracts::ocr::filter_envelope(details),
                 created_at,
             },
         )
@@ -2733,6 +2894,11 @@ async fn purge_session_evidence(state: &AppState, session_id: Uuid) -> Result<()
         .begin()
         .await
         .map_err(|_| "could not begin retention transaction")?;
+    sqlx::query("DELETE FROM analysis_recovery_windows WHERE session_id=$1")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "could not purge recovery observations")?;
     sqlx::query("UPDATE evidence_objects SET state='deleted',retention_deleted_at=COALESCE(retention_deleted_at,now()),updated_at=now() WHERE session_id=$1 AND state<>'deleted'")
         .bind(session_id)
         .execute(&mut *tx)
@@ -2910,6 +3076,8 @@ fn review_annotation_change_payload(
 
 #[derive(Deserialize)]
 struct ReviewAnnotationQuery {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
     after_sequence: Option<i64>,
     limit: Option<i64>,
 }
@@ -2922,17 +3090,20 @@ async fn list_review_annotations(
 ) -> Result<Json<ReviewAnnotationPage>, ApiError> {
     let (actor, _, _, _, _) =
         authorized_review_session(&state, session_id, &headers, "review:annotation:read").await?;
+    if !review::valid_bounds(query.start_ms, query.end_ms) {
+        return Err(invalid_request());
+    }
     let after_sequence = query.after_sequence.unwrap_or(0);
     if after_sequence < 0 {
         return Err(invalid_request());
     }
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let rows = sqlx::query_as::<_, (Uuid, Uuid, i64, i64, Option<i64>, String, i64)>(
-        "SELECT annotation_id,session_id,sequence,at_ms,ended_at_ms,text,extract(epoch from created_at)::bigint FROM review_annotations WHERE session_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3",
+        "SELECT annotation_id,session_id,sequence,at_ms,ended_at_ms,text,extract(epoch from created_at)::bigint FROM review_annotations WHERE session_id=$1 AND sequence>$2 AND ($4::bigint IS NULL OR (at_ms<$5 AND (at_ms>=$4 OR ended_at_ms>$4))) ORDER BY sequence LIMIT $3",
     )
     .bind(session_id)
     .bind(after_sequence)
-    .bind(limit + 1)
+    .bind(limit + 1).bind(query.start_ms).bind(query.end_ms)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -2987,7 +3158,7 @@ async fn changes(
     authorize_change_collection(&state, &claims, query.collection_id)?;
     let (after, limit) = change_page_params(query.after, query.limit, 500)?;
     Ok(Json(
-        fetch_changes(&state, query.collection_id, after, limit).await?,
+        fetch_changes(&state.db, query.collection_id, after, limit).await?,
     ))
 }
 
@@ -3024,7 +3195,7 @@ fn authorize_change_collection(
 }
 
 async fn fetch_changes(
-    state: &AppState,
+    db: &PgPool,
     collection_id: Uuid,
     after: i64,
     limit: i64,
@@ -3033,9 +3204,9 @@ async fn fetch_changes(
     let limit = limit.clamp(1, 500);
     let scan_limit = limit;
     let high_water = sqlx::query_scalar::<_, Option<i64>>("SELECT max(cursor) FROM (SELECT cursor FROM outbox WHERE collection_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3) scanned")
-        .bind(collection_id).bind(after).bind(scan_limit).fetch_one(&state.db).await.map_err(|_| unavailable())?.unwrap_or(after);
+        .bind(collection_id).bind(after).bind(scan_limit).fetch_one(db).await.map_err(|_| unavailable())?.unwrap_or(after);
     let rows = sqlx::query_as::<_, (i64, Uuid, i64, String, serde_json::Value, f64)>("SELECT cursor,aggregate_id,revision,event_type,payload,EXTRACT(EPOCH FROM (now()-created_at))::float8 FROM outbox WHERE collection_id=$1 AND cursor>$2 AND cursor<=$3 ORDER BY cursor LIMIT $4")
-        .bind(collection_id).bind(after).bind(high_water).bind(scan_limit).fetch_all(&state.db).await.map_err(|_| unavailable())?;
+        .bind(collection_id).bind(after).bind(high_water).bind(scan_limit).fetch_all(db).await.map_err(|_| unavailable())?;
     let mut oldest_page_age = 0.0f64;
     let items: Vec<ChangeEvent> = rows
         .into_iter()
@@ -3047,7 +3218,7 @@ async fn fetch_changes(
                     session_id,
                     revision,
                     event_type,
-                    payload,
+                    payload: proctoring_contracts::ocr::filter_envelope(payload),
                 }
             },
         )
@@ -3120,7 +3291,7 @@ async fn serve_change_notifications(
         tokio::select! {
             _ = poll.tick() => {
                 if chrono::Utc::now().timestamp() >= token_expiry { break; }
-                match fetch_changes(&state, collection_id, after, limit).await {
+                match fetch_changes(&state.db, collection_id, after, limit).await {
                     Ok(page) if !page.items.is_empty() => {
                         after = page.next_cursor;
                         let Ok(json) = serde_json::to_string(&page) else { break; };
@@ -3291,8 +3462,7 @@ async fn main() {
     let max_connections = database_max_connections
         .try_into()
         .expect("DATABASE_MAX_CONNECTIONS exceeds u32");
-    let db = runtime_database_pool_options(max_connections)
-        .connect(&database_url)
+    let db = runtime_database_pool(&database_url, max_connections)
         .await
         .expect("connect PostgreSQL");
     if !migrations_skipped() {
@@ -3406,7 +3576,26 @@ async fn main() {
     tokio::spawn(retention_worker(state.clone()));
     tokio::spawn(live_view_worker(live_view));
     let readiness_db = state.db.clone();
+    let browser_access = review::BrowserAccess::new(state.oidc.clone());
+    let worker_media = Router::new()
+        .route("/sessions/{session_id}/audio", get(recovery::audio))
+        .route("/sessions/{session_id}/recovery", get(recovery::next))
+        .route(
+            "/sessions/{session_id}/recovery/{id}",
+            post(recovery::write),
+        )
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(state.clone());
     let api = Router::new()
+        .route("/sessions/{session_id}/review/window", get(review::window))
+        .route(
+            "/sessions/{session_id}/review/playlist.m3u8",
+            get(review::playlist),
+        )
+        .route(
+            "/sessions/{session_id}/analysis/recovery",
+            get(recovery::timeline),
+        )
         .route("/sessions/admit", post(admit))
         .route("/sessions/{session_id}", get(session_status))
         .route(
@@ -3485,8 +3674,12 @@ async fn main() {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics::endpoint))
         .nest("/v1", api)
-        .nest("/internal/v1/analysis", analysis_jobs_api)
-        .layer(Extension(readiness_db));
+        .nest(
+            "/internal/v1/analysis",
+            analysis_jobs_api.merge(worker_media),
+        )
+        .layer(Extension(readiness_db))
+        .layer(middleware::from_fn_with_state(browser_access, review::cors));
     let app = app.layer(middleware::from_fn(metrics::http_middleware));
     let port = env::var("PORT")
         .ok()
@@ -3540,6 +3733,90 @@ fn configured_bounded_usize(name: &str, default: usize, maximum: usize) -> usize
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn ocr_queue_upgrade_round_trips_without_text_or_duplicate_events() {
+    use proctoring_contracts::SessionEvent;
+    use serde_json::json;
+    let Ok(url) = env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is unset; skipping PostgreSQL OCR replay test");
+        return;
+    };
+    let db = PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let id = Uuid::new_v4();
+    let collection = Uuid::new_v4();
+    sqlx::query("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,
+        capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash)
+        VALUES($1,'ocr-test',$1::uuid::text,$2,'admitted',ARRAY['record'],1,now()+interval '1 hour',
+        now()+interval '2 hours',now()+interval '3 hours','fixture')")
+        .bind(id).bind(collection).execute(&db).await.unwrap();
+    let raw = json!({"result":{"status":"complete","sourceId":"display:1","words":[{"text":"private"}],"text":"private".repeat(10_000)}});
+    let mut batch = EventBatch {
+        events: vec![
+            SessionEvent {
+                kind: "analysis.ocr".into(),
+                sequence: 1,
+                occurred_at_ms: 1300,
+                payload: raw.clone(),
+            },
+            SessionEvent {
+                kind: "capture.started".into(),
+                sequence: 2,
+                occurred_at_ms: 1301,
+                payload: json!({}),
+            },
+        ],
+    };
+    let ack = store_events(&db, id, batch.clone()).await.unwrap();
+    assert_eq!(ack.acknowledged_sequence, 2);
+    for sql in [
+        "SELECT payload FROM session_events WHERE session_id=$1",
+        "SELECT payload FROM outbox WHERE aggregate_id=$1",
+        "SELECT details FROM audit_events WHERE session_id=$1",
+    ] {
+        let rows = sqlx::query_scalar::<_, serde_json::Value>(sql)
+            .bind(id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.to_string().contains("private")));
+    }
+    // A pre-upgrade server stored the old shape but the client lost its ACK.
+    sqlx::query("UPDATE session_events SET payload=$2 WHERE session_id=$1 AND sequence=1")
+        .bind(id)
+        .bind(&raw)
+        .execute(&db)
+        .await
+        .unwrap();
+    batch.events[0].payload = proctoring_contracts::ocr::summary(&raw);
+    assert_eq!(
+        store_events(&db, id, batch.clone())
+            .await
+            .unwrap()
+            .acknowledged_sequence,
+        2
+    );
+    batch.events[0].payload["wordCount"] = json!(8);
+    assert_eq!(
+        store_events(&db, id, batch).await.unwrap_err().code,
+        "conflict"
+    );
+    let changes = fetch_changes(&db, collection, 0, 10).await.unwrap();
+    assert_eq!(changes.items.len(), 2);
+    assert_eq!(changes.items[0].payload["payload"]["wordCount"], 1);
+    for stmt in [
+        "DELETE FROM audit_events WHERE session_id=$1",
+        "DELETE FROM audit_session_cursors WHERE session_id=$1",
+        "DELETE FROM outbox WHERE aggregate_id=$1",
+        "DELETE FROM session_events WHERE session_id=$1",
+        "DELETE FROM sessions WHERE id=$1",
+    ] {
+        sqlx::query(stmt).bind(id).execute(&db).await.unwrap();
+    }
+}
+
+#[cfg(test)]
 mod playback_tests {
     #[tokio::test]
     async fn runtime_pool_prepares_connections_before_serving() {
@@ -3548,10 +3825,7 @@ mod playback_tests {
             return;
         };
         for limit in [1, 20] {
-            let pool = super::runtime_database_pool_options(limit)
-                .connect(&url)
-                .await
-                .unwrap();
+            let pool = super::runtime_database_pool(&url, limit).await.unwrap();
             assert_eq!(pool.size(), limit);
             let leases = futures_util::future::join_all((0..limit).map(|_| pool.acquire())).await;
             assert!(leases.iter().all(Result::is_ok));
@@ -3581,6 +3855,8 @@ mod playback_tests {
             capture_policy_version: 1,
             process_risk_policy: None,
             live_media_policy: None,
+            device_policy: Default::default(),
+            recovery_policy: Default::default(),
             recording_deadline: 100,
             upload_deadline: 200,
             retention_deadline: 300,
@@ -4658,8 +4934,16 @@ mod playback_tests {
             scopes: entitlement.scopes.clone(),
             process_risk_policy: None,
             live_media_policy: LiveMediaPolicy::default(),
+            device_policy: Default::default(),
+            recovery_policy: Default::default(),
         };
         assert!(admission_binding_matches(entitlement, &persisted));
+        persisted.recovery_policy.screen_ocr = true;
+        assert!(!admission_binding_matches(&entitlement, &persisted));
+        persisted.recovery_policy = Default::default();
+        persisted.device_policy.require_camera = false;
+        assert!(!admission_binding_matches(entitlement, &persisted));
+        persisted.device_policy = Default::default();
         persisted.live_media_policy = LiveMediaPolicy {
             required: false,
             version: 1,
@@ -4696,6 +4980,8 @@ mod playback_tests {
                 .map(serde_json::to_value)
                 .transpose()
                 .unwrap(),
+            device_policy: policy_entitlement.device_policy,
+            recovery_policy: policy_entitlement.recovery_policy,
             live_media_policy: policy_entitlement
                 .live_media_policy
                 .clone()

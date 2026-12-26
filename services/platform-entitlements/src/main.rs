@@ -118,6 +118,8 @@ struct EligibilityRow {
     capture_policy_version: i32,
     process_risk_policy: Option<Value>,
     live_media_policy: Option<Value>,
+    device_policy: Value,
+    recovery_policy: Value,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -214,6 +216,10 @@ fn issue_claim(
             retention_deadline: deadlines.retention_deadline,
             process_risk_policy,
             live_media_policy,
+            recovery_policy: serde_json::from_value(row.recovery_policy)
+                .map_err(|_| Denial::PlatformUnavailable)?,
+            device_policy: serde_json::from_value(row.device_policy)
+                .map_err(|_| Denial::PlatformUnavailable)?,
         },
         now.timestamp(),
     )
@@ -250,7 +256,7 @@ async fn prepare(
         return Err(Denial::BadRequest);
     }
     let row = sqlx::query_as::<_, EligibilityRow>(
-        "SELECT entitlement_id,subject,collection_id,host_reference,eligible,consented_at,consent_revoked_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,process_risk_policy,live_media_policy FROM platform_proctoring_eligibility WHERE subject=$1 AND tour_id=$2",
+        "SELECT entitlement_id,subject,collection_id,host_reference,eligible,consented_at,consent_revoked_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,process_risk_policy,live_media_policy,device_policy,recovery_policy FROM platform_proctoring_eligibility WHERE subject=$1 AND tour_id=$2",
     )
     .bind(&request.subject)
     .bind(request.tour_id)
@@ -426,6 +432,8 @@ mod tests {
             capture_policy_version: 1,
             process_risk_policy: None,
             live_media_policy: None,
+            device_policy: serde_json::json!({}),
+            recovery_policy: serde_json::json!({}),
         }
     }
 
@@ -544,6 +552,23 @@ mod tests {
     }
 
     #[test]
+    fn malformed_device_policy_denies_issuance() {
+        let now = Utc::now();
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({"strict":"false"}),
+            serde_json::json!({"optional":true}),
+        ] {
+            let mut row = policy_row(now);
+            row.device_policy = invalid;
+            assert!(matches!(
+                issue_claim(row, "subject".into(), now),
+                Err(Denial::PlatformUnavailable)
+            ));
+        }
+    }
+
+    #[test]
     fn malformed_trusted_scopes_do_not_mint_a_claim() {
         let now = Utc::now();
         let mut row = policy_row(now);
@@ -601,7 +626,7 @@ mod tests {
         let host_reference = "migration-acceptance-recording";
         let recording_deadline = now + chrono::Duration::hours(2);
         let retention_deadline = recording_deadline + chrono::Duration::days(7);
-        sqlx::query("INSERT INTO platform_proctoring_eligibility(subject,tour_id,collection_id,host_reference,eligible,consented_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version) VALUES($1,$2,$3,$4,TRUE,$5,$6,$7,$8,$9,1)")
+        sqlx::query("INSERT INTO platform_proctoring_eligibility(subject,tour_id,collection_id,host_reference,eligible,consented_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,device_policy,recovery_policy) VALUES($1,$2,$3,$4,TRUE,$5,$6,$7,$8,$9,1,$10,jsonb_build_object('screen_ocr',TRUE))")
             .bind(&subject)
             .bind(tour_id)
             .bind(collection_id)
@@ -611,11 +636,12 @@ mod tests {
             .bind(recording_deadline)
             .bind(retention_deadline)
             .bind(vec!["session:create", "session:write", "evidence:write"])
+            .bind(serde_json::json!({"require_microphone":false,"strict":false}))
             .execute(&mut *tx)
             .await
             .expect("insert normalized host eligibility");
         let row = sqlx::query_as::<_, EligibilityRow>(
-            "SELECT entitlement_id,subject,collection_id,host_reference,eligible,consented_at,consent_revoked_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,process_risk_policy,live_media_policy FROM platform_proctoring_eligibility WHERE subject=$1 AND tour_id=$2",
+            "SELECT entitlement_id,subject,collection_id,host_reference,eligible,consented_at,consent_revoked_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,process_risk_policy,live_media_policy,device_policy,recovery_policy FROM platform_proctoring_eligibility WHERE subject=$1 AND tour_id=$2",
         )
         .bind(&subject)
         .bind(tour_id)
@@ -626,6 +652,15 @@ mod tests {
         let entitlement = &claim.entitlements[0];
         assert_eq!(entitlement.collection_id, collection_id);
         assert_eq!(entitlement.host_reference.as_deref(), Some(host_reference));
+        assert!(entitlement.recovery_policy.screen_ocr);
+        assert!(!entitlement.recovery_policy.face_presence);
+        assert!(entitlement.device_policy.require_camera);
+        assert!(!entitlement.device_policy.require_microphone);
+        assert!(!entitlement.device_policy.strict);
+        assert_eq!(
+            serde_json::to_value(entitlement).unwrap()["device_policy"]["strict"],
+            false
+        );
         assert_eq!(
             entitlement.upload_deadline,
             recording_deadline.timestamp() + UPLOAD_GRACE_SECONDS

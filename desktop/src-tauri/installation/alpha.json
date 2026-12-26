@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "installation_id": "alpha",
+  "display_name": "Alpha Olympiad",
+  "api_base": "https://records.alpha.example/v1",
+  "issuer": "https://login.alpha.example",
+  "client_id": "alpha-desktop",
+  "audience": "alpha-api",
+  "claim_path": "ext.proctoring",
+  "managed_linux": false
+}

@@ -16,6 +16,7 @@ struct CaptureDeviceInfo {
     let id: String
     let label: String
     let kind: CaptureSource
+    var unavailable = false
 }
 
 public enum CaptureCoverage: Sendable {
@@ -163,10 +164,12 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
             position: .unspecified
         )
         let cameras = discovery.devices.map {
-            CaptureDeviceInfo(id: "camera:\($0.uniqueID)", label: $0.localizedName, kind: .camera)
+            CaptureDeviceInfo(id: "camera:\($0.uniqueID)", label: $0.localizedName, kind: .camera,
+                unavailable: $0.isSuspended || $0.isInUseByAnotherApplication)
         }
         let microphones = audioDiscovery.devices.map {
-            CaptureDeviceInfo(id: "microphone:\($0.uniqueID)", label: $0.localizedName, kind: .microphone)
+            CaptureDeviceInfo(id: "microphone:\($0.uniqueID)", label: $0.localizedName, kind: .microphone,
+                unavailable: $0.isSuspended || $0.isInUseByAnotherApplication)
         }
         return displays + cameras + microphones
     }
@@ -189,8 +192,8 @@ public final class CaptureCoordinator: NSObject, @unchecked Sendable {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             throw CaptureFailure.permissionDenied("screen recording")
         }
-        try await authorize(.video, name: "camera")
-        try await authorize(.audio, name: "microphone")
+        if !cameraUniqueIDs.isEmpty { try await authorize(.video, name: "camera") }
+        if !microphoneUniqueIDs.isEmpty { try await authorize(.audio, name: "microphone") }
 
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let found = Set(shareable.displays.map(\.displayID))

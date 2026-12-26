@@ -51,6 +51,11 @@ export type AuditPage = components["schemas"]["AuditPage"];
 export type LiveLeaseRole = components["schemas"]["LiveLeaseGrant"]["role"];
 export type LiveLeaseGrant = components["schemas"]["LiveLeaseGrant"];
 export type LiveMediaSource = components["schemas"]["LiveMediaSource"];
+export type ReviewWindow = components["schemas"]["ReviewWindow"];
+export type RecoveryPage = components["schemas"]["RecoveryPage"];
+export type ReviewInterval = { startMs: number; endMs: number };
+export type RecoveryPolicy = components["schemas"]["RecoveryPolicy"];
+export type DevicePolicy = components["schemas"]["DevicePolicy"];
 export type LiveMediaPolicy = components["schemas"]["LiveMediaPolicy"];
 export type LiveMediaConsentRequest = components["schemas"]["LiveMediaConsentRequest"];
 export type LiveMediaConsentReceipt = components["schemas"]["LiveMediaConsentReceipt"];
@@ -159,6 +164,14 @@ async function* changePages(url: string, collectionId: string, after: number, li
   }
 }
 
+function reviewInterval(interval: ReviewInterval | undefined, max = 3600000) {
+  if (!interval) return "";
+  const { startMs, endMs } = interval;
+  if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(endMs) ||
+      endMs <= startMs || endMs - startMs > max) throw new RangeError("Invalid review interval");
+  return `&start_ms=${startMs}&end_ms=${endMs}`;
+}
+
 export function createProctoringClient(baseUrl: string, hostToken: () => Promise<string>, fetcher: typeof fetch = fetch, options: ProctoringClientOptions = {}) {
   const root = baseUrl.replace(/\/+$/, "") + "/v1";
   const uploadTransport = options.uploadTransport ?? "direct";
@@ -193,19 +206,28 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
       call<LiveLeaseGrant>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases/${encodeURIComponent(leaseId)}/renew`, hostToken, "POST"),
     releaseLiveViewer: (sessionId: string, leaseId: string) =>
       call<void>(`/sessions/${encodeURIComponent(sessionId)}/live-view/leases/${encodeURIComponent(leaseId)}`, hostToken, "DELETE"),
-    transcripts: (sessionId: string, afterSequence = 0, limit = 100) => {
+    reviewWindow: (sessionId: string, interval: ReviewInterval, sourceId?: string) => {
+      const query = reviewInterval(interval, 300000).slice(1);
+      const source = sourceId ? `&source_id=${encodeURIComponent(sourceId)}` : "";
+      return call<ReviewWindow>(`/sessions/${encodeURIComponent(sessionId)}/review/window?${query}${source}`, hostToken);
+    },
+    recovery: (sessionId: string, interval: ReviewInterval, afterId = 0) => {
+      if (!Number.isSafeInteger(afterId) || afterId < 0) throw new RangeError("Invalid recovery cursor");
+      return call<RecoveryPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/recovery?after_id=${afterId}${reviewInterval(interval)}`, hostToken);
+    },
+    transcripts: (sessionId: string, afterSequence = 0, limit = 100, interval?: ReviewInterval) => {
       if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid transcript cursor or page size");
-      return call<TranscriptPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/transcripts?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+      return call<TranscriptPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/transcripts?after_sequence=${afterSequence}&limit=${limit}${reviewInterval(interval)}`, hostToken);
     },
     createTranscript: (sessionId: string, segment: TranscriptSegmentCreate) =>
       call<TranscriptSegment>(`/sessions/${encodeURIComponent(sessionId)}/analysis/transcripts`, hostToken, "POST", segment),
-    findings: (sessionId: string, afterSequence = 0, limit = 100) => {
+    findings: (sessionId: string, afterSequence = 0, limit = 100, interval?: ReviewInterval) => {
       if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid finding cursor or page size");
-      return call<AutomatedFindingPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+      return call<AutomatedFindingPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings?after_sequence=${afterSequence}&limit=${limit}${reviewInterval(interval)}`, hostToken);
     },
-    technicalEvents: (sessionId: string, afterSequence = 0, limit = 100) => {
+    technicalEvents: (sessionId: string, afterSequence = 0, limit = 100, interval?: ReviewInterval) => {
       if (!Number.isInteger(afterSequence) || afterSequence < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid technical-event cursor or page size");
-      return call<ReviewTechnicalEventPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/events?after_sequence=${afterSequence}&limit=${limit}`, hostToken);
+      return call<ReviewTechnicalEventPage>(`/sessions/${encodeURIComponent(sessionId)}/analysis/events?after_sequence=${afterSequence}&limit=${limit}${reviewInterval(interval)}`, hostToken);
     },
     createFinding: (sessionId: string, finding: AutomatedFindingCreate) =>
       call<AutomatedFinding>(`/sessions/${encodeURIComponent(sessionId)}/analysis/findings`, hostToken, "POST", finding),
@@ -271,8 +293,8 @@ export function createProctoringClient(baseUrl: string, hostToken: () => Promise
       call<SessionManifestReceipt>(`/sessions/${encodeURIComponent(sessionId)}/manifest/complete`, async () => credential, "POST", manifest),
     createAnnotation: (sessionId: string, annotation: ReviewAnnotationCreate) =>
       call<ReviewAnnotation>(`/sessions/${encodeURIComponent(sessionId)}/annotations`, hostToken, "POST", annotation),
-    annotations: (sessionId: string, afterSequence = 0, limit = 100) =>
-      call<ReviewAnnotationPage>(`/sessions/${encodeURIComponent(sessionId)}/annotations?after_sequence=${afterSequence}&limit=${limit}`, hostToken),
+    annotations: (sessionId: string, afterSequence = 0, limit = 100, interval?: ReviewInterval) =>
+      call<ReviewAnnotationPage>(`/sessions/${encodeURIComponent(sessionId)}/annotations?after_sequence=${afterSequence}&limit=${limit}${reviewInterval(interval)}`, hostToken),
     playback: (sessionId: string, afterObjectId?: string, limit = 100) => {
       const cursor = afterObjectId ? `&after_object_id=${encodeURIComponent(afterObjectId)}` : "";
       return call<PlaybackPage>(`/sessions/${encodeURIComponent(sessionId)}/playback?limit=${limit}${cursor}`, hostToken);
@@ -342,21 +364,23 @@ export function createRecordingReviewClient(
   let access: RecordingReviewAccess | undefined;
   let renewal: Promise<RecordingReviewAccess> | undefined;
   let apiOrigin: string | undefined;
+  let checkedAt = 0;
 
   async function authorize(force = false): Promise<RecordingReviewAccess> {
     lifetime.signal.throwIfAborted();
     if (renewal) return renewal;
-    if (!force && access && access.expires_at * 1000 - Date.now() > 30_000) return access;
+    if (!force && access && Date.now() - checkedAt < 240000 && access.expires_at * 1000 - Date.now() > 30_000) return access;
     renewal = issueAccess(lifetime.signal).then(next => {
       lifetime.signal.throwIfAborted();
       const url = new URL(next.api_origin);
       if (next.session_id !== sessionId || url.protocol !== "https:" ||
           url.origin !== next.api_origin || (apiOrigin && apiOrigin !== url.origin) ||
           typeof next.can_comment !== "boolean" || !next.access_token ||
-          !Number.isSafeInteger(next.expires_at) || next.expires_at * 1000 <= Date.now()) {
+          !Number.isSafeInteger(next.expires_at) || next.expires_at * 1000 <= Date.now() || next.expires_at * 1000 > Date.now() + 900000) {
         throw new Error("Invalid recording review access");
       }
       apiOrigin = url.origin;
+      checkedAt = Date.now();
       return access = next;
     }).catch(error => {
       access = undefined;
@@ -382,11 +406,16 @@ export function createRecordingReviewClient(
     try {
       return await call(initial);
     } catch (error) {
+      if (error instanceof ProctoringApiError && error.status === 403 && access === initial) access = undefined;
       if (!(error instanceof ProctoringApiError) || error.status !== 401) throw error;
       signal.throwIfAborted();
       const current = await authorize(access === initial);
       signal.throwIfAborted();
-      return await call(current);
+      try { return await call(current); }
+      catch (failure) {
+        if (failure instanceof ProctoringApiError && [401, 403].includes(failure.status) && access === current) access = undefined;
+        throw failure;
+      }
     }
   }
 
@@ -412,7 +441,11 @@ export function createRecordingReviewClient(
   }
 
   return {
-    async load(options: { reauthorize?: boolean; signal?: AbortSignal } = {}) {
+    async load(options: { reauthorize?: boolean; signal?: AbortSignal; positionMs?: number } = {}) {
+      const position = options.positionMs ?? 0;
+      if (!Number.isSafeInteger(position) || position < 0) throw new RangeError("Invalid review position");
+      const startMs = Math.max(0, position - 60000);
+      const interval = { startMs, endMs: startMs + 300000 };
       const batch = new AbortController();
       const parents = [lifetime.signal, ...(options.signal ? [options.signal] : [])];
       const abort = () => batch.abort();
@@ -425,33 +458,30 @@ export function createRecordingReviewClient(
         const grant = await authorize(options.reauthorize);
         const read = <T>(run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>) =>
           request(run, batch.signal, grant);
-        const [objects, coverage, annotations, transcripts, findings, technical_events] = await Promise.all([
-          pages(async (after: string) => {
-            const page = await read(client => client.playback(sessionId, after || undefined));
-            return { items: page.items, next: page.next_object_id };
-          }, ""),
+        const [media, recovery, annotations, transcripts, findings, technical_events] = await Promise.all([
+          read(client => client.reviewWindow(sessionId, interval)),
           pages(async (after: number) => {
-            const page = await read(client => client.coverage(sessionId, after, 500));
-            return { items: page.items, next: page.next_index };
+            const page = await read(client => client.recovery(sessionId, interval, after));
+            return { items: page.items, next: page.next_id };
           }, 0),
           pages(async (after: number) => {
-            const page = await read(client => client.annotations(sessionId, after, 500));
+            const page = await read(client => client.annotations(sessionId, after, 500, interval));
             return { items: page.items, next: page.next_sequence };
           }, 0),
           pages(async (after: number) => {
-            const page = await read(client => client.transcripts(sessionId, after, 500));
+            const page = await read(client => client.transcripts(sessionId, after, 500, interval));
             return { items: page.items, next: page.next_sequence };
           }, 0),
           pages(async (after: number) => {
-            const page = await read(client => client.findings(sessionId, after, 500));
+            const page = await read(client => client.findings(sessionId, after, 500, interval));
             return { items: page.items, next: page.next_sequence };
           }, 0),
           pages(async (after: number) => {
-            const page = await read(client => client.technicalEvents(sessionId, after, 500));
+            const page = await read(client => client.technicalEvents(sessionId, after, 500, interval));
             return { items: page.items, next: page.next_sequence };
           }, 0),
         ]);
-        return { objects, coverage, annotations, transcripts, findings, technical_events,
+        return { ...media, interval, recovery, annotations, transcripts, findings, technical_events,
           canComment: access?.can_comment ?? false };
       } finally {
         for (const parent of parents) parent.removeEventListener("abort", abort);
@@ -461,7 +491,10 @@ export function createRecordingReviewClient(
     async annotate(annotation: ReviewAnnotationCreate) {
       const grant = await authorize();
       if (!grant.can_comment) throw new ProctoringApiError(403, "forbidden", "Annotation is not allowed");
-      return request(client => client.createAnnotation(sessionId, annotation), lifetime.signal, grant);
+      return request(client => {
+        if (!access?.can_comment) throw new ProctoringApiError(403, "forbidden", "Annotation permission was withdrawn");
+        return client.createAnnotation(sessionId, annotation);
+      }, lifetime.signal, grant);
     },
     dispose() {
       access = undefined;

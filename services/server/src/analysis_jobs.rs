@@ -56,6 +56,8 @@ impl IntoResponse for JobError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerRequest {
+    #[serde(default)]
+    recovery_v1: bool,
     worker_id: Uuid,
 }
 
@@ -160,7 +162,7 @@ async fn issue_task_credential(
         "INSERT INTO analysis_task_credentials(token_hash,job_id,worker_id,expires_at)
          SELECT $1,$2,j.worker_id,LEAST(now()+($3::bigint * interval '1 second'),s.retention_deadline)
          FROM analysis_jobs j JOIN sessions s ON s.id=j.session_id
-         WHERE j.id=$2 AND s.retention_deadline>now()
+         WHERE j.id=$2 AND s.status='completed' AND s.retention_deadline>now()
          RETURNING extract(epoch from expires_at)::bigint",
     )
     .bind(hash)
@@ -204,16 +206,18 @@ async fn claim(
         "SELECT j.id,j.session_id,j.collection_id,j.profile_version,
                 extract(epoch from s.retention_deadline)::bigint
          FROM analysis_jobs j JOIN sessions s ON s.id=j.session_id
-         WHERE s.status='completed' AND s.storage_status='complete'
+         WHERE s.status='completed' AND s.storage_status='complete' AND j.collection_id=s.collection_id
+           AND NOT EXISTS (SELECT 1 FROM evidence_objects e WHERE e.session_id=s.id AND e.state='verified' AND e.media_validation_status='pending')
            AND s.media_validation_status IN ('complete','failed')
            AND s.retention_deadline>now()
            AND ((j.state IN ('queued','retry') AND j.next_attempt_at<=now())
              OR (j.state='leased' AND j.lease_expires_at<=now()))
-           AND j.attempt_count < $1
+           AND j.attempt_count < $1 AND (j.profile_version=1 OR ($2 AND j.profile_version=2))
          ORDER BY j.created_at,j.id
          LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
     )
     .bind(MAX_ATTEMPTS)
+    .bind(body.recovery_v1)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
@@ -414,6 +418,9 @@ async fn transition_terminal(
     sqlx::query_scalar(
         "UPDATE analysis_jobs SET state=$3,worker_id=NULL,lease_expires_at=NULL,last_error_code=$4,updated_at=now()
          WHERE id=$1 AND worker_id=$2 AND state='leased' AND lease_expires_at>now()
+         AND ($3 <> 'complete' OR NOT EXISTS (
+            SELECT 1 FROM analysis_recovery_windows w JOIN evidence_objects e USING(session_id,object_id)
+            WHERE w.session_id=analysis_jobs.session_id AND w.result IS NULL AND e.state='verified' AND e.media_validation_status='valid'))
          RETURNING attempt_count",
     )
     .bind(job_id)

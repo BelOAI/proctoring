@@ -1,0 +1,29 @@
+[Unit]
+Description=Proctoring evidence transfer
+After=network.target
+
+[Service]
+User=proctoring-transfer
+Group=proctoring-upload
+UMask=0077
+StateDirectory=proctoring-transfer
+StateDirectoryMode=0700
+RuntimeDirectory=proctoring-transfer
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/proctoring/transfer.env
+ExecStart=/usr/local/libexec/proctoring-transferd
+Restart=always
+RestartSec=5s
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

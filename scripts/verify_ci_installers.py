@@ -12,6 +12,7 @@ MATRIX = {
     "linux-deb-ubuntu-24.04": ("ubuntu-24.04", "deb", ".deb"),
     "linux-rpm": ("ubuntu-22.04", "rpm", ".rpm"),
     "linux-appimage": ("ubuntu-22.04", "appimage", ".appimage"),
+    "windows-portable-x64": ("ubuntu-24.04", "zip", ".zip"),
     "windows-nsis-x64": ("ubuntu-24.04", "nsis", ".exe"),
     "macos-dmg-x64": ("macos-15-intel", "dmg", ".dmg"),
     "macos-dmg-arm64": ("macos-15", "dmg", ".dmg"),

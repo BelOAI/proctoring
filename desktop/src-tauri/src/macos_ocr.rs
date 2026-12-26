@@ -103,6 +103,9 @@ impl MacOcrSampler {
     /// Enqueue a compact BGRA display sample without waiting for analysis.
     /// Each source has at most one pending image, with a total bound of four.
     pub(crate) fn submit(&mut self, frame: MacLiveFrame) {
+        if !crate::analysis_budget::screen() {
+            return;
+        }
         if frame.source_id.is_empty() || frame.timestamp_nanoseconds <= self.origin_nanoseconds {
             return;
         }
@@ -239,7 +242,7 @@ fn run_worker(
     pending: Arc<(Mutex<Pending>, Condvar)>,
     errors: Arc<Mutex<Vec<String>>>,
 ) {
-    let backend = discover_or_unavailable(&["eng", "rus", "bel"]);
+    let mut backend_cache = None;
     loop {
         let (job, dropped, closed) = {
             let mut state = pending.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -260,8 +263,14 @@ fn run_worker(
             }
             continue;
         };
+        if !crate::analysis_budget::screen() {
+            backend_cache = None;
+            continue;
+        }
+        let backend =
+            &**backend_cache.get_or_insert_with(|| discover_or_unavailable(&["eng", "rus", "bel"]));
         let output = if let Some(reason) = frame.invalid_reason {
-            failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
+            failed_output(backend, &frame.source_id, frame.captured_at_ms, reason)
         } else {
             match backend.availability() {
                 OcrAvailability::Unavailable(_) => backend.recognize(OcrRequest {
@@ -282,7 +291,7 @@ fn run_worker(
                         image: &image,
                     }),
                     Err(reason) => {
-                        failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
+                        failed_output(backend, &frame.source_id, frame.captured_at_ms, reason)
                     }
                 },
             }

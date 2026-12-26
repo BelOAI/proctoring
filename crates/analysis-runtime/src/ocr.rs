@@ -70,8 +70,7 @@ pub struct OcrProvenance {
     pub config_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct OcrWord {
     pub text: String,
     pub confidence: f32,
@@ -81,8 +80,7 @@ pub struct OcrWord {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct OcrOutput {
     pub source_id: String,
     pub captured_at_ms: i64,
@@ -91,6 +89,92 @@ pub struct OcrOutput {
     pub words: Vec<OcrWord>,
     pub provenance: OcrProvenance,
     pub reason: Option<String>,
+}
+
+// Deployment rules contain one numeric ID and a single Unicode word per
+// line. Exact token matching avoids substring hits such as "cat" in "catalog".
+pub struct KeywordRules(Vec<(u32, String)>);
+impl KeywordRules {
+    pub fn parse(input: &str) -> Result<Self, &'static str> {
+        let mut rules = std::collections::BTreeMap::new();
+        if input.len() > 8192 {
+            return Err("oversized OCR keyword configuration");
+        }
+        for line in input.lines().filter(|l| !l.trim().is_empty()) {
+            let (id, word) = line.split_once('=').ok_or("invalid OCR keyword")?;
+            let id = id.parse::<u32>().map_err(|_| "invalid OCR rule ID")?;
+            if word.is_empty()
+                || word.len() > 96
+                || !word.chars().all(char::is_alphanumeric)
+                || rules.len() >= 64
+                || rules.insert(id, word.to_lowercase()).is_some()
+            {
+                return Err("invalid or duplicate OCR rule");
+            }
+        }
+        Ok(Self(rules.into_iter().collect()))
+    }
+    pub fn matches(&self, text: &str) -> Vec<u32> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let words: std::collections::HashSet<_> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && w.len() <= 96)
+            .map(str::to_lowercase)
+            .collect();
+        self.0
+            .iter()
+            .filter_map(|(id, word)| words.contains(word).then_some(*id))
+            .collect()
+    }
+}
+
+impl OcrOutput {
+    pub fn rule_ids(&self) -> Vec<u32> {
+        static RULES: std::sync::OnceLock<KeywordRules> = std::sync::OnceLock::new();
+        RULES
+            .get_or_init(|| {
+                KeywordRules::parse(&std::env::var("PROCTORING_OCR_RULES").unwrap_or_default())
+                    .unwrap_or_else(|_| KeywordRules(Vec::new()))
+            })
+            .matches(&self.text)
+    }
+}
+
+#[test]
+fn exact_keyword_ids_are_sorted_bounded_and_language_aware() {
+    let rules = KeywordRules::parse("20=cat\n4=Сакрэт").unwrap();
+    assert_eq!(rules.matches("САКРЭТ catalog Сакрэт"), vec![4]);
+    assert_eq!(rules.matches("cat. сакрэт!"), vec![4, 20]);
+    for bad in ["1=a\n1=b", "bad=a", "42=", "1=two words"] {
+        assert!(KeywordRules::parse(bad).is_err());
+    }
+}
+
+// Raw recognition stays in the worker. No derived serialization or Debug
+// implementation may accidentally expose text, words, or a backend error.
+impl Serialize for OcrOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("OcrSummary", 6)?;
+        out.serialize_field("sourceId", &self.source_id)?;
+        out.serialize_field("capturedAtMs", &self.captured_at_ms)?;
+        out.serialize_field("status", &self.status)?;
+        out.serialize_field("wordCount", &self.words.len())?;
+        out.serialize_field("ruleIds", &self.rule_ids())?;
+        out.serialize_field("modelSha256", &self.provenance.model_sha256)?;
+        out.end()
+    }
+}
+
+impl std::fmt::Debug for OcrOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrOutput")
+            .field("status", &self.status)
+            .field("word_count", &self.words.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -868,6 +952,11 @@ mod tests {
         let output = parse_tsv(tsv, request(&image), provenance(), (100, 80)).unwrap();
         assert_eq!(output.status, OcrStatus::Complete);
         assert_eq!(output.text, "Hello");
+        let serialized = serde_json::to_value(&output).unwrap();
+        assert_eq!(serialized["wordCount"], 1);
+        assert!(serialized.get("words").is_none() && serialized.get("text").is_none());
+        assert!(!serialized.to_string().contains("Hello"));
+        assert!(!format!("{output:?}").contains("Hello"));
         assert_eq!(output.words.len(), 1);
         assert_eq!(output.words[0].left, 10);
         assert_eq!(output.words[0].confidence, 97.5);

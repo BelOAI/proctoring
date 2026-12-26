@@ -1234,6 +1234,20 @@ impl SegmentWriter {
             || self.recovery_marker.media_may_have_been_accepted == Some(false);
         self.recovery_marker.media_may_have_been_accepted = Some(true);
         if should_checkpoint {
+            // The upcoming packet has not reached the codec yet. Only bind
+            // bytes through the last successfully accepted input.
+            if matches!(self.kind, MediaKind::Audio { .. }) && self.units_written > 0 {
+                let observed = crate::audio_recovery::AudioCheckpoint::observe(
+                    &self.pending,
+                    self.recovery_marker.audio_binding(),
+                    self.last_timestamp_ns
+                        .saturating_sub(self.first_timestamp_ns)
+                        / 1_000_000,
+                );
+                if observed.is_some() {
+                    self.recovery_marker.audio_checkpoint = observed;
+                }
+            }
             self.checkpoint_proposed_acceptance(accepted_through_ns)?;
         }
         Ok(())
@@ -1427,6 +1441,8 @@ struct RecoveryMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     partial_media_present: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_checkpoint: Option<crate::audio_recovery::AudioCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     media_may_have_been_accepted: Option<bool>,
     recording_deadline: i64,
     format: String,
@@ -1434,6 +1450,20 @@ struct RecoveryMarker {
     state: String,
     started_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
+}
+
+impl RecoveryMarker {
+    fn audio_binding(&self) -> impl Serialize + '_ {
+        (
+            self.session_id,
+            &self.source_id,
+            self.object_id,
+            self.segment_index,
+            self.first_timestamp_nanoseconds,
+            self.timeline_origin_nanoseconds,
+            self.recording_deadline,
+        )
+    }
 }
 
 fn write_recovery_marker(
@@ -1456,6 +1486,7 @@ fn write_recovery_marker(
         first_timestamp_nanoseconds: timestamp_ns,
         timeline_origin_nanoseconds: Some(timeline_origin_ns),
         last_accepted_timestamp_exclusive_nanoseconds: None,
+        audio_checkpoint: None,
         partial_media_present: None,
         media_may_have_been_accepted: Some(false),
         recording_deadline: deadline,
@@ -1496,6 +1527,7 @@ fn write_finalized_marker(
             last_accepted_timestamp_exclusive_nanoseconds: Some(
                 last_accepted_timestamp_exclusive_nanoseconds,
             ),
+            audio_checkpoint: None,
             partial_media_present: Some(false),
             media_may_have_been_accepted: Some(true),
             recording_deadline,
@@ -1699,14 +1731,14 @@ fn recover_finalized_segments(
         };
         if was_pending && is_recoverable_interruption(&marker, session_id, object_id, deadline_unix)
         {
-            if let Some(prefix) = recoverable_interrupted_video_prefix_from_file(
+            if let Some(prefix) = recoverable_interrupted_media_prefix_from_file(
                 &media_path,
                 &marker,
                 session_id,
                 object_id,
                 deadline_unix,
             ) {
-                account_recovered_video_prefix(session_id, &marker_path, marker, prefix, journal)?;
+                account_recovered_media_prefix(session_id, &marker_path, marker, prefix, journal)?;
             } else {
                 account_interrupted_encoder(session_id, &marker_path, marker, true, journal)?;
             }
@@ -1930,7 +1962,7 @@ fn recover_finalized_segments(
     Ok(recovered)
 }
 
-struct RecoveredVideoPrefix {
+struct RecoveredMediaPrefix {
     object_id: Uuid,
     started_at_ms: i64,
     ended_at_ms: i64,
@@ -1939,13 +1971,13 @@ struct RecoveredVideoPrefix {
     bytes: Vec<u8>,
 }
 
-fn recoverable_interrupted_video_prefix_from_file(
+fn recoverable_interrupted_media_prefix_from_file(
     path: &Path,
     marker: &RecoveryMarker,
     session_id: Uuid,
     object_id: Uuid,
     deadline_unix: i64,
-) -> Option<RecoveredVideoPrefix> {
+) -> Option<RecoveredMediaPrefix> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file()
         || metadata.len() == 0
@@ -1962,46 +1994,43 @@ fn recoverable_interrupted_video_prefix_from_file(
     if bytes.len() as u64 != metadata.len() || bytes.len() > MAX_RECOVERY_MEDIA_BYTES {
         return None;
     }
-    recoverable_interrupted_video_prefix(&bytes, marker, session_id, object_id, deadline_unix)
+    recoverable_interrupted_media_prefix(&bytes, marker, session_id, object_id, deadline_unix)
 }
 
-/// Only video currently has an exact mapping from the fMP4 presentation span
-/// to capture time: the recorder assigns 30 fps slots and disables B frames.
-/// AAC priming, padding, and resampler delay prevent a safe audio mapping from
-/// the fields persisted in RecoveryMarker, so audio keeps the unavailable path.
-fn recoverable_interrupted_video_prefix(
+fn recoverable_interrupted_media_prefix(
     media: &[u8],
     marker: &RecoveryMarker,
     session_id: Uuid,
     object_id: Uuid,
     deadline_unix: i64,
-) -> Option<RecoveredVideoPrefix> {
-    if !is_recoverable_interruption(marker, session_id, object_id, deadline_unix)
-        || marker.content_type != "video/mp4"
-    {
+) -> Option<RecoveredMediaPrefix> {
+    if !is_recoverable_interruption(marker, session_id, object_id, deadline_unix) {
         return None;
     }
-    let kind = proctoring_contracts::fmp4::TrackKind::Video;
-    let prefix_len = proctoring_contracts::fmp4::recoverable_prefix(media, kind).ok()?;
-    if prefix_len > media.len() {
-        return None;
-    }
+    let (prefix_len, duration_ns) = if marker.content_type == "audio/mp4" {
+        let (len, ms) = marker
+            .audio_checkpoint
+            .as_ref()?
+            .recover(media, marker.audio_binding())?;
+        let ns = ms.checked_mul(1_000_000)?;
+        if marker.first_timestamp_nanoseconds.checked_add(ns)?
+            > marker.last_accepted_timestamp_exclusive_nanoseconds?
+        {
+            return None;
+        }
+        (len, ns)
+    } else {
+        let kind = proctoring_contracts::fmp4::TrackKind::Video;
+        let len = proctoring_contracts::fmp4::recoverable_prefix(media, kind).ok()?;
+        let duration = validate_fmp4_bytes(media.get(..len)?, kind).ok()?.duration;
+        let ns =
+            (u128::from(duration.ticks) * 1_000_000_000).div_ceil(u128::from(duration.timescale));
+        (len, u64::try_from(ns).ok()?)
+    };
     let bytes = media.get(..prefix_len)?.to_vec();
-    let validation = validate_fmp4_bytes(&bytes, kind).ok()?;
     let origin_ns = marker.timeline_origin_nanoseconds?;
     let accepted_ns = marker.last_accepted_timestamp_exclusive_nanoseconds?;
     let conservative_end_ns = accepted_ns.checked_add(RECOVERY_CHECKPOINT_INTERVAL_NS)?;
-    let allowed_duration_ns =
-        conservative_end_ns.checked_sub(marker.first_timestamp_nanoseconds)?;
-    let duration = validation.duration;
-    let duration_numerator_ns = u128::from(duration.ticks).checked_mul(1_000_000_000)?;
-    if duration_numerator_ns > u128::from(allowed_duration_ns) * u128::from(duration.timescale) {
-        return None;
-    }
-    let duration_ns = duration_numerator_ns
-        .checked_add(u128::from(duration.timescale).checked_sub(1)?)?
-        .checked_div(u128::from(duration.timescale))?;
-    let duration_ns = u64::try_from(duration_ns).ok()?;
     let media_end_ns = marker
         .first_timestamp_nanoseconds
         .checked_add(duration_ns)?;
@@ -2028,7 +2057,7 @@ fn recoverable_interrupted_video_prefix(
         return None;
     }
     let digest = Sha256::digest(&bytes);
-    Some(RecoveredVideoPrefix {
+    Some(RecoveredMediaPrefix {
         object_id: recovered_prefix_object_id(object_id, &digest),
         started_at_ms,
         ended_at_ms,
@@ -2056,14 +2085,14 @@ fn recovered_prefix_object_id(original_object_id: Uuid, digest: &[u8]) -> Uuid {
     Uuid::from_bytes(id)
 }
 
-fn account_recovered_video_prefix(
+fn account_recovered_media_prefix(
     session_id: Uuid,
     original_marker_path: &Path,
     mut marker: RecoveryMarker,
-    prefix: RecoveredVideoPrefix,
+    prefix: RecoveredMediaPrefix,
     journal: &Arc<Mutex<Journal>>,
 ) -> Result<(), String> {
-    let content_type = "video/mp4";
+    let content_type = marker.content_type.as_str();
     let source_id = marker.source_id.clone();
     let segment_index = marker.segment_index;
     let mut journal = journal
@@ -2834,6 +2863,31 @@ mod recovery_tests {
     }
 
     #[test]
+    fn interrupted_audio_requires_checkpoint_and_preserves_missing_tail() {
+        let fixture = include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-audio.mp4");
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let mut marker = interrupted_video_marker(session, object);
+        marker.source_id = "microphone:default".into();
+        marker.content_type = "audio/mp4".into();
+        let recover = |m: &RecoveryMarker| {
+            recoverable_interrupted_media_prefix(fixture, m, session, object, m.recording_deadline)
+        };
+        assert!(recover(&marker).is_none());
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::write(&path, fixture).unwrap();
+        let mark =
+            crate::audio_recovery::AudioCheckpoint::observe(&path, marker.audio_binding(), 1000);
+        std::fs::remove_file(path).unwrap();
+        marker.audio_checkpoint = mark;
+        let plan = recover(&marker).unwrap();
+        assert_eq!(plan.ended_at_ms, plan.started_at_ms + 978);
+        assert!(plan.conservative_end_at_ms > plan.ended_at_ms);
+        marker.source_id = "microphone:other".into();
+        assert!(recover(&marker).is_none());
+    }
+
+    #[test]
     fn interrupted_video_recovers_first_complete_fragment_and_ignores_truncated_second() {
         let fixture = include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-video.mp4");
         let boxes = top_level_boxes(fixture);
@@ -2860,7 +2914,7 @@ mod recovery_tests {
         let original_object_id = Uuid::new_v4();
         let marker = interrupted_video_marker(session_id, original_object_id);
 
-        let recovered = recoverable_interrupted_video_prefix(
+        let recovered = recoverable_interrupted_media_prefix(
             &interrupted,
             &marker,
             session_id,
@@ -2878,7 +2932,7 @@ mod recovery_tests {
         .is_ok());
         assert!(recovered.ended_at_ms > recovered.started_at_ms);
         assert!(recovered.conservative_end_at_ms >= recovered.ended_at_ms);
-        let retried = recoverable_interrupted_video_prefix(
+        let retried = recoverable_interrupted_media_prefix(
             &interrupted,
             &marker,
             session_id,
@@ -2916,7 +2970,7 @@ mod recovery_tests {
         let original_object_id = Uuid::new_v4();
         let marker = interrupted_video_marker(session_id, original_object_id);
 
-        assert!(recoverable_interrupted_video_prefix(
+        assert!(recoverable_interrupted_media_prefix(
             &interrupted,
             &marker,
             session_id,
@@ -2973,6 +3027,7 @@ mod recovery_tests {
             first_timestamp_nanoseconds: 5_000_000_000,
             timeline_origin_nanoseconds: Some(1_000_000_000),
             last_accepted_timestamp_exclusive_nanoseconds: None,
+            audio_checkpoint: None,
             partial_media_present: None,
             media_may_have_been_accepted: Some(false),
             recording_deadline: 2_000_000_000,

@@ -58,6 +58,23 @@ class LiveMediaSource(Enum):
     system_audio = 'system_audio'
 
 
+class RecoveryPolicy(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    face_presence: bool = False
+    screen_ocr: bool = False
+
+
+class DevicePolicy(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    require_camera: bool = True
+    require_microphone: bool = True
+    strict: bool = True
+
+
 class LiveMediaPolicy(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -472,6 +489,7 @@ class Kind(Enum):
     analysis_process_risk = 'analysis.process_risk'
     analysis_audio_level = 'analysis.audio_level'
     analysis_ocr_overload = 'analysis.ocr_overload'
+    analysis_capacity = 'analysis.capacity'
     analysis_ocr = 'analysis.ocr'
     analysis_gaze = 'analysis.gaze'
     analysis_face_presence = 'analysis.face_presence'
@@ -495,11 +513,75 @@ class ReviewTechnicalEventPage(BaseModel):
     next_sequence: int | None = Field(..., ge=1)
 
 
+class ReviewPlaylist(BaseModel):
+    source_id: str
+    object_ids: list[UUID] = Field(..., max_length=16)
+    start_ms: int
+    end_ms: int
+    manifest: str
+
+
+class Origin(Enum):
+    server = 'server'
+
+
+class Version(Enum):
+    integer_1 = 1
+
+
+class Detector(Enum):
+    face_presence = 'face_presence'
+    screen_ocr = 'screen_ocr'
+
+
 class MediaValidationStatus2(Enum):
     pending = 'pending'
     valid = 'valid'
     invalid = 'invalid'
     unavailable = 'unavailable'
+
+
+class Status2(Enum):
+    ocr = 'ocr'
+    face = 'face'
+    unavailable = 'unavailable'
+
+
+class RuleId(RootModel[int]):
+    root: int = Field(..., ge=0)
+
+
+class Reason(Enum):
+    decoder = 'decoder'
+    no_frame = 'no_frame'
+    model = 'model'
+    inference = 'inference'
+
+
+class Result(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    status: Status2
+    at_ms: int | None = None
+    count: int | None = Field(None, ge=0, le=32)
+    word_count: int | None = Field(None, ge=0, le=10000)
+    rule_ids: list[RuleId] | None = Field(None, max_length=64)
+    partial: bool | None = None
+    model_sha256: str | None = Field(None, pattern='^[a-fA-F0-9]{64}$')
+    reason: Reason | None = None
+
+
+class RecoveryWindow(BaseModel):
+    id: int
+    origin: Origin
+    version: Version
+    source_id: str
+    start_ms: int
+    end_ms: int
+    detector: Detector
+    media_validation_status: MediaValidationStatus2
+    result: Result | None = Field(...)
 
 
 class PlaybackItem(BaseModel):
@@ -592,6 +674,18 @@ class EvidenceReceipt(BaseModel):
     review_status: ReviewStatus
 
 
+class ReviewWindow(BaseModel):
+    duration_ms: int = Field(..., ge=0)
+    objects: list[PlaybackItem] = Field(..., max_length=500)
+    playlists: list[ReviewPlaylist]
+    coverage: list[CoverageRange]
+
+
+class RecoveryPage(BaseModel):
+    next_id: int | None = Field(...)
+    items: list[RecoveryWindow] = Field(..., max_length=500)
+
+
 class SessionCapabilities(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -614,4 +708,6 @@ class SessionCapabilities(BaseModel):
         ...,
         description='Host-issued policy for this admitted participant; null means process-risk sampling is not authorized or configured.',
     )
+    recovery_policy: RecoveryPolicy | None = None
+    device_policy: DevicePolicy | None = None
     live_media_policy: LiveMediaPolicy

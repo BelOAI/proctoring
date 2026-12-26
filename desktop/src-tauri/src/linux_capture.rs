@@ -128,6 +128,12 @@ impl LinuxProcessRiskWorker {
                 let cadence = Duration::from_secs(spec.snapshot_interval_secs as u64);
                 let origin = Instant::now();
                 loop {
+                    if !crate::analysis_budget::lightweight() {
+                        match stopped.recv_timeout(Duration::from_millis(500)) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            _ => break,
+                        }
+                    }
                     let timestamp_ns = capture_origin_ns.saturating_add(
                         origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     );
@@ -249,8 +255,24 @@ impl LinuxGazeAnalysisWorker {
             .spawn(move || {
                 let mut analyzer = GazeAnalyzer::new(source_id.as_str())
                     .expect("static camera source identifier is valid");
-                let backend = MediaPipeGazeBackend::discover_from_env().ok();
-                while let Ok(sample) = receiver.recv() {
+                let mut gaze = None;
+                loop {
+                    if !crate::analysis_budget::camera() {
+                        gaze = None;
+                    }
+                    let sample = match receiver.recv_timeout(Duration::from_millis(150)) {
+                        Ok(sample) => sample,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if !crate::analysis_budget::camera() {
+                        continue;
+                    }
+                    let backend = &*gaze
+                        .get_or_insert_with(|| MediaPipeGazeBackend::discover_from_env().ok());
+                    if !crate::analysis_budget::camera() {
+                        continue;
+                    }
                     let fitted = calibration
                         .lock()
                         .ok()
@@ -680,7 +702,8 @@ impl LinuxInputActivity {
         journal: &Arc<Mutex<Journal>>,
         session_id: Uuid,
     ) -> Result<(), String> {
-        if self.last_tick.elapsed() < INPUT_ACTIVITY_TICK {
+        if !crate::analysis_budget::lightweight() || self.last_tick.elapsed() < INPUT_ACTIVITY_TICK
+        {
             return Ok(());
         }
         self.last_tick = Instant::now();
@@ -1188,6 +1211,10 @@ fn push_audio_with_analysis(
     device_id: &str,
     message: AudioMessage,
 ) -> Result<(), String> {
+    if !crate::analysis_budget::lightweight() {
+        detectors.clear();
+        return recorder.push_audio(device_id, message);
+    }
     let mut analyses = Vec::with_capacity(2);
     let mut sample_window = None;
     match &message {
@@ -1670,10 +1697,10 @@ pub async fn linux_start_recording(
         expected_policy.as_ref(),
     )
     .await?;
-    let camera_ids = camera_device_ids.unwrap_or_else(|| camera_device_id.into_iter().collect());
+    let mut camera_ids =
+        camera_device_ids.unwrap_or_else(|| camera_device_id.into_iter().collect());
     let unique_cameras = camera_ids.iter().collect::<std::collections::HashSet<_>>();
-    if camera_ids.is_empty()
-        || camera_ids.len() > 16
+    if camera_ids.len() > 16
         || unique_cameras.len() != camera_ids.len()
         || camera_ids
             .iter()
@@ -1684,11 +1711,8 @@ pub async fn linux_start_recording(
             "Refresh the available cameras before starting recording.",
         ));
     }
-    if audio_sources.is_empty() || audio_sources.len() > 32 {
-        return Err(
-            "Recording requires at least one microphone and supports up to 32 total sources."
-                .into(),
-        );
+    if audio_sources.len() > 32 {
+        return Err("Recording supports up to 32 total sources.".into());
     }
     let mut selected = Vec::with_capacity(audio_sources.len());
     let mut devices = std::collections::HashSet::new();
@@ -1703,30 +1727,54 @@ pub async fn linux_start_recording(
         }
         selected.push((selection.device_id, role));
     }
-    if !selected
+    let microphones = selected
         .iter()
-        .any(|(_, role)| *role == AudioRole::Microphone)
+        .filter(|(_, role)| *role == AudioRole::Microphone)
+        .count();
+    // Display selection happens in the portal below and is checked there.
+    let rules = live_settings.policy.device_policy;
+    if (rules.require_camera && camera_ids.is_empty())
+        || (rules.require_microphone && microphones == 0)
     {
-        return Err("A microphone source must be selected to start recording.".into());
+        return Err(
+            "Refresh the required cameras and microphones before starting recording.".into(),
+        );
     }
+    let mut skipped = Vec::new();
     if capture_all {
+        if !rules.strict || camera_ids.is_empty() {
+            let inventory = linux_camera_devices().await?;
+            let available = inventory
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            skipped.extend(crate::live_policy::reconcile_inputs(
+                "camera",
+                camera_ids.iter().map(String::as_str),
+                available.iter().copied(),
+                rules.require_camera,
+                rules.strict,
+            )?);
+            camera_ids.retain(|id| available.contains(id.as_str()));
+        }
         let discovered = enumerate_audio_devices().map_err(|error| error.to_string())?;
-        let expected = discovered
+        let available = discovered
             .iter()
             .filter(|device| device.role == Some(AudioRole::Microphone))
             .map(|device| device.id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        let requested = selected
-            .iter()
-            .filter(|(_, role)| *role == AudioRole::Microphone)
-            .map(|(id, _)| id.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        if expected != requested {
-            return Err(ParticipantError::new(
-                FailureReason::DevicesChanged,
-                "The available microphones changed. Refresh devices and try again.",
-            ));
-        }
+        skipped.extend(crate::live_policy::reconcile_inputs(
+            "microphone",
+            selected
+                .iter()
+                .filter(|(_, role)| *role == AudioRole::Microphone)
+                .map(|(id, _)| id.as_str()),
+            available.iter().copied(),
+            rules.require_microphone,
+            rules.strict,
+        )?);
+        selected
+            .retain(|(id, role)| *role != AudioRole::Microphone || available.contains(id.as_str()));
     }
 
     let recording_deadline = {
@@ -1855,8 +1903,24 @@ pub async fn linux_start_recording(
             ));
         }
     }
-    let mut camera_portal =
-        match tokio::time::timeout(PORTAL_DEADLINE, PortalCameraSession::request_access()).await {
+    let cameras = camera_ids
+        .into_iter()
+        .map(|id| RecordedCameraStatus {
+            source_id: if capture_all {
+                crate::capture::device_source_id("camera", &id)
+            } else {
+                "camera:primary".into()
+            },
+            id,
+        })
+        .collect::<Vec<_>>();
+    if let Some(primary) = cameras.first() {
+        let mut camera_portal = match tokio::time::timeout(
+            PORTAL_DEADLINE,
+            PortalCameraSession::request_access(),
+        )
+        .await
+        {
             Ok(Ok(portal)) => portal,
             Ok(Err(error)) => {
                 drop(session);
@@ -1869,62 +1933,52 @@ pub async fn linux_start_recording(
                 return Err("The desktop camera consent request timed out.".into());
             }
         };
-    let camera_remote = match camera_portal.take_pipewire_remote() {
-        Ok(remote) => remote,
-        Err(error) => {
-            drop(camera_portal);
-            drop(session);
-            set_lifecycle_idle(&capture_state)?;
-            return Err(error.to_string().into());
-        }
-    };
-    let cameras = camera_ids
-        .into_iter()
-        .map(|id| RecordedCameraStatus {
-            source_id: if capture_all {
-                crate::capture::device_source_id("camera", &id)
+        let camera_remote = match camera_portal.take_pipewire_remote() {
+            Ok(remote) => remote,
+            Err(error) => {
+                drop(camera_portal);
+                drop(session);
+                set_lifecycle_idle(&capture_state)?;
+                return Err(error.to_string().into());
+            }
+        };
+        let camera_sources = cameras
+            .iter()
+            .map(|device| (device.id.clone(), device.source_id.clone()))
+            .collect();
+        let primary_camera = primary.id.clone();
+        let camera_clock = session.clock.clone();
+        let camera_attempt = tauri::async_runtime::spawn_blocking(move || {
+            if capture_all {
+                VideoCapture::start_all_cameras(camera_remote, camera_sources, camera_clock)
             } else {
-                "camera:primary".into()
-            },
-            id,
+                VideoCapture::start_camera(camera_remote, primary_camera, camera_clock)
+            }
         })
-        .collect::<Vec<_>>();
-    let camera_sources = cameras
-        .iter()
-        .map(|device| (device.id.clone(), device.source_id.clone()))
-        .collect();
-    let primary_camera = cameras[0].id.clone();
-    let camera_clock = session.clock.clone();
-    let camera_attempt = tauri::async_runtime::spawn_blocking(move || {
-        if capture_all {
-            VideoCapture::start_all_cameras(camera_remote, camera_sources, camera_clock)
-        } else {
-            VideoCapture::start_camera(camera_remote, primary_camera, camera_clock)
-        }
-    })
-    .await;
-    let camera = match camera_attempt {
-        Ok(Ok(camera)) => camera,
-        Ok(Err(error)) => {
-            drop(camera_portal);
-            drop(session);
-            set_lifecycle_idle(&capture_state)?;
-            return Err(format!("Could not start camera capture: {error}").into());
-        }
-        Err(error) => {
-            drop(camera_portal);
-            drop(session);
-            set_lifecycle_idle(&capture_state)?;
-            return Err(format!("camera capture worker failed during startup: {error}").into());
-        }
-    };
-    session.camera_portal = Some(camera_portal);
-    session.camera = Some(camera);
-    session.primary_camera = cameras[0].source_id.clone();
-    session.camera_sources = cameras
-        .iter()
-        .map(|camera| camera.source_id.clone())
-        .collect();
+        .await;
+        let camera = match camera_attempt {
+            Ok(Ok(camera)) => camera,
+            Ok(Err(error)) => {
+                drop(camera_portal);
+                drop(session);
+                set_lifecycle_idle(&capture_state)?;
+                return Err(format!("Could not start camera capture: {error}").into());
+            }
+            Err(error) => {
+                drop(camera_portal);
+                drop(session);
+                set_lifecycle_idle(&capture_state)?;
+                return Err(format!("camera capture worker failed during startup: {error}").into());
+            }
+        };
+        session.camera_portal = Some(camera_portal);
+        session.camera = Some(camera);
+        session.primary_camera = primary.source_id.clone();
+        session.camera_sources = cameras
+            .iter()
+            .map(|camera| camera.source_id.clone())
+            .collect();
+    }
     for (device_id, role) in &selected {
         let id = device_id.clone();
         let role = *role;
@@ -1990,6 +2044,7 @@ pub async fn linux_start_recording(
     let audio_for_event = selected.clone();
     let started_at_ns = session.clock.now_ns();
     let recorder_result = tauri::async_runtime::spawn_blocking(move || {
+        crate::live_policy::report_skipped(&journal, session_id, &skipped)?;
         let mut recorder = LinuxEvidenceRecorder::new(
             session_id,
             0, // Native monotonic timestamps already carry the session timeline offset.
@@ -2018,8 +2073,8 @@ pub async fn linux_start_recording(
 
     let capture_snapshot = RecordingCaptureSnapshot {
         session_id: Some(session_id),
-        camera_active: true,
-        camera_device_id: Some(cameras[0].id.clone()),
+        camera_active: !cameras.is_empty(),
+        camera_device_id: cameras.first().map(|device| device.id.clone()),
         cameras,
         portal_consent: session.display.portal_consent_status(),
         display_streams: session
@@ -2572,6 +2627,11 @@ fn recording_worker(
     let activity_clock = session.clock.clone();
     let capture_origin_ns = activity_clock.now_ns();
     let timeline_offset_ms = (capture_origin_ns / 1_000_000).min(i64::MAX as u64) as i64;
+    let _monitor = crate::analysis_budget::Monitor::start(
+        session_id,
+        Arc::clone(&analysis_journal),
+        timeline_offset_ms,
+    );
     let mut input_activity = LinuxInputActivity::start(capture_origin_ns);
     let process_risk = LinuxProcessRiskWorker::start(
         session_id,
@@ -2582,14 +2642,16 @@ fn recording_worker(
         process_risk_unavailable_reason,
     );
     let primary_camera = session.primary_camera.clone();
-    let mut gaze_analysis = LinuxGazeAnalysisWorker::start(
-        primary_camera.clone(),
-        session_id,
-        Arc::clone(&analysis_journal),
-        timeline_offset_ms,
-        capture_origin_ns,
-        Arc::clone(&gaze_calibration),
-    );
+    let mut gaze_analysis = (!primary_camera.is_empty()).then(|| {
+        LinuxGazeAnalysisWorker::start(
+            primary_camera.clone(),
+            session_id,
+            Arc::clone(&analysis_journal),
+            timeline_offset_ms,
+            capture_origin_ns,
+            Arc::clone(&gaze_calibration),
+        )
+    });
     let mut last_gaze_sample_ns = None;
     let mut audio_detectors = HashMap::<String, AudioLevelDetector>::new();
     let mut ocr_sampler = LinuxOcrSampler::start(session_id, Arc::clone(&analysis_journal));
@@ -2648,7 +2710,7 @@ fn recording_worker(
                 failures.push(error);
             }
         }
-        if let Some(camera) = &session.camera {
+        if let (Some(camera), Some(gaze_analysis)) = (&session.camera, gaze_analysis.as_mut()) {
             if let Ok(event) = camera.recv_timeout(Duration::ZERO) {
                 had_event = true;
                 let unavailable = match &event {
@@ -2700,7 +2762,7 @@ fn recording_worker(
                         let should_sample = last_gaze_sample_ns.is_none_or(|previous| {
                             frame.timestamp_ns.saturating_sub(previous) >= interval_ns
                         });
-                        if should_sample {
+                        if should_sample && crate::analysis_budget::camera() {
                             last_gaze_sample_ns = Some(frame.timestamp_ns);
                             match downsample_camera_frame_bgr(frame) {
                                 Ok(bgr) => {
@@ -2903,7 +2965,9 @@ fn recording_worker(
         failures.push(error);
     }
     drop(process_risk);
-    gaze_analysis.finish();
+    if let Some(mut worker) = gaze_analysis {
+        worker.finish();
+    }
     let ocr_warnings = ocr_sampler.finish();
     if stop_requested || deadline_reached {
         if let Err(error) = recorder.stop() {

@@ -53,6 +53,8 @@ impl TrackDuration {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidationReport {
+    /// Exclusive end of the validated initialization section for HLS byte ranges.
+    pub initialization_bytes: usize,
     pub duration: TrackDuration,
 }
 
@@ -522,6 +524,7 @@ pub fn validate(data: &[u8], kind: TrackKind) -> Result<()> {
 /// derived from `mdhd`, `tfdt`, `trun` sample durations, and composition offsets.
 pub fn inspect(data: &[u8], kind: TrackKind) -> Result<ValidationReport> {
     scan(data, kind, false).map(|scan| ValidationReport {
+        initialization_bytes: scan.initialization_bytes,
         duration: scan.duration,
     })
 }
@@ -534,6 +537,7 @@ pub fn recoverable_prefix(data: &[u8], kind: TrackKind) -> Result<usize> {
 }
 
 struct ScanResult {
+    initialization_bytes: usize,
     valid_bytes: usize,
     duration: TrackDuration,
 }
@@ -636,6 +640,7 @@ fn scan(data: &[u8], kind: TrackKind, recover: bool) -> Result<ScanResult> {
     )
     .map_err(|_| "track presentation duration is too large")?;
     Ok(ScanResult {
+        initialization_bytes: moov.offset + moov.header + moov.body.len(),
         valid_bytes: closed_end,
         duration: TrackDuration {
             ticks,

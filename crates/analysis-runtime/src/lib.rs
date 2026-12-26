@@ -5,6 +5,7 @@
 //! runtime or traineddata and reports provenance and unavailable states.
 
 pub mod activity;
+pub mod budget;
 pub mod face_presence;
 pub mod gaze;
 pub mod gaze_landmarks;

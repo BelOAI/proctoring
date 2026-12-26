@@ -51,7 +51,7 @@ jobs:
           docker exec ${{ job.services.postgres.id }} psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE platform_entitlements_test'
           bash scripts/configure-ci-ubuntu-apt.sh
           sudo apt-get update
-          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev pkg-config
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
       - name: Run server and worker tests against PostgreSQL
         run: |
           cargo fmt --all -- --check

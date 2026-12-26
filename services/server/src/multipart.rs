@@ -276,11 +276,14 @@ async fn grant_for_session(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(unauthorized)?;
-    let secret = URL_SAFE_NO_PAD.decode(bearer).map_err(|_| unauthorized())?;
+    let transfer = bearer.strip_prefix("transfer.");
+    let secret = URL_SAFE_NO_PAD
+        .decode(transfer.unwrap_or(bearer))
+        .map_err(|_| unauthorized())?;
     let row = sqlx::query_as::<_, (String, DateTime<chrono::Utc>, String, Vec<String>)>(
-        "SELECT credential_hash,upload_deadline,status,scopes FROM sessions WHERE id=$1",
+        "SELECT CASE WHEN $2 THEN transfer_hash ELSE credential_hash END,upload_deadline,status,scopes FROM sessions WHERE id=$1 AND (NOT $2 OR transfer_hash IS NOT NULL)",
     )
-    .bind(session_id)
+    .bind(session_id).bind(transfer.is_some())
     .fetch_optional(&state.db)
     .await
     .map_err(|_| unavailable())?

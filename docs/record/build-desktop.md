@@ -5,15 +5,7 @@ Build from the source revision paired with your API release on the target operat
 ## Configure the build
 
 1. [Register the native OIDC client](../integrate/connect-identity-provider.md). Use a public client with PKCE and the redirect URI `proctoring://oauth/callback`.
-2. Provide the following values through the build environment. The installed application uses these values to connect to your deployment.
-
-   | Variable | Value |
-   | --- | --- |
-   | `PROCTORING_OIDC_ISSUER` | The URL in the access token's `iss` claim. |
-   | `PROCTORING_OIDC_CLIENT_ID` | The public native client ID. |
-   | `PROCTORING_API_BASE` | The HTTPS API URL including `/v1`. |
-   | `PROCTORING_OIDC_AUDIENCE` | Optional audience parameter for the authorization request. Configure the same audience in the API. |
-   | `OIDC_PROCTORING_CLAIM_PATH` | Optional claim path. Match the server setting. The default is `ext.proctoring`. |
+2. Build a universal executable. Follow [the repack procedure](repack.md) to provision it before signing. Only the isolated CI harness uses build-time provider settings.
 
 3. Install the build dependencies for your operating system.
 
@@ -30,7 +22,7 @@ Build from the source revision paired with your API release on the target operat
 
    Use `dmg` for macOS or `nsis` for Windows. For PowerShell, enter the command on one line. This configuration produces an unsigned evaluation installer.
 
-5. Open the bundle path printed by Tauri. On a clean test device, [install the desktop app](install-desktop.md) and open **Session**. Verify **Continue in browser** opens your issuer and returns to an assigned test session.
+5. Use the matching provisioning target with `scripts/repack.py --stage` to export the universal input. Repack it using your configuration. On a clean test device, [install the desktop app](install-desktop.md) and open **Session**. Verify **Continue in browser** opens your issuer and returns to an assigned test session.
 
 ## Hand off to the final deployer
 

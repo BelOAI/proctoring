@@ -23,6 +23,8 @@ pub struct MacSource {
     pub id: String,
     pub label: String,
     pub kind: MacSourceKind,
+    #[serde(default)]
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

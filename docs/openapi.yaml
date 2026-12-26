@@ -444,7 +444,7 @@ paths:
     post:
       operationId: completeSessionManifest
       summary: Close capture and confirm that all expected evidence is stored
-      description: Requires an exact match between the final expected object IDs and all registered objects, with every object checksum-verified. This records capture and storage completion only; media validation and review remain pending. Identical retries return the original receipt; a conflicting manifest or incomplete object set returns 409.
+      description: Requires an exact match between the final expected object IDs and all registered objects, with every object checksum-verified. This records capture and storage completion. Media validation can already have finished. Identical retries return the original receipt; a conflicting manifest or incomplete object set returns 409.
       security:
         - SessionCredential: []
       parameters:
@@ -474,7 +474,7 @@ paths:
   /sessions/{session_id}/annotations:
     get:
       operationId: listReviewAnnotations
-      summary: List human-authored annotations for an explicitly entitled completed session
+      summary: List human-authored annotations for an authorized recording
       description: Requires a reviewer entitlement scoped to this session or its collection. Results contain no participant or reviewer identity and are ordered by immutable per-session sequence.
       security:
         - HostAccessToken: []
@@ -483,6 +483,8 @@ paths:
           name: session_id
           required: true
           schema: { type: string, format: uuid }
+        - { in: query, name: start_ms, description: Inclusive session offset. Supply both offsets for at most one hour., schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, description: Exclusive session offset., schema: { type: integer, minimum: 1 } }
         - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
@@ -531,11 +533,13 @@ paths:
     get:
       operationId: listTranscriptSegments
       summary: Read automated transcript segments
-      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence; use after_sequence as a stable cursor. Human notes are returned from the separate annotations endpoint."
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Results are ordered by per-session sequence; use after_sequence as a stable cursor. Human notes are returned from the separate annotations endpoint."
       security:
         - HostAccessToken: []
       parameters:
         - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, description: Inclusive session offset. Supply both offsets for at most one hour., schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, description: Exclusive session offset., schema: { type: integer, minimum: 1 } }
         - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
@@ -582,11 +586,13 @@ paths:
     get:
       operationId: listAutomatedFindings
       summary: Read automated detector results
-      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence and remain distinct from human annotations."
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Results are ordered by per-session sequence and remain distinct from human annotations."
       security:
         - HostAccessToken: []
       parameters:
         - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, description: Inclusive session offset. Supply both offsets for at most one hour., schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, description: Exclusive session offset., schema: { type: integer, minimum: 1 } }
         - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
@@ -633,11 +639,13 @@ paths:
     get:
       operationId: listReviewTechnicalEvents
       summary: Read time-anchored technical evidence
-      description: "Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings."
+      description: "Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings."
       security:
         - HostAccessToken: []
       parameters:
         - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, description: Inclusive session offset. Supply both offsets for at most one hour., schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, description: Exclusive session offset., schema: { type: integer, minimum: 1 } }
         - { in: query, name: after_sequence, schema: { type: integer, minimum: 0, default: 0 } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
@@ -651,6 +659,72 @@ paths:
         '403': { description: "Reviewer entitlement lacks review:read" }
         '404': { description: Session was not found }
         '409': { description: Session evidence is not closed and stored }
+  /sessions/{session_id}/review/window:
+    get:
+      operationId: getReviewWindow
+      summary: "Fetch verified fMP4 objects, HLS playlists and source coverage for up to five minutes"
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, required: true, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, required: true, schema: { type: integer, minimum: 1 } }
+        - { in: query, name: source_id, schema: { type: string, maxLength: 128 } }
+      responses:
+        '200':
+          description: Authorized review window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewWindow' }
+        '400': { description: Invalid window or too many objects. Narrow the interval. }
+        '401': { description: Invalid or expired grant }
+        '403': { description: Review forbidden }
+        '404': { description: Session or playable interval unavailable }
+        '409': { description: Recording cannot be reviewed }
+  /sessions/{session_id}/review/playlist.m3u8:
+    get:
+      operationId: getReviewPlaylist
+      summary: "Fetch the contiguous HLS run containing start_ms for a selected source within a five minute window"
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, required: true, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, required: true, schema: { type: integer, minimum: 1 } }
+        - { in: query, name: source_id, required: true, schema: { type: string, maxLength: 128 } }
+      responses:
+        '200':
+          description: Authorized review window
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+        '400': { description: Invalid window or too many objects. Narrow the interval. }
+        '401': { description: Invalid or expired grant }
+        '403': { description: Review forbidden }
+        '404': { description: Session or playable interval unavailable }
+        '409': { description: Recording cannot be reviewed }
+  /sessions/{session_id}/analysis/recovery:
+    get:
+      operationId: listRecoveryObservations
+      summary: "Read original detector gaps and their server observations for up to one hour"
+      security:
+        - HostAccessToken: []
+      parameters:
+        - { in: path, name: session_id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: start_ms, required: true, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: end_ms, required: true, schema: { type: integer, minimum: 1 } }
+        - { in: query, name: after_id, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200':
+          description: Authorized review window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryPage' }
+        '400': { description: Invalid window or too many objects. Narrow the interval. }
+        '401': { description: Invalid or expired grant }
+        '403': { description: Review forbidden }
+        '404': { description: Session or playable interval unavailable }
+        '409': { description: Recording cannot be reviewed }
   /sessions/{session_id}/playback:
     get:
       operationId: getPlaybackPage
@@ -1010,10 +1084,27 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ProcessRiskPolicy'
             - type: 'null'
+        recovery_policy: { $ref: '#/components/schemas/RecoveryPolicy' }
+        device_policy: { $ref: '#/components/schemas/DevicePolicy' }
         live_media_policy: { $ref: '#/components/schemas/LiveMediaPolicy' }
     LiveMediaSource:
       type: string
       enum: [screen_share, microphone, camera, system_audio]
+    RecoveryPolicy:
+      type: object
+      additionalProperties: false
+      description: Explicit consent for server recovery of skipped checks on submitted recordings. Both permissions default to false.
+      properties:
+        face_presence: { type: boolean, default: false }
+        screen_ocr: { type: boolean, default: false }
+    DevicePolicy:
+      type: object
+      additionalProperties: false
+      description: Missing settings require both devices and all additional inputs. Displays are always mandatory.
+      properties:
+        require_camera: { type: boolean, default: true }
+        require_microphone: { type: boolean, default: true }
+        strict: { type: boolean, default: true }
     LiveMediaPolicy:
       type: object
       description: Immutable host-issued source allowlist and live-viewing requirement. Camera and audio publication require a participant consent record bound to this session and policy version.
@@ -1351,7 +1442,7 @@ components:
       required: [sequence, kind, occurred_at_ms, summary, details]
       properties:
         sequence: { type: integer, minimum: 1 }
-        kind: { type: string, enum: [capture.started, capture.stopped, capture.interrupted, capture.deadline_reached, capture.source_started, capture.source_state, capture.source_failure, capture.source_unavailable, capture.coverage_gap, analysis.input_activity, analysis.process_risk, analysis.audio_level, analysis.ocr_overload, analysis.ocr, analysis.gaze, analysis.face_presence] }
+        kind: { type: string, enum: [capture.started, capture.stopped, capture.interrupted, capture.deadline_reached, capture.source_started, capture.source_state, capture.source_failure, capture.source_unavailable, capture.coverage_gap, analysis.input_activity, analysis.process_risk, analysis.audio_level, analysis.ocr_overload, analysis.capacity, analysis.ocr, analysis.gaze, analysis.face_presence] }
         occurred_at_ms: { type: integer }
         source_id: { type: string, maxLength: 128, nullable: true }
         state: { type: string, maxLength: 128, nullable: true }
@@ -1366,6 +1457,55 @@ components:
           maxItems: 500
           items: { $ref: '#/components/schemas/ReviewTechnicalEvent' }
         next_sequence: { type: integer, minimum: 1, nullable: true }
+    ReviewPlaylist:
+      type: object
+      required: [source_id, object_ids, start_ms, end_ms, manifest]
+      properties:
+        source_id: { type: string }
+        object_ids: { type: array, items: { type: string, format: uuid }, maxItems: 16 }
+        start_ms: { type: integer }
+        end_ms: { type: integer }
+        manifest: { type: string }
+    ReviewWindow:
+      type: object
+      required: [objects, playlists, coverage, duration_ms]
+      properties:
+        duration_ms: { type: integer, minimum: 0 }
+        objects: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/PlaybackItem' } }
+        playlists: { type: array, items: { $ref: '#/components/schemas/ReviewPlaylist' } }
+        coverage: { type: array, items: { $ref: '#/components/schemas/CoverageRange' } }
+    RecoveryPage:
+      type: object
+      required: [items, next_id]
+      properties:
+        next_id: { type: integer, nullable: true }
+        items: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/RecoveryWindow' } }
+    RecoveryWindow:
+      type: object
+      required: [id, origin, version, source_id, start_ms, end_ms, detector, media_validation_status, result]
+      properties:
+        id: { type: integer }
+        origin: { type: string, enum: [server] }
+        version: { type: integer, enum: [1] }
+        source_id: { type: string }
+        start_ms: { type: integer }
+        end_ms: { type: integer }
+        detector: { type: string, enum: [face_presence, screen_ocr] }
+        media_validation_status: { type: string, enum: [pending, valid, invalid, unavailable] }
+        result:
+          type: object
+          additionalProperties: false
+          nullable: true
+          required: [status]
+          properties:
+            status: { type: string, enum: [ocr, face, unavailable] }
+            at_ms: { type: integer }
+            count: { type: integer, minimum: 0, maximum: 32 }
+            word_count: { type: integer, minimum: 0, maximum: 10000 }
+            rule_ids: { type: array, maxItems: 64, items: { type: integer, minimum: 0 } }
+            partial: { type: boolean }
+            model_sha256: { type: string, pattern: '^[a-fA-F0-9]{64}$' }
+            reason: { type: string, enum: [decoder, no_frame, model, inference] }
     PlaybackItem:
       type: object
       required: [object_id, source_id, segment_index, started_at_ms, ended_at_ms, size_bytes, content_type, sha256, integrity_verification, media_validation_status]

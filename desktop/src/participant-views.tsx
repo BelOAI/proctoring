@@ -164,12 +164,15 @@ export function SessionRules({ status, error, deadline, busy, share, onShare, re
   </section>;
 }
 
-export function DeviceSetup({ platform, setup, devices, busy, onChange, refresh, notice }: {
-  platform: string; setup: Setup; devices: Devices; busy: boolean;
+export function DeviceSetup({ policy, platform, setup, devices, busy, onChange, refresh, notice }: {
+  policy?: PolicyStatus["policy"]; platform: string; setup: Setup; devices: Devices; busy: boolean;
   onChange: (update: Partial<Setup>) => void; refresh: () => void; notice?: Notice;
 }) {
   const { t } = useI18n();
-  const needsAccess = platform === "linux" && devices.cameras.length === 0;
+  const needsAccess = platform === "linux" && devices.cameraChecked === false;
+  const rules = policy?.devicePolicy;
+  const describe = (device: Device) => device.unavailable
+    ? { ...device, label: t("unavailableInput", { name: device.label }) } : device;
   return <Section title={t("recordingSources")}
     action={!needsAccess && <button type="button" onClick={refresh} disabled={busy}>
       {busy ? t("checkingDevices") : t("refreshDevices")}
@@ -179,14 +182,15 @@ export function DeviceSetup({ platform, setup, devices, busy, onChange, refresh,
         <DeviceRow label={t("displays")} devices={devices.displays.map(device => ({ ...device, label: deviceDisplayName(device, t) }))} empty={platform === "linux"
           ? t("selectEveryDisplay")
           : t("noDisplays")} />
-        <DeviceRow label={t("cameras")} devices={devices.cameras} empty={needsAccess
-          ? undefined : t("noCameras")}
+        <DeviceRow label={t("cameras")} devices={devices.cameras.map(describe)} empty={needsAccess
+          ? undefined : t(rules?.require_camera === false ? "optionalCamera" : "noCameras")}
           action={needsAccess && <><button type="button" disabled={busy} onClick={refresh}>
             {busy ? t("waitingPermissionBusy") : t("requestCamera")}
           </button><Feedback notice={notice} /></>} />
-        <DeviceRow label={t("microphones")} devices={devices.microphones}
-          empty={t("noMicrophones")} />
+        <DeviceRow label={t("microphones")} devices={devices.microphones.map(describe)}
+          empty={t(rules?.require_microphone === false ? "optionalMicrophone" : "noMicrophones")} />
       </dl>
+      {rules?.strict === false && <p className="muted">{t("permissiveInputs")}</p>}
       {platform !== "virtual" && <fieldset disabled={busy} className="device-options">
         {platform === "linux" ? <SelectField label={t("systemAudio")} devices={devices.audioMonitors}
           value={setup.systemAudio} placeholder={t("off")} onChange={systemAudio => onChange({ systemAudio })} />

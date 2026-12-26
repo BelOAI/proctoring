@@ -1,3 +1,12 @@
+# Docker database verification
+
+Run `bash scripts/test-postgres.sh` from the repository root. The script starts
+PostgreSQL 16 in a disposable Docker container, binds a random loopback port,
+and runs both Rust test suites against separate databases. It verifies that
+migrations ran, then stops the container. A missing Docker daemon fails the
+run. The host needs Docker, OpenSSL and the Rust toolchain. The test script
+never starts a host database server or reuses a configured database URL.
+
 # Synthetic control-plane load driver
 
 `synthetic_control_load.py` creates disposable RS256 OIDC credentials, admits

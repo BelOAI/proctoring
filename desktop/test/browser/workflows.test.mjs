@@ -1186,3 +1186,33 @@ test("message catalogs cover the same IDs and named parameters", async () => {
     assert.deepEqual(parameters(template), parameters(ru[id]), id);
   }
 });
+
+test("all desktop platforms apply organizer device minima without relaxing display rules", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(server.resolvedUrls.local[0]);
+  const results = await page.evaluate(async () => {
+    const { startRecordingBlocker } = await import("/src/desktop-workflow.ts");
+    const failures = [];
+    for (const platform of ["windows", "macos", "linux"]) {
+      for (let required = 0; required < 4; required++) {
+        for (let present = 0; present < 4; present++) {
+          for (const strict of [false, true]) {
+            const policy = { devicePolicy: { require_camera: !!(required & 1), require_microphone: !!(required & 2), strict } };
+            const check = (displays, rules) => startRecordingBlocker(
+              { capture: { platform, state: "ready" } }, { recorder: null, linux: null },
+              { status: "admitted", recordingDeadline: 4_000_000_000 },
+              { displays, cameras: present & 1 ? [{}] : [], microphones: present & 2 ? [{}] : [] }, {}, rules);
+            if ((!check([{}], policy)) !== ((present & required) === required)
+                || (!check([{}], undefined)) !== (present === 3)
+                || (platform !== "linux" && !check([], policy))) {
+              failures.push({ platform, required, present, strict });
+            }
+          }
+        }
+      }
+    }
+    return failures;
+  });
+  assert.deepEqual(results, []);
+});

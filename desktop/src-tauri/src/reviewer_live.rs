@@ -944,6 +944,7 @@ mod tests {
             session,
             policy: crate::live_policy::RecordingPolicy {
                 session_id: session,
+                device_policy: Default::default(),
                 version: 1,
                 required: false,
                 can_publish: true,

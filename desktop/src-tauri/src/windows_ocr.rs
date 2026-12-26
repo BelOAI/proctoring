@@ -172,6 +172,9 @@ impl WindowsOcrSampler {
         pixel_format: &str,
         pixels: &[u8],
     ) {
+        if !crate::analysis_budget::screen() {
+            return;
+        }
         if source_id.is_empty() || timestamp_ns == 0 {
             return;
         }
@@ -366,7 +369,7 @@ fn run_worker(
     dropped_samples: Arc<Mutex<HashMap<String, DroppedSample>>>,
     errors: Arc<Mutex<Vec<String>>>,
 ) {
-    let backend = discover_or_unavailable(&["eng", "rus", "bel"]);
+    let mut backend_cache = None;
     loop {
         let job = {
             let (queue_lock, wake_worker) = &*queue;
@@ -399,6 +402,12 @@ fn run_worker(
         for error in append_dropped_events(&journal, session_id, &dropped_samples) {
             record_worker_error(&errors, error);
         }
+        if !crate::analysis_budget::screen() {
+            backend_cache = None;
+            continue;
+        }
+        let backend =
+            &**backend_cache.get_or_insert_with(|| discover_or_unavailable(&["eng", "rus", "bel"]));
         let (output, timeline_offset_ns) = match job {
             OcrJob::Invalid {
                 source_id,
@@ -406,7 +415,7 @@ fn run_worker(
                 captured_at_ms,
                 reason,
             } => (
-                failed_output(&*backend, &source_id, captured_at_ms, reason),
+                failed_output(backend, &source_id, captured_at_ms, reason),
                 timeline_offset_ns,
             ),
             OcrJob::Frame(frame) => {
@@ -429,7 +438,7 @@ fn run_worker(
                             image: &image,
                         }),
                         Err(reason) => {
-                            failed_output(&*backend, &frame.source_id, frame.captured_at_ms, reason)
+                            failed_output(backend, &frame.source_id, frame.captured_at_ms, reason)
                         }
                     },
                 };

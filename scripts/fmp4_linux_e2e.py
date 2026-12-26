@@ -90,6 +90,16 @@ def assert_session_revision(snapshot: dict[str, Any], expected: int, phase: str)
     return observed
 
 
+def assert_upload_revision(snapshot: dict[str, Any], minimum: int, validated_limit: int,
+                           previous: int, phase: str) -> int:
+    # Every verification can now cause a concurrent media-validation revision.
+    # The final count still has to reconcile exactly after all workers finish.
+    observed = snapshot.get("revision")
+    if type(observed) is not int or observed <= previous or not minimum <= observed <= minimum + validated_limit:
+        raise RuntimeError(f"{phase} revision/outbox invariant failed at {observed!r}")
+    return observed
+
+
 def get_session_snapshot(api: str, session_id: str, credential: str) -> dict[str, Any]:
     status, body, _ = request(f"{api}/v1/sessions/{session_id}", "GET", credential)
     return expect(status, (200,), body, "session status read")
@@ -343,9 +353,9 @@ def inside_compose(args: argparse.Namespace) -> int:
                 if upload.get("object_id") != object_id or upload.get("state") != "uploading":
                     raise RuntimeError("evidence registration did not return the expected upload")
                 expected_session_revision += 1
-                observed_revision = assert_session_revision(
+                observed_revision = assert_upload_revision(
                     get_session_snapshot(api, session_id, credential), expected_session_revision,
-                    "evidence registration",
+                    len(e2e_objects), revision_checks[-1]["revision"], "evidence registration",
                 )
                 revision_checks.append({"stage": "evidence registration", "revision": observed_revision})
                 ack_ms = int(time.time() * 1000)
@@ -374,9 +384,9 @@ def inside_compose(args: argparse.Namespace) -> int:
                         or receipt.get("sha256") != fixture["sha256"]):
                     raise RuntimeError("storage receipt did not match uploaded bytes")
                 expected_session_revision += 1
-                observed_revision = assert_session_revision(
+                observed_revision = assert_upload_revision(
                     get_session_snapshot(api, session_id, credential), expected_session_revision,
-                    "storage verification",
+                    len(e2e_objects) + 1, revision_checks[-1]["revision"], "storage verification",
                 )
                 revision_checks.append({"stage": "storage verification", "revision": observed_revision})
                 window = {
@@ -412,12 +422,13 @@ def inside_compose(args: argparse.Namespace) -> int:
         if manifest_receipt.get("storage_status") != "complete" or manifest_receipt.get("object_count") != 4:
             raise RuntimeError("manifest receipt did not complete for all four verified fixtures")
         expected_session_revision += 1
-        observed_revision = assert_session_revision(
+        observed_revision = assert_upload_revision(
             get_session_snapshot(api, session_id, credential), expected_session_revision,
-            "manifest completion",
+            5, revision_checks[-1]["revision"], "manifest completion",
         )
         revision_checks.append({"stage": "manifest completion", "revision": observed_revision})
 
+        manifest_revision = observed_revision
         deadline = time.monotonic() + 90
         playback: dict[str, Any] = {}
         snapshot: dict[str, Any] = {}
@@ -607,7 +618,7 @@ def inside_compose(args: argparse.Namespace) -> int:
                 "analysis_task_annotation_denied": True, "analysis_heartbeat_rotates_credential": True,
                 "analysis_completion_retry_idempotent": True,
                 "session_revision_after_admission": 1,
-                "session_revision_after_manifest": expected_session_revision - 5,
+                "session_revision_after_manifest": manifest_revision,
                 "session_revision_after_validation": snapshot["revision"],
                 "admission_and_event_outbox_revisions_contiguous": True,
                 "session_revision_checkpoints": revision_checks,

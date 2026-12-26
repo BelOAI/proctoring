@@ -112,7 +112,7 @@ fn unix_time() -> Result<i64, String> {
 }
 
 fn api_base() -> Result<String, String> {
-    let value = option_env!("PROCTORING_API_BASE")
+    let value = crate::installation::api_base()
         .ok_or_else(|| "This branded build has no proctoring API configured.".to_owned())?;
     let url =
         Url::parse(value).map_err(|_| "Configured proctoring API URL is invalid.".to_owned())?;

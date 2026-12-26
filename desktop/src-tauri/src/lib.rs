@@ -1,9 +1,13 @@
+mod analysis_budget;
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
+mod audio_recovery;
 mod auth;
 mod capture;
 #[cfg(feature = "ci-installed-qualification")]
 mod demo_bench;
 #[cfg(feature = "ci-installed-qualification")]
 pub mod demo_recovery;
+mod installation;
 #[cfg(all(feature = "ci-virtual-capture", target_os = "linux"))]
 mod linux_virtual_fmp4;
 #[cfg(feature = "ci-virtual-capture")]
@@ -39,6 +43,7 @@ mod macos_live_publisher;
 #[cfg(target_os = "macos")]
 mod macos_process_risk;
 mod participant_error;
+mod portable;
 mod recording_preview;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod reviewer_live;
@@ -135,9 +140,9 @@ struct IntegrationAvailability {
 
 impl IntegrationAvailability {
     fn current(authorization: &auth::AuthorizationStatus) -> Self {
-        let configured = option_env!("PROCTORING_OIDC_ISSUER").is_some()
-            && option_env!("PROCTORING_OIDC_CLIENT_ID").is_some()
-            && option_env!("PROCTORING_API_BASE").is_some();
+        let configured = crate::installation::issuer().is_some()
+            && crate::installation::client_id().is_some()
+            && crate::installation::api_base().is_some();
         let admitted = authorization.state == "admitted";
         Self {
             state: if configured && admitted {
@@ -149,7 +154,7 @@ impl IntegrationAvailability {
             },
             blockers: if !configured {
                 vec![
-                    "Set PROCTORING_OIDC_ISSUER, PROCTORING_OIDC_CLIENT_ID, and PROCTORING_API_BASE for the organizer’s server.",
+                    "Obtain the configured distribution from your organizer.",
                     "The host identity provider must register proctoring://oauth/callback.",
                 ]
             } else if !admitted {
@@ -173,7 +178,10 @@ fn app_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(path) = demo_bench::database_path() {
         return Ok(path);
     }
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let mut dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if let Some(config) = installation::get() {
+        dir.push(config.namespace());
+    }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("proctoring.sqlite3"))
 }
@@ -201,7 +209,11 @@ fn desktop_status(
         journal.upload_totals().map_err(|e| e.to_string())?;
     Ok(DesktopStatus {
         version: env!("CARGO_PKG_VERSION"),
-        update_channel: option_env!("PROCTORING_UPDATE_CHANNEL").unwrap_or("unconfigured"),
+        update_channel: if portable::enabled() {
+            "portable"
+        } else {
+            option_env!("PROCTORING_UPDATE_CHANNEL").unwrap_or("unconfigured")
+        },
         capture: {
             #[cfg(feature = "ci-installed-qualification")]
             if demo_bench::enabled() {
@@ -343,6 +355,12 @@ fn recording_start_guard(
 
 #[tauri::command]
 fn check_update_safety(app: tauri::AppHandle) -> Result<(), ParticipantError> {
+    if portable::enabled() {
+        return Err(ParticipantError::new(
+            FailureReason::UpdateBlocked,
+            "Use the organizer's portable package to update this copy.",
+        ));
+    }
     if recording_active(&app)? {
         return Err(ParticipantError::new(
             FailureReason::UpdateBlocked,
@@ -416,6 +434,7 @@ fn process_deep_link(app: &tauri::AppHandle, value: &url::Url) {
 }
 
 pub fn run() {
+    installation::startup();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, _argv, _cwd| {}))
         .plugin(tauri_plugin_deep_link::init())
@@ -435,6 +454,10 @@ pub fn run() {
         .plugin(tauri_plugin_wdio::init())
         .plugin(tauri_plugin_wdio_webdriver::init());
     let builder = builder.setup(|app| {
+        if let (Some(config), Some(window)) = (installation::get(), app.get_webview_window("main"))
+        {
+            window.set_title(&format!("{} — {}", config.display_name, config.issuer))?;
+        }
         #[cfg(feature = "ci-installed-qualification")]
         app.manage(demo_bench::Bench::default());
         let mut db = open_db(app_db_path(app.handle()).map_err(std::io::Error::other)?)
@@ -481,7 +504,9 @@ pub fn run() {
         #[cfg(target_os = "linux")]
         app.manage(linux_live_publisher::LinuxLivePublisherState::default());
         #[cfg(any(target_os = "linux", all(debug_assertions, target_os = "windows")))]
-        app.deep_link().register_all()?;
+        if !portable::enabled() {
+            app.deep_link().register_all()?;
+        }
         if let Some(urls) = app.deep_link().get_current()? {
             for value in &urls {
                 process_deep_link(app.handle(), value);

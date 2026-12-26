@@ -235,7 +235,7 @@ function App() {
     void run("devices", platform === "linux" ? msg("waitingCamera") : msg("refreshingDevices"), async () => {
       const next = await readDevices(platform);
       const cameras = platform === "linux" ? await engine.linuxCameraDevices() : next.cameras;
-      setDevices({ ...next, cameras });
+      setDevices({ ...next, cameras, cameraChecked: true });
       devicesLoaded.current = true;
       return msg("devicesRefreshed");
     });
@@ -246,7 +246,7 @@ function App() {
     : pending.has("install") || currentAuthAction || evidenceBusy ? "waitOperation"
     : pending.has("devices") ? "checkingDevicesBlock"
     : !sessionAuthorized ? "signInBeforeStart"
-    : startRecordingBlocker(desktop.value, capture.value, session, devices, setup)
+    : startRecordingBlocker(desktop.value, capture.value, session, devices, setup, policy)
       || policyStartBlocker(policyStatus, policyRead.error);
 
   function beginRecording() {
@@ -564,7 +564,7 @@ function App() {
               busy={pending.has("start")} share={wantsLiveViewing}
               onShare={enabled => setLivePreference({ sessionId: policySessionId, enabled })}
               retry={() => void policyRead.refresh(true)} />}
-            <DeviceSetup platform={platform} setup={setup} devices={devices} busy={deviceLocked}
+            <DeviceSetup policy={policy} platform={platform} setup={setup} devices={devices} busy={deviceLocked}
               onChange={change => setSetup(current => ({ ...current, ...change }))} refresh={refreshDevices} notice={notices.devices} />
           </>}
         </>)}

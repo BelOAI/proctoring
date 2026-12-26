@@ -125,6 +125,7 @@ const REVIEW_EVENT_KINDS: &[&str] = &[
     "analysis.input_activity",
     "analysis.process_risk",
     "analysis.audio_level",
+    "analysis.capacity",
     "analysis.ocr_overload",
     "analysis.ocr",
     "analysis.gaze",
@@ -140,12 +141,12 @@ async fn list_technical_events(
     let context = review_context(&state, session_id, &headers, "review:read").await?;
     let (after, limit) = page_bounds(&query)?;
     let rows = sqlx::query_as::<_, (i64, String, i64, Value)>(
-        "SELECT sequence,event_type,(extract(epoch from occurred_at)*1000)::bigint,payload FROM session_events WHERE session_id=$1 AND sequence>$2 AND event_type=ANY($3) ORDER BY sequence LIMIT $4",
+        "SELECT sequence,event_type,review_start_ms,payload FROM session_events WHERE session_id=$1 AND sequence>$2 AND event_type=ANY($3) AND ($5::bigint IS NULL OR (review_start_ms<$6 AND (review_start_ms>=$5 OR review_end_ms>$5))) ORDER BY sequence LIMIT $4",
     )
     .bind(session_id)
     .bind(after)
     .bind(REVIEW_EVENT_KINDS)
-    .bind(limit + 1)
+    .bind(limit + 1).bind(query.start_ms).bind(query.end_ms)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -213,6 +214,7 @@ fn project_technical_event(
         "analysis.input_activity" => "Input activity sampled",
         "analysis.process_risk" => "Process risk rule matched",
         "analysis.audio_level" => "Audio level sampled",
+        "analysis.capacity" => "On-device analysis capacity changed",
         "analysis.ocr_overload" => "OCR analysis overloaded",
         "analysis.ocr" => "OCR analysis result",
         "analysis.gaze" => "Gaze analysis result",
@@ -221,7 +223,13 @@ fn project_technical_event(
     }
     .to_owned();
     let mut details = serde_json::Map::new();
-    if kind == "analysis.input_activity" {
+    if kind == "analysis.capacity" {
+        if let Some(level @ ("paused" | "lightweight" | "camera" | "screen")) =
+            payload["permittedThrough"].as_str()
+        {
+            details.insert("permitted_through".into(), Value::from(level));
+        }
+    } else if kind == "analysis.input_activity" {
         let counts = payload.get("counts").unwrap_or(&payload);
         for field in [
             "keyPresses",
@@ -256,6 +264,13 @@ fn project_technical_event(
             details.insert("matches".into(), Value::Array(safe));
         }
     } else if kind == "analysis.ocr" {
+        let summary = proctoring_contracts::ocr::summary(&payload);
+        if let Some(ids) = summary.get("ruleIds") {
+            details.insert("rule_ids".into(), ids.clone());
+        }
+        if let Some(hash) = summary.get("modelSha256") {
+            details.insert("model_sha256".into(), hash.clone());
+        }
         if let Some(count) = payload
             .get("wordCount")
             .or_else(|| payload.get("word_count"))
@@ -356,7 +371,7 @@ async fn review_context(
         return Err(unauthorized());
     }
     let row = sqlx::query_as::<_, (Uuid, String, String, i64, DateTime<Utc>)>(
-        "SELECT s.collection_id,s.status,s.storage_status,COALESCE((SELECT max((c.item->>'ended_at_ms')::bigint) FROM session_manifests m CROSS JOIN LATERAL jsonb_array_elements(m.coverage) AS c(item) WHERE m.session_id=s.id),0),s.retention_deadline FROM sessions s WHERE s.id=$1",
+        "SELECT s.collection_id,s.status,s.storage_status,COALESCE((SELECT duration_ms FROM session_manifests m WHERE m.session_id=s.id),0),s.retention_deadline FROM sessions s WHERE s.id=$1",
     )
     .bind(session_id)
     .fetch_optional(&state.db)
@@ -378,7 +393,9 @@ async fn review_context(
     if !permitted {
         return Err(forbidden());
     }
-    if row.1 != "completed" || row.2 != "complete" || row.3 <= 0 {
+    let active_review =
+        required_scope == "review:read" && matches!(row.1.as_str(), "recording" | "uploading");
+    if !active_review && (row.1 != "completed" || row.2 != "complete" || row.3 <= 0) {
         return Err(conflict());
     }
     if row.4 <= Utc::now() {
@@ -394,6 +411,8 @@ async fn review_context(
 
 #[derive(Deserialize)]
 struct PageQuery {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
     after_sequence: Option<i64>,
     limit: Option<i64>,
 }
@@ -401,7 +420,10 @@ struct PageQuery {
 fn page_bounds(query: &PageQuery) -> Result<(i64, i64), ApiError> {
     let after = query.after_sequence.unwrap_or(0);
     let limit = query.limit.unwrap_or(100);
-    if after < 0 || !(1..=PAGE_LIMIT).contains(&limit) {
+    if !crate::review::valid_bounds(query.start_ms, query.end_ms)
+        || after < 0
+        || !(1..=PAGE_LIMIT).contains(&limit)
+    {
         return Err(invalid_request());
     }
     Ok((after, limit))
@@ -416,11 +438,11 @@ async fn list_transcripts(
     let context = review_context(&state, session_id, &headers, "review:read").await?;
     let (after, limit) = page_bounds(&query)?;
     let rows = sqlx::query_as::<_, (Uuid, Uuid, i64, String, i64, i64, String, Option<String>, String, Value, i64)>(
-        "SELECT transcript_id,session_id,sequence,source_id,started_at_ms,ended_at_ms,text,language,status,provenance,extract(epoch from created_at)::bigint FROM transcript_segments WHERE session_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3",
+        "SELECT transcript_id,session_id,sequence,source_id,started_at_ms,ended_at_ms,text,language,status,provenance,extract(epoch from created_at)::bigint FROM transcript_segments WHERE session_id=$1 AND sequence>$2 AND ($4::bigint IS NULL OR (started_at_ms<$5 AND (started_at_ms>=$4 OR ended_at_ms>$4))) ORDER BY sequence LIMIT $3",
     )
     .bind(session_id)
     .bind(after)
-    .bind(limit + 1)
+    .bind(limit + 1).bind(query.start_ms).bind(query.end_ms)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -470,11 +492,11 @@ async fn list_findings(
     let context = review_context(&state, session_id, &headers, "review:read").await?;
     let (after, limit) = page_bounds(&query)?;
     let rows = sqlx::query_as::<_, (Uuid, Uuid, i64, String, i64, i64, Option<String>, Option<String>, String, Value, String, Value, i64)>(
-        "SELECT finding_id,session_id,sequence,source_id,started_at_ms,ended_at_ms,finding_type,severity,summary,details,status,provenance,extract(epoch from created_at)::bigint FROM automated_findings WHERE session_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3",
+        "SELECT finding_id,session_id,sequence,source_id,started_at_ms,ended_at_ms,finding_type,severity,summary,details,status,provenance,extract(epoch from created_at)::bigint FROM automated_findings WHERE session_id=$1 AND sequence>$2 AND ($4::bigint IS NULL OR (started_at_ms<$5 AND (started_at_ms>=$4 OR ended_at_ms>$4))) ORDER BY sequence LIMIT $3",
     )
     .bind(session_id)
     .bind(after)
-    .bind(limit + 1)
+    .bind(limit + 1).bind(query.start_ms).bind(query.end_ms)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -1003,6 +1025,8 @@ mod tests {
     fn bounds_pages_and_provenance() {
         assert_eq!(
             page_bounds(&PageQuery {
+                start_ms: None,
+                end_ms: None,
                 after_sequence: Some(10),
                 limit: Some(500)
             })
@@ -1011,6 +1035,8 @@ mod tests {
         );
         assert!(
             page_bounds(&PageQuery {
+                start_ms: None,
+                end_ms: None,
                 after_sequence: Some(-1),
                 limit: None
             })
@@ -1018,6 +1044,8 @@ mod tests {
         );
         assert!(
             page_bounds(&PageQuery {
+                start_ms: None,
+                end_ms: None,
                 after_sequence: None,
                 limit: Some(501)
             })

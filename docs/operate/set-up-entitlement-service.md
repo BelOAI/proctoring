@@ -99,3 +99,33 @@ liveness and `/readyz` checks PostgreSQL connectivity. A ready service does not
 prove the projection is current. Verify a consent-flow response using synthetic
 test data before enabling it for participants. See the [API contract](../platform-entitlements.openapi.yaml)
 and [host claim contract](../reference/claims-and-scopes.md).
+
+## Configure input requirements
+
+Apply the eligibility and server migrations before emitting the optional
+`device_policy` claim. The trusted host can set the same JSON object on a
+participant's eligibility row. For example, this policy allows a missing
+microphone and permits recording when an additional reviewed input becomes
+unavailable.
+
+```json
+{
+  "require_camera": true,
+  "require_microphone": false,
+  "strict": false
+}
+```
+
+Each omitted field defaults to true. Only booleans are accepted. The service
+rejects unknown fields. All active displays remain mandatory. An organizer
+cannot grant live publication or server analysis by relaxing device rules.
+Admission binds the resolved values to the session and rejects a retry with a
+different policy. Use upgraded clients for nondefault settings. Older clients
+may reject unfamiliar fields.
+
+Strict mode blocks a changed input inventory. Permissive mode requires the
+remaining inputs to satisfy the minima. A new device requires a fresh review.
+A skipped input at preflight produces a `capture.input_skipped` event with
+hashed identifiers. A permission or discovery error can still prevent Start.
+Windows and Linux can still block on a busy input discovered only while opening
+a capture stream.

@@ -258,7 +258,7 @@ export interface paths {
         put?: never;
         /**
          * Close capture and confirm that all expected evidence is stored
-         * @description Requires an exact match between the final expected object IDs and all registered objects, with every object checksum-verified. This records capture and storage completion only; media validation and review remain pending. Identical retries return the original receipt; a conflicting manifest or incomplete object set returns 409.
+         * @description Requires an exact match between the final expected object IDs and all registered objects, with every object checksum-verified. This records capture and storage completion. Media validation can already have finished. Identical retries return the original receipt; a conflicting manifest or incomplete object set returns 409.
          */
         post: operations["completeSessionManifest"];
         delete?: never;
@@ -275,7 +275,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List human-authored annotations for an explicitly entitled completed session
+         * List human-authored annotations for an authorized recording
          * @description Requires a reviewer entitlement scoped to this session or its collection. Results contain no participant or reviewer identity and are ordered by immutable per-session sequence.
          */
         get: operations["listReviewAnnotations"];
@@ -300,7 +300,7 @@ export interface paths {
         };
         /**
          * Read automated transcript segments
-         * @description Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence; use after_sequence as a stable cursor. Human notes are returned from the separate annotations endpoint.
+         * @description Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Results are ordered by per-session sequence; use after_sequence as a stable cursor. Human notes are returned from the separate annotations endpoint.
          */
         get: operations["listTranscriptSegments"];
         put?: never;
@@ -324,7 +324,7 @@ export interface paths {
         };
         /**
          * Read automated detector results
-         * @description Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Results are ordered by per-session sequence and remain distinct from human annotations.
+         * @description Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Results are ordered by per-session sequence and remain distinct from human annotations.
          */
         get: operations["listAutomatedFindings"];
         put?: never;
@@ -348,9 +348,60 @@ export interface paths {
         };
         /**
          * Read time-anchored technical evidence
-         * @description Requires reviewer entitlement with review:read for the exact session or its collection, a completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings.
+         * @description Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings.
          */
         get: operations["listReviewTechnicalEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/review/window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch verified fMP4 objects, HLS playlists and source coverage for up to five minutes */
+        get: operations["getReviewWindow"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/review/playlist.m3u8": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch the contiguous HLS run containing start_ms for a selected source within a five minute window */
+        get: operations["getReviewPlaylist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sessions/{session_id}/analysis/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read original detector gaps and their server observations for up to one hour */
+        get: operations["listRecoveryObservations"];
         put?: never;
         post?: never;
         delete?: never;
@@ -693,10 +744,28 @@ export interface components {
             retention_deadline: number;
             /** @description Host-issued policy for this admitted participant; null means process-risk sampling is not authorized or configured. */
             process_risk_policy: components["schemas"]["ProcessRiskPolicy"] | null;
+            recovery_policy?: components["schemas"]["RecoveryPolicy"];
+            device_policy?: components["schemas"]["DevicePolicy"];
             live_media_policy: components["schemas"]["LiveMediaPolicy"];
         };
         /** @enum {string} */
         LiveMediaSource: "screen_share" | "microphone" | "camera" | "system_audio";
+        /** @description Explicit consent for server recovery of skipped checks on submitted recordings. Both permissions default to false. */
+        RecoveryPolicy: {
+            /** @default false */
+            face_presence: boolean;
+            /** @default false */
+            screen_ocr: boolean;
+        };
+        /** @description Missing settings require both devices and all additional inputs. Displays are always mandatory. */
+        DevicePolicy: {
+            /** @default true */
+            require_camera: boolean;
+            /** @default true */
+            require_microphone: boolean;
+            /** @default true */
+            strict: boolean;
+        };
         /** @description Immutable host-issued source allowlist and live-viewing requirement. Camera and audio publication require a participant consent record bound to this session and policy version. */
         LiveMediaPolicy: {
             version: number;
@@ -985,7 +1054,7 @@ export interface components {
         ReviewTechnicalEvent: {
             sequence: number;
             /** @enum {string} */
-            kind: "capture.started" | "capture.stopped" | "capture.interrupted" | "capture.deadline_reached" | "capture.source_started" | "capture.source_state" | "capture.source_failure" | "capture.source_unavailable" | "capture.coverage_gap" | "analysis.input_activity" | "analysis.process_risk" | "analysis.audio_level" | "analysis.ocr_overload" | "analysis.ocr" | "analysis.gaze" | "analysis.face_presence";
+            kind: "capture.started" | "capture.stopped" | "capture.interrupted" | "capture.deadline_reached" | "capture.source_started" | "capture.source_state" | "capture.source_failure" | "capture.source_unavailable" | "capture.coverage_gap" | "analysis.input_activity" | "analysis.process_risk" | "analysis.audio_level" | "analysis.ocr_overload" | "analysis.capacity" | "analysis.ocr" | "analysis.gaze" | "analysis.face_presence";
             occurred_at_ms: number;
             source_id?: string | null;
             state?: string | null;
@@ -998,6 +1067,49 @@ export interface components {
         ReviewTechnicalEventPage: {
             items: components["schemas"]["ReviewTechnicalEvent"][];
             next_sequence: number | null;
+        };
+        ReviewPlaylist: {
+            source_id: string;
+            object_ids: string[];
+            start_ms: number;
+            end_ms: number;
+            manifest: string;
+        };
+        ReviewWindow: {
+            duration_ms: number;
+            objects: components["schemas"]["PlaybackItem"][];
+            playlists: components["schemas"]["ReviewPlaylist"][];
+            coverage: components["schemas"]["CoverageRange"][];
+        };
+        RecoveryPage: {
+            next_id: number | null;
+            items: components["schemas"]["RecoveryWindow"][];
+        };
+        RecoveryWindow: {
+            id: number;
+            /** @enum {string} */
+            origin: "server";
+            /** @enum {integer} */
+            version: 1;
+            source_id: string;
+            start_ms: number;
+            end_ms: number;
+            /** @enum {string} */
+            detector: "face_presence" | "screen_ocr";
+            /** @enum {string} */
+            media_validation_status: "pending" | "valid" | "invalid" | "unavailable";
+            result: {
+                /** @enum {string} */
+                status: "ocr" | "face" | "unavailable";
+                at_ms?: number;
+                count?: number;
+                word_count?: number;
+                rule_ids?: number[];
+                partial?: boolean;
+                model_sha256?: string;
+                /** @enum {string} */
+                reason?: "decoder" | "no_frame" | "model" | "inference";
+            } | null;
         };
         PlaybackItem: {
             /** Format: uuid */
@@ -1899,6 +2011,10 @@ export interface operations {
     listReviewAnnotations: {
         parameters: {
             query?: {
+                /** @description Inclusive session offset. Supply both offsets for at most one hour. */
+                start_ms?: number;
+                /** @description Exclusive session offset. */
+                end_ms?: number;
                 after_sequence?: number;
                 limit?: number;
             };
@@ -2022,6 +2138,10 @@ export interface operations {
     listTranscriptSegments: {
         parameters: {
             query?: {
+                /** @description Inclusive session offset. Supply both offsets for at most one hour. */
+                start_ms?: number;
+                /** @description Exclusive session offset. */
+                end_ms?: number;
                 after_sequence?: number;
                 limit?: number;
             };
@@ -2152,6 +2272,10 @@ export interface operations {
     listAutomatedFindings: {
         parameters: {
             query?: {
+                /** @description Inclusive session offset. Supply both offsets for at most one hour. */
+                start_ms?: number;
+                /** @description Exclusive session offset. */
+                end_ms?: number;
                 after_sequence?: number;
                 limit?: number;
             };
@@ -2282,6 +2406,10 @@ export interface operations {
     listReviewTechnicalEvents: {
         parameters: {
             query?: {
+                /** @description Inclusive session offset. Supply both offsets for at most one hour. */
+                start_ms?: number;
+                /** @description Exclusive session offset. */
+                end_ms?: number;
                 after_sequence?: number;
                 limit?: number;
             };
@@ -2331,6 +2459,189 @@ export interface operations {
                 content?: never;
             };
             /** @description Session evidence is not closed and stored */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getReviewWindow: {
+        parameters: {
+            query: {
+                start_ms: number;
+                end_ms: number;
+                source_id?: string;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized review window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewWindow"];
+                };
+            };
+            /** @description Invalid window or too many objects. Narrow the interval. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired grant */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Review forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session or playable interval unavailable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Recording cannot be reviewed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getReviewPlaylist: {
+        parameters: {
+            query: {
+                start_ms: number;
+                end_ms: number;
+                source_id: string;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized review window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.apple.mpegurl": string;
+                };
+            };
+            /** @description Invalid window or too many objects. Narrow the interval. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired grant */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Review forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session or playable interval unavailable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Recording cannot be reviewed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listRecoveryObservations: {
+        parameters: {
+            query: {
+                start_ms: number;
+                end_ms: number;
+                after_id?: number;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized review window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryPage"];
+                };
+            };
+            /** @description Invalid window or too many objects. Narrow the interval. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or expired grant */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Review forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session or playable interval unavailable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Recording cannot be reviewed */
             409: {
                 headers: {
                     [name: string]: unknown;

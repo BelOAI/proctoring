@@ -139,3 +139,31 @@ cargo test --locked --manifest-path services/platform-entitlements/Cargo.toml
 These tests apply embedded migrations and insert fixtures. Run them only against
 disposable databases. Confirm the CI database jobs remain required for changes
 to migrations and service behavior.
+
+## Upgrade OCR event storage
+
+Deploy the API migration and the updated ingestion and read paths before
+updating recorders. Older recorders may still send recognized words. Keep
+request body capture disabled at proxies and in application tracing. Upgrade
+the recorders before admitting any participant whose policy prohibits sending
+text. New clients suppress recognized text before writing their event queue.
+
+On a restricted database connection, run the read-only
+`scripts/ocr-inventory.sql` with a statement timeout appropriate to the
+database. It counts OCR rows and suspicious payload shapes in each table.
+A session can have copies in all three tables. The counts cannot establish
+whether a particular string contains personal data.
+
+If the count of unrecognized rows is positive, restrict exports and notify
+the data owner. Inventory downstream projections, log sinks, backups and
+replicas separately. With the owner's approval, rehearse replacement on a
+restricted restored copy using the same OCR projection as ingestion. Preserve
+event identity, order, timestamps, audit cursors and acknowledgements. Check
+replay and conflicts before applying an approved remediation to live data.
+Repeat the count after remediation and verify restoration procedures cannot
+reintroduce old exports. Do not print event bodies in a report.
+
+The upgrade filters historical audit and change responses and rewrites
+queued and acknowledged OCR payloads when the desktop journal opens.
+Historical server rows, SQLite free pages, WAL files and backups can retain
+prior bytes. The upgrade makes no guarantee of physical erasure.

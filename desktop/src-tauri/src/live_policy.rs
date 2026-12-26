@@ -9,10 +9,63 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecordingPolicy {
     pub session_id: Uuid,
+    #[serde(default)]
+    pub device_policy: proctoring_contracts::DevicePolicy,
     pub version: u32,
     pub required: bool,
     pub can_publish: bool,
     pub allowed_sources: Vec<LiveMediaSource>,
+}
+
+/// Only a previously reviewed input may disappear. Newly discovered inputs
+/// require a new inventory review. Display selection is checked separately.
+pub(crate) fn reconcile_inputs<'a>(
+    kind: &str,
+    reviewed: impl Iterator<Item = &'a str>,
+    usable: impl Iterator<Item = &'a str>,
+    required: bool,
+    strict: bool,
+) -> Result<Vec<String>, ParticipantError> {
+    use std::collections::BTreeSet;
+    let reviewed = reviewed.collect::<BTreeSet<_>>();
+    let usable = usable.collect::<BTreeSet<_>>();
+    if reviewed.len() > 32
+        || reviewed.iter().any(|id| id.is_empty() || id.len() > 2048)
+        || !usable.is_subset(&reviewed)
+        || (strict && reviewed != usable)
+        || (required && usable.is_empty())
+    {
+        return Err(ParticipantError::new(
+            FailureReason::DevicesChanged,
+            format!("Check the available {kind} devices and refresh the list before starting."),
+        ));
+    }
+    Ok(reviewed
+        .difference(&usable)
+        .map(|id| crate::capture::device_source_id(kind, id))
+        .collect())
+}
+
+pub(crate) fn report_skipped(
+    journal: &std::sync::Mutex<proctoring_client_core::Journal>,
+    session: Uuid,
+    skipped: &[String],
+) -> Result<(), String> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let details = serde_json::json!({"sourceIds":skipped,"reason":"unavailable_at_preflight"});
+    journal
+        .lock()
+        .map_err(|_| "Local evidence is unavailable.")?
+        .append_event_next(
+            session,
+            "capture.input_skipped",
+            crate::unix_time()?.saturating_mul(1000),
+            details.to_string().as_bytes(),
+        )
+        .map_err(|_| "Could not record the unavailable devices.".to_string())?;
+    Ok(())
 }
 
 impl RecordingPolicy {
@@ -30,6 +83,7 @@ impl RecordingPolicy {
         }
         Ok(Self {
             session_id: capabilities.session_id,
+            device_policy: capabilities.device_policy,
             version: policy.version,
             required: policy.required,
             can_publish,
@@ -142,9 +196,32 @@ fn validate_start(
 mod tests {
     use super::*;
 
+    #[test]
+    fn permissive_recheck_only_omits_unavailable_inputs_above_the_minimum() {
+        let run = |actual: &[&str], required, strict| {
+            reconcile_inputs(
+                "camera",
+                ["a", "b"].into_iter(),
+                actual.iter().copied(),
+                required,
+                strict,
+            )
+        };
+        assert!(run(&["a", "b"], true, true).unwrap().is_empty());
+        assert!(run(&["a"], true, true).is_err());
+        assert_eq!(
+            run(&["a"], true, false).unwrap(),
+            vec![crate::capture::device_source_id("camera", "b")]
+        );
+        assert!(run(&[], true, false).is_err());
+        assert!(run(&["a", "c"], false, false).is_err());
+        assert_eq!(run(&[], false, false).unwrap().len(), 2);
+    }
+
     fn policy(required: bool) -> RecordingPolicy {
         RecordingPolicy {
             session_id: Uuid::new_v4(),
+            device_policy: Default::default(),
             version: 1,
             required,
             can_publish: true,

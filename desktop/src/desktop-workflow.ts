@@ -6,9 +6,9 @@ import {
   type WindowsRecordingStatus,
 } from "./engine";
 
-export type Device = { id: string; label: string };
+export type Device = { id: string; label: string; unavailable?: boolean };
 type Display = Device & { dimensions?: { number: number; width: string; height: string } };
-export type Devices = { displays: Display[]; cameras: Device[]; microphones: Device[]; audioMonitors: Device[]; defaultSystemAudio: string };
+export type Devices = { cameraChecked?: boolean; displays: Display[]; cameras: Device[]; microphones: Device[]; audioMonitors: Device[]; defaultSystemAudio: string };
 export type Setup = { systemAudio: string };
 export const emptyDevices: Devices = { displays: [], cameras: [], microphones: [], audioMonitors: [], defaultSystemAudio: "" };
 export const emptySetup: Setup = { systemAudio: "" };
@@ -89,6 +89,7 @@ export async function readDevices(platform: string): Promise<Devices> {
     const audio = await engine.linuxAudioDevices();
     return {
       ...emptyDevices,
+      cameraChecked: false,
       microphones: audio.filter(device => device.role === "microphone"),
       audioMonitors: audio.filter(device => device.role === "systemAudio"),
       defaultSystemAudio: audio.find(device => device.defaultMonitor)?.id ?? "",
@@ -113,7 +114,7 @@ export function policyStartBlocker(status: PolicyStatus | null, error: Failure |
 }
 
 export function startRecordingBlocker(status: DesktopStatus | null, capture: Capture | null,
-  session: LocalSession | undefined, devices: Devices, setup: Setup) {
+  session: LocalSession | undefined, devices: Devices, setup: Setup, policy?: RecordingPolicy) {
   if (!status || !capture) return "checkingRecorderBlock";
   const platform = status.capture.platform;
   if (!supportsCapture(platform) || ["unavailable", "not_implemented"].includes(status.capture.state)) {
@@ -123,9 +124,15 @@ export function startRecordingBlocker(status: DesktopStatus | null, capture: Cap
   if (session?.status !== "admitted") return "chooseAdmitted";
   if (session.recordingDeadline <= 0) return "noRecordingWindow";
   if (deadlinePassed(session.recordingDeadline)) return "windowClosed";
-  if (platform === "linux" && !devices.cameras.length) return "cameraAccessBeforeStart";
-  if (!devices.cameras.length) return "connectCamera";
-  if (!devices.microphones.length) return "connectMicrophone";
+  const rules = policy?.devicePolicy;
+  if (platform === "linux" && devices.cameraChecked === false) return "cameraAccessBeforeStart";
+  if (rules?.strict !== false && [...devices.cameras, ...devices.microphones].some(device => device.unavailable)) {
+    return "refreshUnavailableInputs";
+  }
+  if (!devices.cameras.some(device => !device.unavailable) && rules?.require_camera !== false) {
+    return platform === "linux" && !devices.cameraChecked ? "cameraAccessBeforeStart" : "connectCamera";
+  }
+  if (!devices.microphones.some(device => !device.unavailable) && rules?.require_microphone !== false) return "connectMicrophone";
   if (platform !== "linux" && !devices.displays.length) return "connectDisplay";
   if (platform === "linux" && setup.systemAudio
     && !devices.audioMonitors.some(device => device.id === setup.systemAudio)) {

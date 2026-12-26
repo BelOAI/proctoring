@@ -103,6 +103,12 @@ impl MacProcessRiskWorker {
                 let cadence = Duration::from_secs(spec.snapshot_interval_secs as u64);
                 let sampler_origin = Instant::now();
                 loop {
+                    if !crate::analysis_budget::lightweight() {
+                        match stopped.recv_timeout(Duration::from_millis(500)) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            _ => break,
+                        }
+                    }
                     let timestamp_ns = capture_origin_ns.saturating_add(
                         sampler_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     );

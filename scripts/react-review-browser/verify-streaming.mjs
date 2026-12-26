@@ -76,14 +76,23 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
               url: `http://${request.headers.host}/media/${file}`,
             });
             const renewed = url.searchParams.has("renewed");
-            json({
-              objects: [
+            const objects = [
                 item("camera-start", "camera:0", 0, 5000, "video"),
                 item("camera-next", "camera:0", 5000, 10000, "next"),
                 item("camera-later", "camera:0", 11000, 16000, "historical"),
                 item("screen", "screen:0", 0, 5000, renewed ? "screen" : "expired"),
                 item("microphone", "mic:0", 0, 5000, "audio"),
-              ],
+              ];
+            // This fixture stands in for the API, including its per-run HLS manifests.
+            const playlists = [[objects[0], objects[1]], [objects[2]], [objects[3]], [objects[4]]].map(run => ({
+              source_id: run[0].source_id, start_ms: run[0].started_at_ms, end_ms: run.at(-1).ended_at_ms,
+              object_ids: run.map(object => object.object_id),
+              manifest: ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:5",
+                ...run.flatMap(({url}, index) => [...(index ? ["#EXT-X-DISCONTINUITY"] : []),
+                  `#EXT-X-MAP:URI="${url}"`, "#EXTINF:5.000,", url]),
+                "#EXT-X-ENDLIST", ""].join("\n"),
+            }));
+            json({ objects, playlists,
               coverage: [{ source_id: "camera:0", started_at_ms: 10000, ended_at_ms: 11000, state: "gap" }],
               annotations: notes, transcripts: [], findings: [], technical_events: [],
             });

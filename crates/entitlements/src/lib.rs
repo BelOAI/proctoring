@@ -7,7 +7,7 @@
 //! those values and derives the upload deadline; it has no upload-deadline
 //! input, so a client cannot extend that boundary through this API.
 
-use proctoring_contracts::{LiveMediaPolicy, LiveMediaSource};
+use proctoring_contracts::{DevicePolicy, LiveMediaPolicy, LiveMediaSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -59,6 +59,13 @@ pub struct ParticipantEntitlement {
     /// server's screen-share-only compatibility policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_media_policy: Option<LiveMediaPolicy>,
+    #[serde(default, skip_serializing_if = "DevicePolicy::is_default")]
+    pub device_policy: DevicePolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "proctoring_contracts::RecoveryPolicy::disabled"
+    )]
+    pub recovery_policy: proctoring_contracts::RecoveryPolicy,
 }
 
 /// Version-1 host-issued process-risk configuration. Names are exact
@@ -105,6 +112,8 @@ pub struct TrustedParticipantPolicy {
     /// Optional source allowlist. Supplying one requires `live:publish`;
     /// optional media sources still require separate participant consent.
     pub live_media_policy: Option<LiveMediaPolicy>,
+    pub device_policy: DevicePolicy,
+    pub recovery_policy: proctoring_contracts::RecoveryPolicy,
 }
 
 /// A validated claim tied to the subject that the host resolved. `subject`
@@ -256,6 +265,8 @@ pub fn build_participant_entitlement(
                 retention_deadline: policy.retention_deadline,
                 process_risk_policy: policy.process_risk_policy,
                 live_media_policy: policy.live_media_policy,
+                device_policy: policy.device_policy,
+                recovery_policy: policy.recovery_policy,
             }],
         },
     })
@@ -363,6 +374,8 @@ mod tests {
             retention_deadline: 1_900_000_000 + UPLOAD_GRACE_SECONDS + 60,
             process_risk_policy: None,
             live_media_policy: None,
+            device_policy: Default::default(),
+            recovery_policy: Default::default(),
         }
     }
 

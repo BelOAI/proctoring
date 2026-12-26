@@ -400,9 +400,11 @@ pub async fn windows_recording_start(
     )
     .await?;
     validate_displays(&display_ids, if capture_all { 32 } else { 4 })?;
-    if camera_device_id.trim().is_empty() || !microphone {
+    if !capture_all && (camera_device_id.trim().is_empty() || !microphone) {
         return Err("A camera and microphone must be available to start recording.".into());
     }
+    let rules = live_settings.policy.device_policy;
+    let mut skipped = Vec::new();
     let (cameras, microphones) = if capture_all {
         let inventory = tauri::async_runtime::spawn_blocking(windows_capture_devices)
             .await
@@ -422,22 +424,28 @@ pub async fn windows_recording_start(
                 "The available displays changed. Refresh devices and try again.",
             ));
         }
-        for (discovered, requested) in [
-            (&inventory.cameras, camera_device_ids.as_deref()),
-            (&inventory.microphones, microphone_device_ids.as_deref()),
+        for (kind, discovered, reviewed, required) in [
+            (
+                "camera",
+                &inventory.cameras,
+                camera_device_ids.as_deref(),
+                rules.require_camera,
+            ),
+            (
+                "microphone",
+                &inventory.microphones,
+                microphone_device_ids.as_deref(),
+                rules.require_microphone,
+            ),
         ] {
-            let expected = discovered
-                .iter()
-                .map(|source| source.id.as_str())
-                .collect::<HashSet<_>>();
-            if requested.map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>())
-                != Some(expected)
-            {
-                return Err(ParticipantError::new(
-                    FailureReason::DevicesChanged,
-                    "The available cameras or microphones changed. Refresh devices and try again.",
-                ));
-            }
+            let reviewed = reviewed.ok_or("Refresh the device list.")?;
+            skipped.extend(crate::live_policy::reconcile_inputs(
+                kind,
+                reviewed.iter().map(String::as_str),
+                discovered.iter().map(|device| device.id.as_str()),
+                required,
+                rules.strict,
+            )?);
         }
         let to_recorded = |kind, device: CameraSource| RecordedInput {
             source_id: crate::capture::device_source_id(kind, &device.id),
@@ -456,9 +464,12 @@ pub async fn windows_recording_start(
             .collect::<Vec<_>>();
         cameras.sort_by(|a, b| a.id.cmp(&b.id));
         microphones.sort_by(|a, b| a.id.cmp(&b.id));
-        if cameras.is_empty() || microphones.is_empty() {
-            return Err("A camera and microphone must be available to start recording.".into());
-        }
+        live_settings.policy.device_policy.check(
+            display_ids.len(),
+            cameras.len(),
+            microphones.len(),
+            false,
+        )?;
         if display_ids.len() + cameras.len() + microphones.len() + usize::from(system_audio) > 32 {
             return Err("Recording supports up to 32 simultaneous sources.".into());
         }
@@ -564,6 +575,7 @@ pub async fn windows_recording_start(
         .join("evidence")
         .join("windows");
     let journal = Arc::clone(&desktop.journal);
+    crate::live_policy::report_skipped(&journal, session_uuid, &skipped)?;
     let live_tap = state.live_tap.clone();
     let live_camera_tap = state.live_camera_tap.clone();
     let live_audio_tap = state.live_audio_tap.clone();
@@ -593,8 +605,8 @@ pub async fn windows_recording_start(
         display_ids: display_ids.clone(),
         camera_device_id: cameras.first().map(|device| device.id.clone()),
         cameras,
+        microphone_captured: !microphones.is_empty(),
         microphones,
-        microphone_captured: microphone,
         system_audio_captured: system_audio,
         ..WindowsRecordingStatus::default()
     }));

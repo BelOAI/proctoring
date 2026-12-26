@@ -48,7 +48,7 @@ struct Claim {
 
 #[derive(Debug)]
 enum Outcome {
-    Valid,
+    Valid(Option<i64>),
     Invalid(String),
     Unavailable(String),
     Retry(String),
@@ -143,11 +143,11 @@ async fn run_one(state: &ValidationState) -> Result<bool, String> {
             tracing::warn!(session_id=%claim.session_id, object_id=%claim.object_id, attempt=claim.attempt, %reason, "media validation will retry");
         }
         Outcome::Retry(reason) => {
-            finish(state, &claim, "unavailable", reason).await?;
+            finish(state, &claim, "unavailable", reason, None).await?;
         }
-        Outcome::Valid => finish(state, &claim, "valid", "").await?,
-        Outcome::Invalid(reason) => finish(state, &claim, "invalid", reason).await?,
-        Outcome::Unavailable(reason) => finish(state, &claim, "unavailable", reason).await?,
+        Outcome::Valid(init) => finish(state, &claim, "valid", "", *init).await?,
+        Outcome::Invalid(reason) => finish(state, &claim, "invalid", reason, None).await?,
+        Outcome::Unavailable(reason) => finish(state, &claim, "unavailable", reason, None).await?,
     }
     Ok(true)
 }
@@ -190,7 +190,7 @@ fn probe_executable(path: &str) -> bool {
 
 async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
     let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32, Option<String>)>(
-        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.state='verified' AND e.media_validation_status='pending' AND s.storage_status='complete' AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
+        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.state='verified' AND e.media_validation_status='pending' AND s.status IN ('recording','uploading','completed') AND s.retention_deadline>now() AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
     )
     .fetch_optional(&state.db)
     .await
@@ -340,7 +340,7 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
                             "fMP4 media track exceeds the 30-second profile limit plus AAC-LC priming and final-frame padding".into(),
                         )
                     }
-                    Ok(_) => Outcome::Valid,
+                    Ok(report) => Outcome::Valid(Some(report.initialization_bytes as i64)),
                     Err(error) => Outcome::Invalid(error.into()),
                 };
             }
@@ -456,8 +456,8 @@ fn run_ffprobe(ffprobe: &str, path: &Path, content_type: &str) -> Outcome {
         .iter()
         .any(|stream| stream.codec_type == "audio");
     match content_type {
-        "video/mp4" if has_video => Outcome::Valid,
-        "audio/mp4" if has_audio => Outcome::Valid,
+        "video/mp4" if has_video => Outcome::Valid(None),
+        "audio/mp4" if has_audio => Outcome::Valid(None),
         "video/mp4" => Outcome::Invalid("video/mp4 evidence has no video stream".into()),
         "audio/mp4" => Outcome::Invalid("audio/mp4 evidence has no audio stream".into()),
         _ => Outcome::Invalid("content type is not a supported MP4 evidence type".into()),
@@ -477,10 +477,17 @@ async fn finish(
     claim: &Claim,
     status: &str,
     reason: &str,
+    init: Option<i64>,
 ) -> Result<(), String> {
     let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
-    let updated = sqlx::query("UPDATE evidence_objects SET media_validation_status=$3,media_validation_error=NULLIF($4,''),media_validation_lease_until=NULL,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending' AND media_validation_attempts=$5")
-        .bind(claim.session_id).bind(claim.object_id).bind(status).bind(truncate_error(reason)).bind(claim.attempt)
+    // Take the session lock before the object, just like manifest completion.
+    sqlx::query("SELECT id FROM sessions WHERE id=$1 FOR UPDATE")
+        .bind(claim.session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    let updated = sqlx::query("UPDATE evidence_objects SET initialization_bytes=$6,media_validation_status=$3,media_validation_error=NULLIF($4,''),media_validation_lease_until=NULL,updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='verified' AND media_validation_status='pending' AND media_validation_attempts=$5")
+        .bind(claim.session_id).bind(claim.object_id).bind(status).bind(truncate_error(reason)).bind(claim.attempt).bind(init)
         .execute(&mut *tx).await.map_err(|error| error.to_string())?.rows_affected();
     if updated == 0 {
         tx.rollback().await.map_err(|error| error.to_string())?;
@@ -497,17 +504,34 @@ async fn finish(
         .bind(claim.session_id).bind(object_revision).bind(claim.object_id).bind(status).bind(truncate_error(reason))
         .execute(&mut *tx).await.map_err(|error| error.to_string())?;
 
+    update_status(&mut tx, claim.session_id).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn truncate_error(value: &str) -> String {
+    value.chars().take(512).collect()
+}
+
+// Also called when the last object was validated before manifest submission.
+// A single invalid object cannot release the job while others remain pending.
+pub async fn update_status(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session_id: Uuid,
+) -> Result<(), String> {
     let session = sqlx::query_as::<_, (String, String)>(
         "SELECT storage_status,media_validation_status FROM sessions WHERE id=$1 FOR UPDATE",
     )
-    .bind(claim.session_id)
-    .fetch_one(&mut *tx)
+    .bind(session_id)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|error| error.to_string())?;
     if session.0 == "complete" {
         let counts = sqlx::query_as::<_, (i64, i64, i64)>("SELECT count(*),count(*) FILTER (WHERE media_validation_status='valid'),count(*) FILTER (WHERE media_validation_status IN ('invalid','unavailable')) FROM evidence_objects WHERE session_id=$1 AND state='verified'")
-            .bind(claim.session_id).fetch_one(&mut *tx).await.map_err(|error| error.to_string())?;
-        let desired = if counts.2 > 0 {
+            .bind(session_id).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
+        let desired = if counts.0 > counts.1 + counts.2 {
+            "pending"
+        } else if counts.2 > 0 {
             "failed"
         } else if counts.0 == counts.1 {
             "complete"
@@ -516,16 +540,11 @@ async fn finish(
         };
         if desired != session.1 {
             let revision: i64 = sqlx::query_scalar("UPDATE sessions SET media_validation_status=$2,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
-                .bind(claim.session_id).bind(desired).fetch_one(&mut *tx).await.map_err(|error| error.to_string())?;
+                .bind(session_id).bind(desired).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
             sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.media_validation_updated',jsonb_build_object('session_id',$1::text,'media_validation_status',$3::text,'valid_objects',$4::bigint,'invalid_or_unavailable_objects',$5::bigint,'total_objects',$6::bigint))")
-                .bind(claim.session_id).bind(revision).bind(desired).bind(counts.1).bind(counts.2).bind(counts.0)
-                .execute(&mut *tx).await.map_err(|error| error.to_string())?;
+                .bind(session_id).bind(revision).bind(desired).bind(counts.1).bind(counts.2).bind(counts.0)
+                .execute(&mut **tx).await.map_err(|error| error.to_string())?;
         }
     }
-    tx.commit().await.map_err(|error| error.to_string())?;
     Ok(())
-}
-
-fn truncate_error(value: &str) -> String {
-    value.chars().take(512).collect()
 }

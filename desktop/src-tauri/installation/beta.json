@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "installation_id": "beta",
+  "display_name": "Бета",
+  "api_base": "https://api.beta.example/contest/v1",
+  "issuer": "https://sso.beta.example/tenant/",
+  "client_id": "student-app",
+  "audience": "https://beta.example/service",
+  "claim_path": "custom.access"
+}

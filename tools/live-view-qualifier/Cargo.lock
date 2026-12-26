@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-live-view-qualifier"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "futures-util",
  "livekit",
