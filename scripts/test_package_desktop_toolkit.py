@@ -34,6 +34,9 @@ class DesktopToolkitPackageTests(unittest.TestCase):
                 self.assertTrue(
                     {
                         "proctoring-desktop-toolkit/desktop/src-tauri/src/lib.rs",
+                        "proctoring-desktop-toolkit/scripts/repack.py",
+                        "proctoring-desktop-toolkit/desktop/src-tauri/installation/installation.schema.json",
+                        "proctoring-desktop-toolkit/docs/record/repack.md",
                         "proctoring-desktop-toolkit/desktop/native/macos/Sources/ProctoringMacCapture/CaptureFFI.swift",
                         "proctoring-desktop-toolkit/desktop/native/windows/src/lib.rs",
                         "proctoring-desktop-toolkit/desktop/native/linux/src/lib.rs",

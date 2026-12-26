@@ -178,12 +178,16 @@ fn app_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(path) = demo_bench::database_path() {
         return Ok(path);
     }
+    Ok(installation_root(app)?.join("proctoring.sqlite3"))
+}
+
+fn installation_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let mut dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     if let Some(config) = installation::get() {
         dir.push(config.namespace());
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("proctoring.sqlite3"))
+    Ok(dir)
 }
 
 fn open_db(path: PathBuf) -> Result<Journal, String> {
@@ -484,9 +488,7 @@ pub fn run() {
         auth::start_background_sync(app.handle().clone());
         #[cfg(target_os = "macos")]
         {
-            let evidence_root = app
-                .path()
-                .app_data_dir()
+            let evidence_root = installation_root(app.handle())
                 .map_err(std::io::Error::other)?
                 .join("evidence");
             let journal = Arc::clone(&app.state::<DesktopState>().journal);

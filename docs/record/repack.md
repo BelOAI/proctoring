@@ -4,16 +4,20 @@ Starting with 0.1.7 the ordinary client ships without a trusted server. The orga
 
 ## Obtain the exact release
 
-Use a trusted checkout of the release tag. Python 3.11+, Node 22, npm, Cargo on PATH for metadata and the native Tauri packaging dependencies are needed. The tool calls only the installed Tauri CLI's bundle command. It loads icons, package metadata, platform settings and the JSON schema from that checkout. No Rust, frontend or capture build runs. The input is the executable in the matching repack archive, not a modified installer. Keep the original installation packages for auditing.
+Use the release desktop toolkit archive or a trusted checkout of the release tag. Python 3.11+, Node 22, npm, Cargo on PATH for metadata and the native Tauri packaging dependencies are needed. The tool calls only the installed Tauri CLI's bundle command. It loads icons, package metadata, platform settings and the JSON schema from that checkout. No Rust, frontend or capture build runs. The input is the executable in the matching repack archive, not a modified installer. Keep the original installation packages for auditing.
 
-Run from a fresh checkout with no local configuration overrides. On Windows use Git Bash with native Windows Python, Node, Cargo and the WebView2 runtime. Install Xcode command line tools on macOS. On Linux use x64 Ubuntu matching the target, with WebKitGTK 4.1, GTK 3, librsvg, patchelf, file, curl, rpm, libfuse2 and the runtime libraries used by the client. AppImage packaging also downloads the pinned Tauri runtime. Use Ubuntu 22.04 for AppImage and RPM.
+Run from a clean directory with no local configuration overrides. On Windows use Git Bash with native Windows Python, Node, Cargo and the WebView2 runtime. Install Xcode command line tools on macOS. On Linux use x64 Ubuntu matching the target, with WebKitGTK 4.1, GTK 3, librsvg, patchelf, file, curl, rpm, libfuse2 and the runtime libraries used by the client. AppImage packaging also downloads the pinned Tauri runtime. Use Ubuntu 22.04 for AppImage and RPM.
 
 ```sh
-git checkout --detach v0.1.7
-npm ci --prefix desktop
+repo=BelOAI/proctoring
 mkdir inputs
-gh release download v0.1.7 -D inputs -p SHA256SUMS -p 'repack-*.bin.gz' -p 'repack-*.json' -p 'installation.schema.json'
-gh attestation verify inputs/SHA256SUMS --repo "$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+gh release download v0.1.7 --repo "$repo" -D inputs -p SHA256SUMS -p 'repack-*.bin.gz' -p 'repack-*.json' -p 'proctoring-desktop-toolkit-*.tar.gz' -p 'installation.schema.json'
+gh attestation verify inputs/SHA256SUMS --repo "$repo"
+(cd inputs && grep '  ./proctoring-desktop-toolkit-0.1.7.tar.gz$' SHA256SUMS | shasum -a 256 -c -)
+tar xzf inputs/proctoring-desktop-toolkit-0.1.7.tar.gz
+cd proctoring-desktop-toolkit
+python3 scripts/verify_desktop_toolkit.py .
+npm ci --prefix desktop
 cp desktop/src-tauri/installation/alpha.json installation.json
 ```
 
@@ -44,16 +48,16 @@ Register a public native client for [PKCE S256](https://www.rfc-editor.org/rfc/r
 Use the matching machine architecture for each command. The Windows command emits both a current-user NSIS installer and portable ZIP. The AppImage command also emits the portable tar.gz. Each Linux package uses its own input.
 
 ```sh
-python3 scripts/repack.py windows-nsis-x64 --source inputs --config installation.json --out out-win
-python3 scripts/repack.py macos-dmg-arm64 --source inputs --config installation.json --out out-arm
-python3 scripts/repack.py macos-dmg-x64 --source inputs --config installation.json --out out-intel
-python3 scripts/repack.py linux-appimage --source inputs --config installation.json --out out-image
-python3 scripts/repack.py linux-deb-ubuntu-22.04 --source inputs --config installation.json --out out-jammy
-python3 scripts/repack.py linux-deb-ubuntu-24.04 --source inputs --config installation.json --out out-noble
-python3 scripts/repack.py linux-rpm --source inputs --config installation.json --out out-rpm
+python3 scripts/repack.py windows-nsis-x64 --source ../inputs --config installation.json --out out-win
+python3 scripts/repack.py macos-dmg-arm64 --source ../inputs --config installation.json --out out-arm
+python3 scripts/repack.py macos-dmg-x64 --source ../inputs --config installation.json --out out-intel
+python3 scripts/repack.py linux-appimage --source ../inputs --config installation.json --out out-image
+python3 scripts/repack.py linux-deb-ubuntu-22.04 --source ../inputs --config installation.json --out out-jammy
+python3 scripts/repack.py linux-deb-ubuntu-24.04 --source ../inputs --config installation.json --out out-noble
+python3 scripts/repack.py linux-rpm --source ../inputs --config installation.json --out out-rpm
 ```
 
-If Python is installed as python on Windows, use that name. The startup probe verifies the exact profile digest before packaging. Test the resulting installed and portable versions on clean accounts. Exercise consent, denial, interrupted recording, offline restart and receipt reconciliation. A probe alone does not qualify a deployment.
+On Windows, use sha256sum -c - in place of shasum -a 256 -c - if needed. If Python is installed as python on Windows, use that name. The startup probe verifies the exact profile digest before packaging. Test the resulting installed and portable versions on clean accounts. Exercise consent, denial, interrupted recording, offline restart and receipt reconciliation. A probe alone does not qualify a deployment.
 
 ## Signing and distribution
 
@@ -65,6 +69,6 @@ All repack outputs are unsigned evaluation packages. macOS applies an ad hoc sig
 
 ## Optional managed Linux transfer
 
-On the matching Linux host build the separate daemon with `cargo build --locked --release -p proctoring-client-core --bin proctoring-transferd` or use a matching prebuilt daemon. This step is independent of desktop repack. Install it under /usr/local/libexec and install deploy/linux/proctoring-transfer.service as a system unit. Create the dedicated unprivileged proctoring-transfer account and proctoring-upload group. Grant only trusted workstation users access to the group. Configure /etc/proctoring/transfer.env as root with PROCTORING_API_BASE matching api_base and optionally PROCTORING_TRANSFER_QUOTA_BYTES (default 20 GiB). Keep the state directory private. Enable and start the unit with systemctl, then provision managed_linux. One installation per daemon. Use isolated disposable login profiles.
+On the matching Linux host build the separate daemon with `cargo build --locked --release -p proctoring-client-core --bin proctoring-transferd` or use a matching prebuilt daemon. This step is independent of desktop repack. Install it under /usr/local/libexec and install deploy/linux/proctoring-transfer.service as a system unit. Create the dedicated unprivileged proctoring-transfer account and proctoring-upload group. Grant only trusted workstation users access to the group. Configure /etc/proctoring/transfer.env as root with PROCTORING_API_BASE matching api_base and optionally PROCTORING_TRANSFER_QUOTA_BYTES (default 20 GiB). Keep the state directory private. Enable and start the unit with systemctl, then provision managed_linux. One installation per daemon. Its state directory pins the API on first start. A new API requires a separate empty state directory after reconciling prior uploads. Use isolated disposable login profiles.
 
 The service accepts only finalized media bytes and an upload capability. It retries acknowledged transfers independently. The desktop retains its copy pending a verified receipt. Events, participant confirmation and final manifest remain desktop operations. Never wipe the participant profile until reconciliation. Test outage, logout, reboot, quota exhaustion and account turnover before rolling out.

@@ -647,6 +647,16 @@ jobs:
           desktop_toolkit = Path(f"dist/proctoring-desktop-toolkit-{version}.tar.gz")
           desktop_installers = json.loads(Path("dist/desktop-installers.json").read_text())
           image = f"ghcr.io/{owner}/proctoring-server"
+          repack = {
+              "schema_version": 1,
+              "schema": "installation.schema.json",
+              "tool": "repack.py",
+              "guide": "repack.md",
+              "configuration_required": True,
+              "inputs": [json.loads(p.read_text()) for p in sorted(Path("dist").glob("repack-*.json"))],
+          }
+          if len(repack["inputs"]) != 7:
+              raise SystemExit("Missing repack qualification report")
           compatibility = {
               "version": version,
               "qualification_scope": "virtualized-ci-only",
@@ -693,6 +703,7 @@ jobs:
                   "status": "unsigned-installers",
                   "qualification_scope": "virtualized-ci-only",
                   "packaged_client": True,
+                  "repack": repack,
                   "signed": False,
                   "updater_feed_published": False,
                   "installers": desktop_installers,
@@ -735,6 +746,7 @@ jobs:
                   "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
               },
               "desktop_installers": desktop_installers,
+              "repack": repack,
           }
           Path("dist/build-manifest.json").write_text(json.dumps(build, indent=2) + "\n")
           PY

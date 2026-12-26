@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -58,7 +59,7 @@ def stop(process):
         process.wait()
 
 
-def transfer_restart(stack, tmp, binaries, api, offer, media):
+def transfer_restart(stack, tmp, binaries, api, server, offer, media):
     root, runtime = tmp/"spool", tmp/"runtime"
     root.mkdir(mode=0o700)
     runtime.mkdir(mode=0o750)
@@ -97,9 +98,11 @@ def transfer_restart(stack, tmp, binaries, api, offer, media):
                     return json.loads(f.read(int.from_bytes(f.read(4),"big")))
                 return status
 
-    with socket.socket() as offline:
-        offline.bind(("127.0.0.1",0))
-        daemon = start("http://127.0.0.1:"+str(offline.getsockname()[1]))
+    offer["api_base"] = api+"/v1"
+    server.send_signal(signal.SIGSTOP)
+    try:
+        daemon = start(api)
+        assert send(dict(offer, api_base="https://wrong.example/v1")) == bytes([3])
         assert send(offer, bytes(len(media))) == bytes([3])
         assert send(offer, media) == bytes([1])
         assert send(offer) == bytes([1])
@@ -107,6 +110,11 @@ def transfer_restart(stack, tmp, binaries, api, offer, media):
         assert send(dict(offer, session=str(uuid.uuid4()))) == bytes([3])
         daemon.kill()
         daemon.wait()
+    finally:
+        server.send_signal(signal.SIGCONT)
+    assert subprocess.run(command, env=dict(STATE_DIRECTORY=str(root),RUNTIME_DIRECTORY=str(runtime),
+                          PROCTORING_API_BASE="https://wrong.example/v1"),
+                          stderr=subprocess.DEVNULL,timeout=5).returncode != 0
     assert len(list(root.glob("*.mp4"))) == 1
     start(api)
     for _ in range(100):
@@ -227,7 +235,7 @@ def run(stack, tmp):
             call(prefix+"/events", transfer, {"events":events}, (401,403))
             offer = dict(version=1, session=session, token=transfer,
                          deadline=policy["upload_deadline"], registration=registration)
-            receipt = transfer_restart(stack, tmp, binaries, api, offer, media["bytes"])
+            receipt = transfer_restart(stack, tmp, binaries, api, server, offer, media["bytes"])
             assert receipt["sha256"] == media["sha256"] and receipt["object_id"] == obj
         else:
             upload = call(prefix+"/evidence", credential, registration)

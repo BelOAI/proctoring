@@ -17,6 +17,18 @@ SPEC.loader.exec_module(MODULE)
 
 
 class Fmp4LinuxE2eTests(unittest.TestCase):
+    def test_concurrent_validation_revision_must_be_monotone_and_bounded(self):
+        for revision in [6, 7, 8]:
+            self.assertEqual(MODULE.assert_upload_revision({"revision":revision},6,2,5,"receipt"),revision)
+        for invalid in [None, True, 4, 5, 9, "7"]:
+            with self.assertRaises(RuntimeError):
+                MODULE.assert_upload_revision({"revision":invalid},6,2,5,"receipt")
+        with self.assertRaises(RuntimeError):
+            MODULE.assert_upload_revision({"revision":7},6,2,7,"receipt")
+        with self.assertRaises(RuntimeError):
+            MODULE.assert_session_revision({"revision":7},8,"terminal")
+
+
     def test_session_revision_must_advance_after_each_outbox_event(self):
         self.assertEqual(MODULE.assert_session_revision({"revision": 1}, 1, "admission"), 1)
         self.assertEqual(MODULE.assert_session_revision({"revision": 2}, 2, "evidence registration"), 2)

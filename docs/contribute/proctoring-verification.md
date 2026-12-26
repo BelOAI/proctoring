@@ -9,14 +9,14 @@ recordings or production databases were used. This local report does not certify
 
 | Test group | Passed | What was exercised |
 | --- | ---: | --- |
-| Rust workspace | 203 | Contracts, runtime, journal and upload recovery, server, analysis worker, PostgreSQL migration acceptance |
+| Rust workspace | 204 | Contracts, runtime, journal and upload recovery, server, analysis worker, PostgreSQL migration acceptance |
 | Platform entitlement service | 10 | Separate PostgreSQL migration, host settings, invalid settings and issued claims |
 | Native analysis fixtures | 2 | Ignored-by-default gaze adapter and ONNX speech-overlap tests run separately against synthetic inputs |
-| Linked desktop library | 50 | macOS host, policy rechecks, portable callback socket, session recovery, shared and host-compatible adapters |
+| Linked desktop library | 51 | macOS host, policy rechecks, portable callback socket, session recovery, shared and host-compatible adapters |
 | Swift | 22 | Capture selection, synthetic audio, virtual fMP4, interruption, queue bounds and preview |
 | Desktop browser | 38 | Chrome with mocked native commands, 32 device cases for each of three platforms, English and Russian workflows |
 | TypeScript, Python and React SDKs | 46 | 13 TypeScript, 16 Python and 17 review component tests |
-| Repository scripts | 53 | Packaging including synthetic PE and ZIP checks, load driver and qualification report validation |
+| Repository scripts | 54 | Packaging including synthetic PE and ZIP checks, load driver and qualification report validation |
 
 Docker PostgreSQL verified 31 server and three eligibility migrations.
 The recovery integration test exercised an offline daemon kill and restart,

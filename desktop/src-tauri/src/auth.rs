@@ -229,10 +229,7 @@ pub async fn complete_session_work(
     let state = app.state::<DesktopState>();
     let journal = state.journal.clone();
     #[cfg(target_os = "windows")]
-    let windows_evidence_root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?
+    let windows_evidence_root = crate::installation_root(&app)?
         .join("evidence")
         .join("windows");
     let report = tauri::async_runtime::spawn_blocking(
@@ -1222,38 +1219,7 @@ async fn begin_authorization_inner(
     }
     let api_base = api_url.as_str().trim_end_matches('/').to_owned();
     let client = http_client()?;
-    let discovery_url = format!(
-        "{}/.well-known/openid-configuration",
-        issuer.trim_end_matches('/')
-    );
-    let response = client
-        .get(discovery_url)
-        .send()
-        .await
-        .map_err(|_| "Could not load OIDC provider metadata.".to_owned())?;
-    if !response.status().is_success() {
-        return Err("Could not load OIDC provider metadata.".into());
-    }
-    let metadata: ProviderMetadata = response
-        .json()
-        .await
-        .map_err(|_| "OIDC provider metadata is invalid.".to_owned())?;
-    checked_https_url(
-        &metadata.issuer,
-        cfg!(feature = "ci-installed-qualification"),
-    )?;
-    let authorization_endpoint = checked_https_url(
-        &metadata.authorization_endpoint,
-        cfg!(feature = "ci-installed-qualification"),
-    )?;
-    let _token_endpoint = checked_https_url(
-        &metadata.token_endpoint,
-        cfg!(feature = "ci-installed-qualification"),
-    )?;
-    if metadata.issuer != issuer {
-        return Err("OIDC provider issuer did not match configuration.".into());
-    }
-
+    let (authorization_endpoint, _) = discover(&client, &issuer).await?;
     let auth = app.state::<AuthorizationState>();
     let mut flow = auth
         .0
@@ -1295,38 +1261,13 @@ async fn begin_authorization_inner(
             .map_or_else(Uuid::new_v4, |pending| pending.idempotency_key),
         created_at: unix_time()?,
     };
+    let authorization_url = authorization_request(
+        authorization_endpoint,
+        &pending,
+        &code_challenge,
+        crate::installation::audience(),
+    )?;
     write_pending(&pending)?;
-
-    if authorization_endpoint.query_pairs().any(|(k, _)| {
-        matches!(
-            k.as_ref(),
-            "client_id"
-                | "redirect_uri"
-                | "response_type"
-                | "state"
-                | "code_challenge"
-                | "code_challenge_method"
-                | "audience"
-                | "scope"
-        )
-    }) {
-        return Err("Ambiguous discovery endpoint.".into());
-    }
-    let mut authorization_url = authorization_endpoint;
-    authorization_url
-        .query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &pending.redirect_uri())
-        .append_pair("scope", "openid")
-        .append_pair("state", &state)
-        .append_pair("code_challenge", &code_challenge)
-        .append_pair("code_challenge_method", "S256");
-    if let Some(audience) = crate::installation::audience().filter(|value| !value.is_empty()) {
-        authorization_url
-            .query_pairs_mut()
-            .append_pair("audience", audience);
-    }
     if let Some(callback) = callback {
         let handle = app.clone();
         let redirect = pending.redirect_uri();
@@ -1514,6 +1455,10 @@ struct CallbackPayload {
 fn validate_callback(link: &str) -> Result<CallbackPayload, String> {
     let pending = read_pending()?
         .ok_or_else(|| "No sign-in request is waiting for a callback.".to_owned())?;
+    checked_callback(link, pending)
+}
+
+fn checked_callback(link: &str, pending: PendingAuthorization) -> Result<CallbackPayload, String> {
     let (returned_state, code, provider_error) = parse_return(link, &pending.redirect_uri())?;
     let url = Url::parse(link).map_err(|_| "Invalid callback.")?;
     let mut issuers = url.query_pairs().filter(|(k, _)| k == "iss");
@@ -1664,14 +1609,14 @@ fn unix_time() -> Result<i64, String> {
         .map_err(|_| "System clock is before Unix epoch.".into())
 }
 
-async fn exchange_code(
-    pending: &PendingAuthorization,
-    code: &str,
-) -> Result<Zeroizing<String>, String> {
-    let client = http_client()?;
+async fn discover(client: &Client, issuer: &str) -> Result<(Url, Url), String> {
+    checked_https_url(
+        issuer,
+        cfg!(any(test, feature = "ci-installed-qualification")),
+    )?;
     let discovery_url = format!(
         "{}/.well-known/openid-configuration",
-        pending.issuer.trim_end_matches('/')
+        issuer.trim_end_matches('/')
     );
     let response = client
         .get(discovery_url)
@@ -1687,15 +1632,68 @@ async fn exchange_code(
         .map_err(|_| "OIDC provider metadata is invalid.".to_owned())?;
     checked_https_url(
         &metadata.issuer,
-        cfg!(feature = "ci-installed-qualification"),
+        cfg!(any(test, feature = "ci-installed-qualification")),
+    )?;
+    let authorization_endpoint = checked_https_url(
+        &metadata.authorization_endpoint,
+        cfg!(any(test, feature = "ci-installed-qualification")),
     )?;
     let token_endpoint = checked_https_url(
         &metadata.token_endpoint,
-        cfg!(feature = "ci-installed-qualification"),
+        cfg!(any(test, feature = "ci-installed-qualification")),
     )?;
-    if metadata.issuer != pending.issuer {
+    if metadata.issuer != issuer {
         return Err("OIDC provider issuer did not match configuration.".into());
     }
+
+    Ok((authorization_endpoint, token_endpoint))
+}
+
+fn authorization_request(
+    authorization_endpoint: Url,
+    pending: &PendingAuthorization,
+    code_challenge: &str,
+    audience: Option<&str>,
+) -> Result<Url, String> {
+    if authorization_endpoint.query_pairs().any(|(k, _)| {
+        matches!(
+            k.as_ref(),
+            "client_id"
+                | "redirect_uri"
+                | "response_type"
+                | "state"
+                | "code_challenge"
+                | "code_challenge_method"
+                | "audience"
+                | "scope"
+        )
+    }) {
+        return Err("Ambiguous discovery endpoint.".into());
+    }
+    let mut authorization_url = authorization_endpoint;
+    authorization_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &pending.client_id)
+        .append_pair("redirect_uri", &pending.redirect_uri())
+        .append_pair("scope", "openid")
+        .append_pair("state", &pending.state)
+        .append_pair("code_challenge", code_challenge)
+        .append_pair("code_challenge_method", "S256");
+    if let Some(audience) = audience.filter(|value| !value.is_empty()) {
+        authorization_url
+            .query_pairs_mut()
+            .append_pair("audience", audience);
+    }
+    Ok(authorization_url)
+}
+
+async fn exchange_code(
+    pending: &PendingAuthorization,
+    code: &str,
+) -> Result<Zeroizing<String>, String> {
+    let client = http_client()?;
+    let (_, token_endpoint) = discover(&client, &pending.issuer).await?;
     let response = client
         .post(token_endpoint)
         .form(&[
@@ -2431,3 +2429,7 @@ mod tests {
         assert!(participant_entitlement("not-a-token", None, None, 1000).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "oidc_tests.rs"]
+mod oidc_tests;

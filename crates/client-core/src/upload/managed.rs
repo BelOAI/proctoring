@@ -25,6 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 #[serde(deny_unknown_fields)]
 struct Offer {
     version: u8,
+    api_base: String,
     session: Uuid,
     deadline: i64,
     token: String,
@@ -57,17 +58,35 @@ pub(super) fn handoff(
     segment: &FinalizedSegment,
     credential: &str,
     deadline: i64,
+    api_base: &str,
 ) -> Result<Option<EvidenceReceipt>, UploadError> {
     let token = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(
         [b"proctoring-transfer-v1:".as_slice(), credential.as_bytes()].concat(),
     ));
     let offer = Offer {
         version: 1,
+        api_base: api_base.to_owned(),
         session: segment.session_id,
         deadline,
         token: format!("transfer.{token}"),
         registration: segment.registration.clone(),
     };
+    let dir = fs::symlink_metadata(
+        socket
+            .parent()
+            .ok_or_else(|| io::Error::other("missing socket directory"))?,
+    )?;
+    let endpoint = fs::symlink_metadata(socket)?;
+    if !dir.is_dir()
+        || dir.mode() & 0o022 != 0
+        || !endpoint.file_type().is_socket()
+        || dir.uid() != endpoint.uid()
+        || endpoint.mode() & 0o007 != 0
+    {
+        return Err(UploadError::Protocol(
+            "Untrusted managed transfer socket".into(),
+        ));
+    }
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -117,12 +136,19 @@ fn open(root: &Path) -> Result<Connection, Error> {
     Ok(db)
 }
 
-fn accept(stream: &mut UnixStream, root: &Path, db: &Connection, quota: u64) -> Result<(), Error> {
+fn accept(
+    stream: &mut UnixStream,
+    root: &Path,
+    db: &Connection,
+    quota: u64,
+    api: &str,
+) -> Result<(), Error> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let offer: Offer = receive(stream)?;
     let reg = &offer.registration;
-    if offer.version != 1
+    if offer.api_base != api
+        || offer.version != 1
         || offer.deadline <= now()
         || offer.deadline > now() + 365 * 86400
         || reg.media_profile.as_deref() != Some(fmp4::PROFILE)
@@ -302,6 +328,20 @@ pub fn serve(root: PathBuf, socket: PathBuf, api: String, quota: u64) -> Result<
         .open(root.join("owner.lock"))?;
     lock.try_lock()?;
     let db = open(&root)?;
+    // Never forward a queued credential or media to a replacement API.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS destination(singleton INTEGER PRIMARY KEY CHECK(singleton=1),api TEXT NOT NULL);")?;
+    db.execute(
+        "INSERT OR IGNORE INTO destination VALUES(1,?1)",
+        [&config.api_base],
+    )?;
+    let pinned: String =
+        db.query_row("SELECT api FROM destination WHERE singleton=1", [], |r| {
+            r.get(0)
+        })?;
+    if pinned != config.api_base {
+        return Err("state directory belongs to a different API".into());
+    }
+
     remove_copy(&root.join("incoming.part"))?;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
@@ -347,10 +387,118 @@ pub fn serve(root: PathBuf, socket: PathBuf, api: String, quota: u64) -> Result<
         })?;
     for incoming in listener.incoming() {
         let mut stream = incoming?;
-        if accept(&mut stream, &root, &db, quota).is_err() {
+        if accept(&mut stream, &root, &db, quota, &pinned).is_err() {
             let _ = remove_copy(&root.join("incoming.part"));
             let _ = stream.write_all(&[REJECTED]);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_receipt_is_required_after_a_durable_handoff() {
+        let session = Uuid::new_v4();
+        let object = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("pt-{}", &session.simple().to_string()[..10]));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store =
+            Journal::open_with_media_root(root.join("journal"), root.join("media")).unwrap();
+        let deadline = now() + 3600;
+        store.admit(session, deadline - 60, deadline).unwrap();
+        let bytes = include_bytes!("../../../contracts/tests/fixtures/fmp4-audio.mp4");
+        let media = store
+            .finalize_segment(
+                session,
+                object,
+                "microphone:0",
+                0,
+                1000,
+                2000,
+                "audio/mp4",
+                &bytes[..],
+            )
+            .unwrap();
+        let journal = Mutex::new(store);
+        let socket = root.join("handoff");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).unwrap();
+        let mut config = UploadConfig::new("https://api.example/v1");
+        config.managed_socket = Some(socket.clone());
+        thread::scope(|scope| {
+            let service = scope.spawn(|| {
+                let (mut client, _) = listener.accept().unwrap();
+                accept(
+                    &mut client,
+                    &root,
+                    &open(&root).unwrap(),
+                    1 << 24,
+                    &config.api_base,
+                )
+                .unwrap();
+            });
+            let result = upload_next_ready(&journal, session, "credential", &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.queued, [object]);
+            assert!(result.failed.is_empty() && result.confirmed.is_empty());
+            service.join().unwrap();
+        });
+        assert!(media.path.is_file());
+        assert!(
+            upload_next_ready(&journal, session, "credential", &config)
+                .unwrap()
+                .is_none()
+        );
+        for valid in [false, true] {
+            let receipt = EvidenceReceipt {
+                object_id: object,
+                state: EvidenceState::Verified,
+                size_bytes: bytes.len() as u64,
+                sha256: if valid {
+                    media.registration.sha256.clone()
+                } else {
+                    "0".repeat(64)
+                },
+                integrity_verification:
+                    proctoring_contracts::EvidenceIntegrityVerification::direct_provider_sha256(
+                        "fixture",
+                    ),
+                verified_at: Some(now()),
+                media_validation_status: "pending".into(),
+                review_status: "pending".into(),
+            };
+            open(&root)
+                .unwrap()
+                .execute(
+                    "UPDATE transfers SET receipt=?1,credential=NULL",
+                    [serde_json::to_string(&receipt).unwrap()],
+                )
+                .unwrap();
+            thread::scope(|scope| {
+                let service = scope.spawn(|| {
+                    let (mut client, _) = listener.accept().unwrap();
+                    accept(
+                        &mut client,
+                        &root,
+                        &open(&root).unwrap(),
+                        1 << 24,
+                        &config.api_base,
+                    )
+                    .unwrap();
+                });
+                let result = handoff(&socket, &media, "credential", deadline, &config.api_base);
+                assert_eq!(matches!(result, Ok(Some(_))), valid);
+                service.join().unwrap();
+            });
+            assert!(media.path.is_file());
+        }
+        drop(listener);
+        drop(journal);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

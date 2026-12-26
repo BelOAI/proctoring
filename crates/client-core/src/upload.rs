@@ -469,6 +469,8 @@ impl UploadError {
 
 #[derive(Debug, Default)]
 pub struct UploadReport {
+    /// Durable service handoffs still awaiting an API receipt.
+    pub queued: Vec<Uuid>,
     pub confirmed: Vec<Uuid>,
     pub failed: Vec<(Uuid, String)>,
     /// Failed objects whose last error can succeed on a later queue pass.
@@ -597,19 +599,32 @@ pub fn upload_next_ready(
     };
     let mut attempt = config.clone();
     attempt.max_attempts = 1;
-    let (object_id, failure, retryable) =
-        transfer_claimed(journal, &segment, credential, &attempt)?;
     let mut report = UploadReport::default();
-    match failure {
-        Some(message) => {
-            report.failed.push((object_id, message));
-            if retryable {
-                report.retryable_failed.push(object_id);
+    report.record(transfer_claimed(journal, &segment, credential, &attempt)?);
+    Ok(Some(report))
+}
+
+#[derive(Debug, PartialEq)]
+enum TransferResult {
+    Confirmed(Uuid),
+    #[cfg(unix)]
+    Queued(Uuid),
+    Failed(Uuid, String, bool),
+}
+impl UploadReport {
+    fn record(&mut self, outcome: TransferResult) {
+        match outcome {
+            TransferResult::Confirmed(id) => self.confirmed.push(id),
+            #[cfg(unix)]
+            TransferResult::Queued(id) => self.queued.push(id),
+            TransferResult::Failed(id, error, retryable) => {
+                self.failed.push((id, error));
+                if retryable {
+                    self.retryable_failed.push(id);
+                }
             }
         }
-        None => report.confirmed.push(object_id),
     }
-    Ok(Some(report))
 }
 
 fn transfer_claimed(
@@ -617,7 +632,7 @@ fn transfer_claimed(
     segment: &FinalizedSegment,
     credential: &str,
     config: &UploadConfig,
-) -> Result<(Uuid, Option<String>, bool), UploadError> {
+) -> Result<TransferResult, UploadError> {
     let id = segment.registration.object_id;
     let transfer = config
         .progress
@@ -629,11 +644,11 @@ fn transfer_claimed(
             .session_sync_state(segment.session_id)?
             .ok_or(UploadError::PendingEvidence)?
             .1;
-        match managed::handoff(socket, segment, credential, deadline) {
+        match managed::handoff(socket, segment, credential, deadline, &config.api_base) {
             Ok(Some(receipt)) => Ok(receipt),
             Ok(None) => {
                 lock_journal(journal)?.defer_managed(id)?;
-                return Ok((id, Some("Managed upload queued".into()), true));
+                return Ok(TransferResult::Queued(id));
             }
             Err(error) => Err(error),
         }
@@ -648,7 +663,7 @@ fn transfer_claimed(
         Ok(())
     });
     match result {
-        Ok(()) => Ok((id, None, false)),
+        Ok(()) => Ok(TransferResult::Confirmed(id)),
         Err(error) => {
             let retryable = error.is_retryable();
             let message = error.diagnostic();
@@ -657,7 +672,7 @@ fn transfer_claimed(
                 &message,
                 error.reason(crate::FailureReason::UploadFailed),
             )?;
-            Ok((id, Some(message), retryable))
+            Ok(TransferResult::Failed(id, message, retryable))
         }
     }
 }
@@ -720,16 +735,7 @@ fn upload_pending_limited(
                 .collect::<Vec<_>>()
         });
         for outcome in outcomes {
-            let (object_id, failure, retryable) = outcome?;
-            match failure {
-                Some(message) => {
-                    report.failed.push((object_id, message));
-                    if retryable {
-                        report.retryable_failed.push(object_id);
-                    }
-                }
-                None => report.confirmed.push(object_id),
-            }
+            report.record(outcome?);
         }
     }
     report.acknowledged_events = acknowledged_events;
@@ -739,8 +745,8 @@ fn upload_pending_limited(
 fn join_transfer_worker(
     journal: &Mutex<Journal>,
     object_id: Uuid,
-    outcome: thread::Result<Result<(Uuid, Option<String>, bool), UploadError>>,
-) -> Result<(Uuid, Option<String>, bool), UploadError> {
+    outcome: thread::Result<Result<TransferResult, UploadError>>,
+) -> Result<TransferResult, UploadError> {
     match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -758,7 +764,7 @@ fn join_transfer_worker(
                 }
             };
             guard.record_upload_failure(object_id, &message)?;
-            Ok((object_id, Some(message), false))
+            Ok(TransferResult::Failed(object_id, message, false))
         }
     }
 }
@@ -1824,17 +1830,18 @@ mod tests {
                 let _guard = journal.lock().unwrap();
                 panic!("simulated upload worker panic while holding journal")
             });
-            let succeeded = scope.spawn(|| Ok((sibling_id, None, false)));
+            let succeeded = scope.spawn(|| Ok(TransferResult::Confirmed(sibling_id)));
             (
                 join_transfer_worker(&journal, failed_id, panicked.join()).unwrap(),
                 join_transfer_worker(&journal, sibling_id, succeeded.join()).unwrap(),
             )
         });
 
-        assert_eq!(failed.0, failed_id);
-        assert_eq!(failed.1.as_deref(), Some("upload worker panicked"));
-        assert_eq!(failed.2, false);
-        assert_eq!(sibling, (sibling_id, None, false));
+        assert_eq!(
+            failed,
+            TransferResult::Failed(failed_id, "upload worker panicked".into(), false)
+        );
+        assert_eq!(sibling, TransferResult::Confirmed(sibling_id));
         let guard = journal.lock().unwrap();
         let (state, error): (String, Option<String>) = guard
             .db

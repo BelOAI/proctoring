@@ -33,6 +33,9 @@ TREE_PATHS = (
     "desktop/index.html",
     "desktop/README.md",
     "scripts/verify_desktop_toolkit.py",
+    "scripts/repack.py",
+    "docs/record/repack.md",
+    "deploy/linux/proctoring-transfer.service",
     "crates/contracts",
     "crates/client-core",
     "crates/analysis-runtime",
@@ -204,8 +207,7 @@ This source bundle is built from commit `{source_commit}`. Verify the archive
 against the release checksums, extract it, and run
 `python3 scripts/verify_desktop_toolkit.py .` from the extracted root.
 
-- [Build an organizer-configured installer](https://beloai.github.io/proctoring/record/build-desktop.html)
-- [Downloads and compatibility](https://beloai.github.io/proctoring/reference/downloads.html)
+- [Provision prebuilt universal clients](docs/record/repack.md)
 - [Evidence and media formats](docs/reference/evidence-and-media.md)
 """
         (bundle / "README.md").write_text(readme, encoding="utf-8")

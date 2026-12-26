@@ -568,10 +568,7 @@ pub async fn windows_recording_start(
     if matches!(probe_mode.as_str(), "starting" | "running" | "stopping") {
         return Err("Wait for the Windows diagnostic probe to stop before recording.".into());
     }
-    let evidence_root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?
+    let evidence_root = crate::installation_root(&app)?
         .join("evidence")
         .join("windows");
     let journal = Arc::clone(&desktop.journal);

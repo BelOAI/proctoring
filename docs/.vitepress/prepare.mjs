@@ -30,6 +30,7 @@ const targets = {
   'linux-rpm': 'RPM-based Linux x64',
   'linux-appimage': 'Linux x64 (AppImage)',
   'windows-nsis-x64': 'Windows x64',
+  'windows-portable-x64': 'Windows x64 (portable ZIP)',
   'macos-dmg-arm64': 'macOS 13+ (Apple Silicon)',
   'macos-dmg-x64': 'macOS 13+ (Intel)',
 }

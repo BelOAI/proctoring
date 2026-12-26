@@ -1843,7 +1843,7 @@ pub async fn linux_start_recording(
         }
     }
 
-    let session_root = match app.path().app_data_dir() {
+    let session_root = match crate::installation_root(&app) {
         Ok(path) => path.join("evidence"),
         Err(error) => {
             set_lifecycle_idle(&capture_state)?;
