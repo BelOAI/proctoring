@@ -176,19 +176,23 @@ class Bench:
         }))
         self.kubectl("wait", "--for=condition=complete", f"job/{name}", "--timeout=300s")
         self.ready("deployment/hydra", "deployment/identity")
-        discovery = self.kubectl("exec", "deployment/identity", "--", "python", "-c",
-                                 "import urllib.request; print(urllib.request.urlopen("
-                                 "'http://hydra:4444/.well-known/openid-configuration').read().decode())",
-                                 capture_output=True)
-        issuer = json.loads(discovery)["issuer"]
-        if issuer.rstrip("/") != ISSUER:
-            raise ValueError("Hydra discovery did not advertise the bench loopback issuer.")
+        issuer = self.discovered_issuer()
         self.apply(Template((HERE / "api.yaml").read_text()).substitute(
             fixture_hash=fixture_hash, image=image, issuer=issuer))
         self.ready("deployment/proctoring-api", "deployment/storage")
         if self.context == LOCAL:
             self.kubectl("rollout", "status", "deployment/hydra", "--timeout=120s",
                          namespace=self.db_namespace)
+
+    def discovered_issuer(self):
+        discovery = self.kubectl("exec", "deployment/identity", "--", "python", "-c",
+                                 "import urllib.request; print(urllib.request.urlopen("
+                                 "'http://hydra:4444/.well-known/openid-configuration').read().decode())",
+                                 capture_output=True)
+        issuer = json.loads(discovery)["issuer"]
+        if issuer not in (ISSUER, ISSUER + "/"):
+            raise ValueError("Hydra discovery did not advertise the bench loopback issuer.")
+        return issuer
 
     def inspect(self, session):
         session = uuid.UUID(session)
@@ -217,7 +221,7 @@ class Bench:
         with tempfile.TemporaryDirectory(prefix="proctoring-demo-") as directory:
             state = Path(directory)
             media_fixture(state)
-            env = dict(os.environ, VITE_TAURI_WDIO="1", PROCTORING_OIDC_ISSUER=ISSUER,
+            env = dict(os.environ, VITE_TAURI_WDIO="1", PROCTORING_OIDC_ISSUER=self.discovered_issuer(),
                        PROCTORING_OIDC_CLIENT_ID=NAME, PROCTORING_OIDC_AUDIENCE=NAME,
                        PROCTORING_API_BASE=API + "/v1", PROCTORING_KEYRING_SERVICE="dev.proctoring.demo-bench",
                        PROCTORING_DEMO_KEYRING_SERVICE=f"dev.proctoring.demo-bench.{uuid.uuid4().hex}",

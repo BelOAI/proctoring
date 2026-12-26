@@ -81,6 +81,38 @@ def expect(status: int, expected: tuple[int, ...], body: bytes, phase: str) -> d
     return value
 
 
+def check_analysis_rotation(api: str, session_id: str, job_id: str, worker_id: str,
+                            secret: str, original: str, expected: dict[str, str]) -> str:
+    internal = f"{api}/internal/v1/analysis"
+    audio = f"{internal}/sessions/{session_id}/audio"
+
+    def verify(token: str) -> None:
+        status, body, _ = request(audio, "GET", token)
+        page = expect(status, (200,), body, "task-scoped audio read")
+        items = page.get("items", [])
+        if (page.get("next_object_id") or len(items) != len(expected)
+                or {i["object_id"]: i["sha256"] for i in items} != expected
+                or any(i["content_type"] != "audio/mp4" or not i.get("url")
+                       or i["media_validation_status"] != "valid" for i in items)):
+            raise RuntimeError("analysis grant did not return exactly the expected verified audio")
+        for url in (f"{api}/v1/sessions/{session_id}/playback",
+                    f"{api}/v1/sessions/{session_id}/annotations",
+                    f"{internal}/sessions/{uuid.uuid4()}/audio"):
+            if request(url, "GET", token)[0] not in (401, 403):
+                raise RuntimeError("analysis grant allowed out-of-scope access")
+
+    verify(original)
+    status, body, _ = request(f"{internal}/jobs/{job_id}/heartbeat", "POST",
+                              body={"worker_id": worker_id}, headers={"Authorization": f"Bearer {secret}"})
+    rotated = expect(status, (200,), body, "heartbeat analysis job").get("task_credential")
+    if not rotated or rotated == original:
+        raise RuntimeError("heartbeat did not rotate the task-scoped credential")
+    if request(audio, "GET", original)[0] not in (401, 403):
+        raise RuntimeError("heartbeat left the old task credential usable")
+    verify(rotated)
+    return rotated
+
+
 def assert_session_revision(snapshot: dict[str, Any], expected: int, phase: str) -> int:
     observed = snapshot.get("revision")
     if type(observed) is not int or observed != expected:
@@ -516,42 +548,22 @@ def inside_compose(args: argparse.Namespace) -> int:
         if not job or job.get("session_id") != session_id or job.get("collection_id") != collection_id:
             raise RuntimeError("completed session did not enqueue exactly scoped analysis work")
         job_id = job["id"]
-        original_task_credential = job["task_credential"]
-        status, body, _ = request(
-            f"{api}/v1/sessions/{session_id}/playback", "GET", original_task_credential,
+        audio_objects = {item["object_id"]: item["sha256"] for item in e2e_objects
+                         if item["source_id"] == "microphone:0"}
+        if len(audio_objects) != 2:
+            raise RuntimeError("expected two microphone fixtures")
+        task_credential = check_analysis_rotation(
+            api, session_id, job_id, worker_id, worker_secret, job["task_credential"], audio_objects,
         )
-        expect(status, (200,), body, "task-scoped playback read")
-        status, body, _ = request(
-            f"{api}/v1/sessions/{session_id}/annotations", "GET", original_task_credential,
-        )
-        if status not in (401, 403):
-            raise RuntimeError(
-                "analysis task credential did not fail closed for reviewer annotations "
-                f"(HTTP {status})"
-            )
-        status, body, _ = request(
-            f"{api}/internal/v1/analysis/jobs/{job_id}/heartbeat", "POST",
-            body={"worker_id": worker_id}, headers=worker_headers,
-        )
-        heartbeat = expect(status, (200,), body, "heartbeat analysis job")
-        task_credential = heartbeat.get("task_credential")
-        if not task_credential or task_credential == original_task_credential:
-            raise RuntimeError("heartbeat did not rotate the task-scoped credential")
-        status, body, _ = request(
-            f"{api}/v1/sessions/{session_id}/playback", "GET", original_task_credential,
-        )
-        if status not in (401, 403):
-            raise RuntimeError("heartbeat left the old task credential usable")
-        status, body, _ = request(
-            f"{api}/v1/sessions/{session_id}/playback", "GET", task_credential,
-        )
-        expect(status, (200,), body, "rotated task-scoped playback read")
         complete_body = {"worker_id": worker_id}
         status, body, _ = request(
             f"{api}/internal/v1/analysis/jobs/{job_id}/complete", "POST",
             body=complete_body, headers=worker_headers,
         )
         expect(status, (200,), body, "complete analysis job")
+        status, _, _ = request(f"{api}/internal/v1/analysis/sessions/{session_id}/audio", "GET", task_credential)
+        if status not in (401, 403):
+            raise RuntimeError("completed task still has audio access")
         status, body, _ = request(
             f"{api}/internal/v1/analysis/jobs/{job_id}/complete", "POST",
             body=complete_body, headers=worker_headers,
@@ -615,6 +627,8 @@ def inside_compose(args: argparse.Namespace) -> int:
                 "provider_checksum_receipts": 4, "manifest_storage_complete": True,
                 "server_fmp4_validation_valid": 4, "session_media_validation_status": "complete",
                 "analysis_job_enqueued_once": True, "analysis_task_session_scope": True,
+                "analysis_task_audio_only": True, "analysis_task_playback_denied": True,
+                "analysis_task_revoked_on_completion": True,
                 "analysis_task_annotation_denied": True, "analysis_heartbeat_rotates_credential": True,
                 "analysis_completion_retry_idempotent": True,
                 "session_revision_after_admission": 1,

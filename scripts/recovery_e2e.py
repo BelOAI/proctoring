@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fmp4_linux_e2e import ROOT, AUDIO_FIXTURE, VIDEO_FIXTURE, request, synthetic
+from fmp4_linux_e2e import check_analysis_rotation, ROOT, AUDIO_FIXTURE, VIDEO_FIXTURE, request, synthetic
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -310,7 +310,8 @@ def run(stack, tmp):
     assert call(internal+"/jobs/claim", secret, worker_id)["job"] is None
     job = call(internal+"/jobs/claim", secret, dict(worker_id, recovery_v1=True))["job"]
     assert job["profile_version"] == 2
-    task = job["task_credential"]
+    task = check_analysis_rotation(api, session, job["id"], worker_id["worker_id"], secret,
+                                   job["task_credential"], {objects[-1]: hashlib.sha256(AUDIO_FIXTURE.read_bytes()).hexdigest()})
     route = internal+"/sessions/"+session
     call(route+"/recovery", reviewer, codes=(401,403))
     call(prefix+"/playback", task, codes=(403,))
