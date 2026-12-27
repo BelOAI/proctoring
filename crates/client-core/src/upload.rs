@@ -708,14 +708,10 @@ fn upload_pending_limited(
             break;
         }
         remaining = remaining.saturating_sub(batch.len());
-        let mut jobs = Vec::with_capacity(batch.len());
-        for segment in &batch {
-            jobs.push((segment.clone(), credential.to_owned()));
-        }
         let outcomes = thread::scope(|scope| {
-            let handles: Vec<_> = jobs
+            let handles: Vec<_> = batch
                 .into_iter()
-                .map(|(segment, credential)| {
+                .map(|segment| {
                     let object_id = segment.registration.object_id;
                     let mut config = config.clone();
                     if max_event_batches.is_some() {
@@ -724,7 +720,7 @@ fn upload_pending_limited(
                     (
                         object_id,
                         scope.spawn(move || {
-                            transfer_claimed(journal, &segment, &credential, &config)
+                            transfer_claimed(journal, &segment, credential, &config)
                         }),
                     )
                 })
@@ -959,7 +955,7 @@ fn upload_once(
     // allocate an object or issuing any storage credentials. This catches
     // local corruption and stale path replacement without uploading bytes the
     // server is guaranteed to reject.
-    verify_local_segment(segment)?;
+    let verified = verify_local_segment(segment)?;
     let session = segment.session_id;
     let object = segment.registration.object_id;
     let transport_query = match config.transport {
@@ -1008,7 +1004,7 @@ fn upload_once(
             );
             send_api_relay(
                 client.put(url),
-                File::open(&segment.path)?,
+                verified,
                 segment.registration.size_bytes,
                 deadline,
                 config,
@@ -1028,7 +1024,9 @@ fn upload_once(
                 config.request_timeout,
             )?
         } else {
-            upload_multipart(client, segment, credential, config, deadline, transfer)?
+            upload_multipart(
+                client, segment, verified, credential, config, deadline, transfer,
+            )?
         }
     } else if segment.registration.size_bytes <= DIRECT_LIMIT_BYTES {
         if matches!(&registered.state, EvidenceState::Uploading) {
@@ -1045,7 +1043,7 @@ fn upload_once(
             }
             send_storage(
                 request.timeout(remaining(deadline, config.request_timeout)?),
-                File::open(&segment.path)?,
+                verified,
                 segment.registration.size_bytes,
                 expires_at,
                 transfer,
@@ -1065,13 +1063,17 @@ fn upload_once(
             config.request_timeout,
         )?
     } else {
-        upload_multipart(client, segment, credential, config, deadline, transfer)?
+        upload_multipart(
+            client, segment, verified, credential, config, deadline, transfer,
+        )?
     };
     validate_receipt(&receipt, segment)?;
     Ok(receipt)
 }
 
-fn verify_local_segment(segment: &FinalizedSegment) -> Result<(), UploadError> {
+// Keep the verified handle through registration. A path replacement must
+// never switch the bytes used by the direct, relay or multipart sender.
+fn verify_local_segment(segment: &FinalizedSegment) -> Result<File, UploadError> {
     let mut file = File::open(&segment.path)?;
     let metadata = file.metadata()?;
     if metadata.len() != segment.registration.size_bytes as u64 {
@@ -1080,7 +1082,7 @@ fn verify_local_segment(segment: &FinalizedSegment) -> Result<(), UploadError> {
         ));
     }
     let mut digest = sha2::Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -1093,12 +1095,14 @@ fn verify_local_segment(segment: &FinalizedSegment) -> Result<(), UploadError> {
             "local finalized segment checksum differs from its durable registration".into(),
         ));
     }
-    Ok(())
+    file.rewind()?;
+    Ok(file)
 }
 
 fn upload_multipart(
     client: &Client,
     segment: &FinalizedSegment,
+    mut file: File,
     credential: &str,
     config: &UploadConfig,
     deadline: Instant,
@@ -1125,7 +1129,6 @@ fn upload_multipart(
         .map(|part| (part.part_number, (part.size_bytes, part.etag)))
         .collect();
     let count = segment.registration.size_bytes.div_ceil(PART_BYTES);
-    let mut file = File::open(&segment.path)?;
 
     for number in 1..=count {
         let offset = (number - 1) * PART_BYTES;
@@ -1780,7 +1783,13 @@ mod tests {
             },
             path: path.clone(),
         };
-        verify_local_segment(&segment).unwrap();
+        let mut verified = verify_local_segment(&segment).unwrap();
+        std::fs::rename(&path, dir.join("previous")).unwrap();
+        std::fs::write(&path, b"tampered evidence").unwrap();
+        let mut bytes = Vec::new();
+        verified.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, original);
+        drop(verified);
 
         std::fs::write(&path, b"short").unwrap();
         assert!(matches!(
@@ -2543,6 +2552,7 @@ mod tests {
         let recovered = upload_multipart(
             &client,
             &segment,
+            verify_local_segment(&segment).unwrap(),
             "session-token",
             &config,
             Instant::now() + Duration::from_secs(5),
