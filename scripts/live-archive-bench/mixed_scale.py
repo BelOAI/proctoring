@@ -238,7 +238,7 @@ async def validate_media(path, reviewer, sid, live_frames, reconnected, work, de
     validation_records[sid] = {"pending": 6, "valid": 0, "invalid": 0, "unavailable": 0}
     while time.monotonic() < deadline:
         async with work:
-            page = await asyncio.to_thread(call,path+"/playback","GET",reviewer)
+            page = await asyncio.to_thread(call,path+"/playback","GET",reviewer,phase="validation playback")
         statuses = [item["media_validation_status"] for item in page["items"]]
         validation_records[sid] = {state: statuses.count(state) for state in ("pending", "valid", "invalid", "unavailable")}
         assert not any(status in ("invalid","unavailable") for status in statuses), statuses

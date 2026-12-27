@@ -65,6 +65,10 @@ def summarize(root):
     if not samples or int(samples[-1]["valid"]) != 6*n or int(samples[-1]["failed"]):
         errors["incomplete DB evidence"] += 1
 
+    deadlocks = int(samples[-1]["deadlocks"]) if samples and "deadlocks" in samples[-1] else None
+    if deadlocks:
+        errors["database deadlocks"] += deadlocks
+
     uploads = root / "uploads.jsonl"
     throughput = None
     if uploads.exists():
@@ -92,7 +96,7 @@ def summarize(root):
                 source_sha=report["source_sha"], scope="docker-fixture", workers=report["validation_workers"],
                 resources=load(root / "docker-resources.json"), requested_sessions=n, completed_sessions=len(sessions),
                 reconnected_views=len(frames), frames=sum(frames), min_frames=min(frames, default=0),
-                receipts=receipts, manifests=manifests, validated=valid, peak_sampled_pending=peak,
+                receipts=receipts, manifests=manifests, validated=valid, peak_sampled_pending=peak, db_deadlocks=deadlocks,
                 foreground_seconds=report["foreground_seconds"], validation_poll_seconds=report["queue_drain_seconds"],
                 uploaded_bytes_per_second=throughput, analysis=analysis, phases=phases, errors=dict(errors))
 

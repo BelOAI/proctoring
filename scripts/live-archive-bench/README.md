@@ -39,6 +39,15 @@ and synthetic keys. Never point the workload at an external installation.
 gh workflow run archive-scale.yml --ref main -f compare_recovery=true
 ```
 
+For a separate one, two and four validator matrix on RustFS with the same
+two analysis workers throughout, use the following command. The fourth run
+turns OCR on with four validators. A PostgreSQL deadlock fails reconciliation,
+even if all receipts eventually match.
+
+```sh
+gh workflow run archive-scale.yml --ref main -f provider_matrix=true
+```
+
 The default matrix runs one, two and four validators. The optional comparison
 adds two runs with a disposable RustFS object store, four validators,
 two queue workers and one simulated

@@ -2,6 +2,10 @@ name: Docker archive and live scale (E3 and E5)
 on:
   workflow_dispatch:
     inputs:
+      provider_matrix:
+        description: Run only the RustFS worker matrix plus the paired OCR comparison
+        type: boolean
+        default: false
       compare_recovery:
         description: Include paired Docker recovery runs with two analysis workers
         type: boolean
@@ -15,7 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.compare_recovery && '[{"workers":1,"mode":"none"},{"workers":2,"mode":"none"},{"workers":4,"mode":"none"},{"workers":4,"mode":"off"},{"workers":4,"mode":"on"}]' || '[{"workers":1,"mode":"none"},{"workers":2,"mode":"none"},{"workers":4,"mode":"none"}]') }}
+        include: >-
+          ${{ fromJSON(inputs.provider_matrix &&
+            '[{"workers":1,"mode":"off"},{"workers":2,"mode":"off"},{"workers":4,"mode":"off"},{"workers":4,"mode":"on"}]'
+            || inputs.compare_recovery &&
+            '[{"workers":1,"mode":"none"},{"workers":2,"mode":"none"},{"workers":4,"mode":"none"},{"workers":4,"mode":"off"},{"workers":4,"mode":"on"}]'
+            || '[{"workers":1,"mode":"none"},{"workers":2,"mode":"none"},{"workers":4,"mode":"none"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:

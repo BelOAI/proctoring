@@ -2684,7 +2684,10 @@ async fn record_audit(
     action: &str,
     details: serde_json::Value,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(session_id,collection_id,actor_subject,action,details) SELECT id,collection_id,$2,$3,$4 FROM sessions WHERE id=$1")
+    // Match the session -> audit cursor lock order of analysis/outbox writers.
+    // Otherwise the BEFORE INSERT trigger can claim the cursor first and
+    // then wait on the session FK while the writer waits for that cursor.
+    sqlx::query("INSERT INTO audit_events(session_id,collection_id,actor_subject,action,details) SELECT id,collection_id,$2,$3,$4 FROM sessions WHERE id=$1 FOR KEY SHARE")
         .bind(session_id)
         .bind(actor)
         .bind(action)
@@ -3705,6 +3708,84 @@ fn configured_bounded_usize(name: &str, default: usize, maximum: usize) -> usize
     };
     assert!(value <= maximum, "{name} must not exceed {maximum}");
     value
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_review_audit_waits_for_analysis_without_locking_the_cursor_first() {
+    let Ok(url) = env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is unset; skipping PostgreSQL audit lock test");
+        return;
+    };
+    let db = PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,
+        capture_policy_version,recording_deadline,upload_deadline,retention_deadline,credential_hash)
+        VALUES($1,'audit-race',$1::uuid::text,$2,'completed',ARRAY['record'],1,now()+interval '1 hour',
+        now()+interval '2 hours',now()+interval '3 hours','fixture')")
+        .bind(id).bind(Uuid::new_v4()).execute(&db).await.unwrap();
+    record_audit(&db, id, "fixture", "first", serde_json::json!({}))
+        .await
+        .unwrap();
+    let mut writer = db.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM sessions WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+    let pool = db.clone();
+    let reader = tokio::spawn(async move {
+        record_audit(
+            &pool,
+            id,
+            "reviewer",
+            "review.playback_urls_issued",
+            serde_json::json!({}),
+        )
+        .await
+    });
+    // Wait for the actual lock edge. Sleeping for an assumed query duration
+    // can miss the inversion entirely on busy CI machines.
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'INSERT INTO audit_events%')")
+                .bind(pid).fetch_one(&db).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("review reader did not wait on the session");
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,1,'analysis.updated','{}')")
+        .bind(id).execute(&mut *writer).await.unwrap();
+    writer.commit().await.unwrap();
+    reader
+        .await
+        .unwrap()
+        .expect("playback audit failed during concurrent analysis");
+    let rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT cursor,action FROM audit_events WHERE session_id=$1 ORDER BY cursor",
+    )
+    .bind(id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "first".into()),
+            (2, "analysis.updated".into()),
+            (3, "review.playback_urls_issued".into())
+        ]
+    );
+    for stmt in [
+        "DELETE FROM audit_events WHERE session_id=$1",
+        "DELETE FROM audit_session_cursors WHERE session_id=$1",
+        "DELETE FROM outbox WHERE aggregate_id=$1",
+        "DELETE FROM sessions WHERE id=$1",
+    ] {
+        sqlx::query(stmt).bind(id).execute(&db).await.unwrap();
+    }
 }
 
 #[cfg(test)]

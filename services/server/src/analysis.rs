@@ -912,10 +912,15 @@ async fn record_analysis_read(
     after: i64,
     count: usize,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(session_id,collection_id,actor_subject,action,details) SELECT id,collection_id,$2,$3,jsonb_build_object('after_sequence',$4::bigint,'count',$5::integer) FROM sessions WHERE id=$1")
-        .bind(session_id).bind(actor).bind(action).bind(after).bind(count as i32)
-        .execute(db).await.map_err(|_| unavailable())?;
-    Ok(())
+    super::record_audit(
+        db,
+        session_id,
+        actor,
+        action,
+        serde_json::json!({"after_sequence": after, "count": count}),
+    )
+    .await
+    .map_err(|_| unavailable())
 }
 
 fn validate_source_and_time(source_id: &str, started: i64, ended: i64) -> Result<(), ApiError> {

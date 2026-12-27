@@ -9,5 +9,6 @@ SELECT extract(epoch from clock_timestamp()), count(*),
     (SELECT count(DISTINCT session_id) FROM analysis_recovery_windows
        WHERE detector='screen_ocr' AND result->>'status'='ocr' AND start_ms=1000 AND end_ms=1500),
     (SELECT count(*) FROM analysis_jobs WHERE attempt_count>1),
-    (SELECT count(*) FROM session_manifests)
+    (SELECT count(*) FROM session_manifests),
+    (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
 FROM evidence_objects WHERE state='verified';

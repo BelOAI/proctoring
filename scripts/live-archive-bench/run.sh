@@ -57,7 +57,7 @@ if [[ "$BENCH_ANALYSIS" != none ]]; then
   compose up -d --no-deps --scale analysis=2 analysis
   docker image inspect proctoring-ci/analysis-worker:candidate --format '{{json .Id}}' > "$report/worker-image.json"
 fi
-echo 'epoch,verified,pending,valid,failed,jobs_pending,jobs_complete,dead_letter,windows,ocr,retried,manifests' > "$report/queue.csv"
+echo 'epoch,verified,pending,valid,failed,jobs_pending,jobs_complete,dead_letter,windows,ocr,retried,manifests,deadlocks' > "$report/queue.csv"
 (
   while true; do
     sample_queue || true
