@@ -58,12 +58,13 @@ def verify(target, root):
                 if fmt == "deb":
                     subprocess.run(["dpkg-deb", "-x", package, dest], check=True)
                 elif fmt == "rpm":
-                    subprocess.run(["bash", "-o", "pipefail", "-c",
-                                    'rpm2cpio "$1" | cpio -idm --no-absolute-filenames', "_", package],
-                                   check=True, cwd=dest)
+                    subprocess.run(["bsdtar", "-xf", package, "-C", dest], check=True)
                 else:
                     raise ValueError("unsupported package")
-                check_profile([dest / "usr/bin/proctoring-desktop"], expected, other)
+                executable = dest / "usr/bin/proctoring-desktop"
+                if digest(executable.read_bytes()) != report["provisioned_executable"]:
+                    raise ValueError("package contents differ from the provisioned executable")
+                check_profile([executable], expected, other)
         print(f"Verified {target} with {label} and rejected the other profile")
 
 
