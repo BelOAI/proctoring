@@ -122,6 +122,37 @@ corresponding restored or recovered bucket. Record restore duration, source
 release, backup time, and missing objects. This procedure does not by itself
 qualify failover or establish a recovery-time objective.
 
+### Retention and rollback rehearsal
+
+Run server migrations 0032 and 0033 in order. The first replaces a
+constraint left by 0002 that prevented a verified or unfinished upload from
+entering the deleted state. The second validates existing rows in a separate
+transaction. If an earlier purge removed bytes but failed to commit metadata,
+leave the session eligible for the next retention scan. Check the provider
+for deletion, the session's `retained_deleted_at`, each object's
+`retention_deleted_at`, absence of recovery windows and exactly one
+`session.retention_purged` change. Investigate overdue sessions and failed
+provider operations before declaring the purge complete.
+
+On a disposable development host with Docker, a Rust toolchain, FFmpeg,
+Tesseract and English data, run the isolated recovery fixture from the
+repository root. The two PostgreSQL instances, both RustFS buckets and all
+credentials are created for the test. The server and worker run locally.
+
+```sh
+cargo build --workspace --locked
+PROCTORING_TEST_RUSTFS=1 python3 scripts/recovery_e2e.py
+```
+
+To exercise the schema 31 upgrade and runtime rollback, also set
+`PROCTORING_PRIOR_BIN_DIR` to a directory containing the trusted v0.1.7
+`proctoring-server` and `proctoring-analysis-worker` binaries. A prior
+server admits the participant before the upgrade. The current server
+resumes the upload. The prior worker processes a retry and the prior server
+opens the restored database with `SKIP_MIGRATIONS=true`. Keep migrations
+under the current release's migration job during this rollback. This test
+does not establish compatibility with arbitrary earlier releases.
+
 ## PostgreSQL acceptance checks
 
 Use disposable empty databases. Tests silently skip their database assertions

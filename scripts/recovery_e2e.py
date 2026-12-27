@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -167,6 +167,28 @@ def docker_storage(stack):
     subprocess.run(["docker", "exec", service, "curl", "--silent", "--fail", "--show-error", "--retry", "10",
                     "--retry-connrefused", "--retry-delay", "1", "--aws-sigv4", "aws:amz:us-east-1:s3",
                     "-u", "e2e-access-key:e2e-only-secret-key", "-X", "PUT", "http://127.0.0.1:9000/test"], check=True)
+    return endpoint, service
+
+
+@contextmanager
+def unavailable(container):
+    subprocess.run(["docker", "pause", container], check=True, stdout=subprocess.DEVNULL)
+    try:
+        yield
+    finally:
+        subprocess.run(["docker", "unpause", container], check=True, stdout=subprocess.DEVNULL)
+
+
+def restore_objects(stack, snapshot, session, objects):
+    assert set(snapshot) == {f"/test/sessions/{session}/{oid}" for oid in objects}
+    endpoint, service = docker_storage(stack)
+    for key, (data, mime) in snapshot.items():
+        subprocess.run([
+            "docker", "exec", "-i", service, "curl", "--silent", "--show-error", "--fail",
+            "--aws-sigv4", "aws:amz:us-east-1:s3", "-u", "e2e-access-key:e2e-only-secret-key",
+            "-X", "PUT", "-H", "Content-Type: " + mime, "--data-binary", "@-",
+            "http://127.0.0.1:9000" + key,
+        ], input=data, check=True)
     return endpoint
 
 
@@ -207,7 +229,7 @@ def run(stack, tmp):
         return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
                                         "-U", "postgres", "-c", statement], text=True).strip()
 
-    original_store = docker_storage(stack) if os.getenv("PROCTORING_TEST_RUSTFS") == "1" else issuer
+    original_store, rustfs = docker_storage(stack) if os.getenv("PROCTORING_TEST_RUSTFS") == "1" else (issuer, None)
     secret = secrets.token_hex(24)
     env = dict(os.environ, PORT=str(port), DATABASE_URL=db_url,
                OIDC_ISSUER=issuer, OIDC_AUDIENCE="fixture", OIDC_JWKS_URL=issuer+"/jwks",
@@ -218,7 +240,11 @@ def run(stack, tmp):
                PROCTORING_WORKER_STATE_DIR=str(tmp/"state"), PROCTORING_API_BASE=api,
                REVIEW_BROWSER_ORIGINS="https://review.example.test", PROCTORING_OCR_RULES="41=synthetic", PROCTORING_RECOVERY_OCR_LANGUAGES="eng")
     binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
-    server = start_server(stack, binaries, env, api)
+    prior = Path(os.environ["PROCTORING_PRIOR_BIN_DIR"]) if os.getenv("PROCTORING_PRIOR_BIN_DIR") else None
+    if prior:
+        assert rustfs and prior.resolve() != binaries.resolve()
+        assert (prior/"proctoring-server").is_file() and (prior/"proctoring-analysis-worker").is_file()
+    server = start_server(stack, prior or binaries, env, api)
 
     def call(path, token, body=None, codes=(200, 201)):
         code, data, _ = request(api+path, "GET" if body is None else "POST", token, body)
@@ -245,10 +271,28 @@ def run(stack, tmp):
     call("/v1/sessions/admit", sign(policy), admission, (409,))
     reviewer = sign(dict(policy, kind="reviewer", session_id=session, scopes=["review:read"]))
     assert call(prefix+"/capabilities", credential)["recovery_policy"] == {"screen_ocr": True, "face_presence": False}
+    if rustfs:
+        with unavailable(container):
+            assert request(api+"/readyz", "GET", timeout=5)[0] == 503
+            assert request(api+"/healthz", "GET", timeout=5)[0] == 200
+        resumed = time.monotonic()
+        for _ in range(30):
+            if request(api+"/readyz", "GET", timeout=5)[0] == 200:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("API did not recover after PostgreSQL resumed")
+        assert call("/v1/sessions/admit", token, admission)["session_id"] == session
+        print(f"PASS Docker PostgreSQL outage, readiness and admission replay in {time.monotonic()-resumed:.2f}s")
     events = [dict(sequence=i+1, kind="analysis.capacity", occurred_at_ms=ms,
                    payload=dict(version=1, permittedThrough=level)) for i, (ms, level) in
               enumerate([(1000, "paused"), (1500, "screen")])]
     call(prefix+"/events", credential, {"events": events})
+    projection = sign(dict(policy, kind="service", scopes=["projection:read"]))
+    operator = sign(dict(policy, kind="operator", session_id=session, scopes=["session:revoke"]))
+    feed = "/v1/changes?collection_id=" + policy["collection_id"]
+    cursor = call(feed, projection)["next_cursor"]
+    assert cursor > 0
     objects, coverage = [], []
     screen = Path(os.environ.get("PROCTORING_TEST_VIDEO", VIDEO_FIXTURE))
     for name, path, kind in [("display:1", screen, "video/mp4"), ("camera:1", VIDEO_FIXTURE, "video/mp4"),
@@ -270,6 +314,40 @@ def run(stack, tmp):
         else:
             upload = call(prefix+"/evidence", credential, registration)
             assert upload["upload_url"].startswith(original_store+"/")
+            if rustfs and not objects:
+                with unavailable(rustfs):
+                    try:
+                        request(upload["upload_url"], "PUT", raw=media["bytes"], headers=upload["required_headers"], timeout=1)
+                    except OSError:
+                        pass
+                    else:
+                        raise RuntimeError("RustFS outage was not observed")
+                    assert sql("SELECT state FROM evidence_objects") == "uploading"
+                resumed = time.monotonic()
+                stop(server)
+                if prior:
+                    assert sql("SELECT max(version) FROM _sqlx_migrations") == "31"
+                server = start_server(stack, binaries, env, api)
+                assert int(sql("SELECT max(version) FROM _sqlx_migrations")) >= 33
+                # An unfinished upload may expire without ever having a receipt.
+                sql("""BEGIN;
+                    DO $$ BEGIN
+                      BEGIN
+                        UPDATE evidence_objects SET state='verified';
+                        RAISE EXCEPTION 'verified without verified_at';
+                      EXCEPTION WHEN check_violation THEN NULL;
+                      END;
+                      BEGIN
+                        UPDATE evidence_objects SET state='deleted';
+                        RAISE EXCEPTION 'deleted without retention_deleted_at';
+                      EXCEPTION WHEN check_violation THEN NULL;
+                      END;
+                    END $$;
+                    UPDATE evidence_objects SET state='deleted', retention_deleted_at=now();
+                    ROLLBACK;""")
+                upload = call(prefix+"/evidence", credential, registration)
+                assert upload["object_id"] == obj and upload["upload_url"].startswith(original_store+"/")
+                print(f"PASS RustFS outage, API and validators restarted in {time.monotonic()-resumed:.2f}s")
             assert request(upload["upload_url"], "PUT", raw=media["bytes"], headers=upload["required_headers"])[0] == 200
             receipt = call(prefix+"/evidence/"+obj+"/complete", credential, {"sha256": media["sha256"]})
         assert receipt["state"] == "verified"
@@ -362,7 +440,11 @@ def run(stack, tmp):
     assert call(job_path+"/fail", secret, dict(worker_id, error_code="temporary"))["state"] == "retry"
     call(route+"/recovery", task, codes=(403,))
     sql("UPDATE analysis_jobs SET next_attempt_at=now()")
-    worker = subprocess.Popen([binaries/"proctoring-analysis-worker"], env=env)
+    if prior:
+        # Use the released worker with the upgraded server on a retried job.
+        worker = subprocess.Popen([prior/"proctoring-analysis-worker"], env=env)
+    else:
+        worker = subprocess.Popen([binaries/"proctoring-analysis-worker"], env=env)
     stack.callback(stop, worker)
     for _ in range(90):
         state, attempts = sql("SELECT state,attempt_count FROM analysis_jobs").split("|")
@@ -389,12 +471,14 @@ def run(stack, tmp):
     # Quiesce the isolated stack. Restore into a different Docker PostgreSQL
     # and storage endpoint, retaining only the original identity trust anchor.
     stop(worker)
+    checkpoint = call(feed+f"&after={cursor}", projection)
+    assert checkpoint["items"] and checkpoint["next_cursor"] > cursor
     media_snapshot = {}
     for item in call(prefix+"/playback", reviewer)["items"]:
         assert item["url"].startswith(original_store+"/")
         code, raw, _ = request(item["url"], "GET")
         assert code == 200 and hashlib.sha256(raw).hexdigest() == item["sha256"]
-        media_snapshot[urlsplit(item["url"]).path] = raw
+        media_snapshot[urlsplit(item["url"]).path] = (raw, item["content_type"])
     stop(server)
     backup = subprocess.check_output(["docker", "exec", container, "pg_dump", "-U", "postgres",
                                       "-Fc", "-d", "postgres"])
@@ -407,14 +491,24 @@ def run(stack, tmp):
     assert not sql("SELECT to_regclass('public.sessions')")
     subprocess.run(["docker", "exec", "-i", container, "pg_restore", "--exit-on-error",
                     "--single-transaction", "-U", "postgres", "-d", "postgres"], input=backup, check=True)
-    restored = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-    restored.objects = media_snapshot
-    restored.leaked = False
-    threading.Thread(target=restored.serve_forever, daemon=True).start()
-    stack.callback(restored.server_close)
-    stack.callback(restored.shutdown)
-    storage = f"http://127.0.0.1:{restored.server_port}"
-    start_server(stack, binaries, dict(env, DATABASE_URL=restored_url, S3_ENDPOINT=storage), api)
+    restored = None
+    if rustfs:
+        storage = restore_objects(stack, media_snapshot, session, objects)
+        assert storage != original_store
+    else:
+        restored = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        restored.objects = {key: pair[0] for key, pair in media_snapshot.items()}
+        restored.leaked = False
+        threading.Thread(target=restored.serve_forever, daemon=True).start()
+        stack.callback(restored.server_close)
+        stack.callback(restored.shutdown)
+        storage = f"http://127.0.0.1:{restored.server_port}"
+    restored_env = dict(env, DATABASE_URL=restored_url, S3_ENDPOINT=storage)
+    # An older runtime must not try to re-apply the old embedded migration list.
+    server = start_server(stack, prior or binaries, dict(restored_env, SKIP_MIGRATIONS="true"), api)
+    assert call(feed+f"&after={cursor}", projection) == checkpoint
+    cursor = checkpoint["next_cursor"]
+    assert not call(feed+f"&after={cursor}", projection)["items"]
     page = call(prefix+"/playback", reviewer)
     assert {i["object_id"] for i in page["items"]} == set(objects)
     for item in page["items"]:
@@ -428,10 +522,39 @@ def run(stack, tmp):
     assert sql("SELECT count(*) FROM session_manifests") == "1"
     assert sql("SELECT state FROM analysis_jobs") == "complete"
     assert call(timeline+"?start_ms=1000&end_ms=1500", reviewer)["items"] == rows
-    assert not restored.leaked
+    assert restored is None or not restored.leaked
     print(f"PASS restored Docker database, three objects, receipts, manifest and OCR in {time.monotonic()-started:.2f}s")
-    sql("UPDATE sessions SET status='revoked'")
+    for _ in range(2):
+        call(prefix+"/revoke", operator, {"reason": "synthetic recovery"}, (204,))
+    revoked = call(feed+f"&after={cursor}", projection)
+    assert [e["event_type"] for e in revoked["items"]] == ["session.revoked"]
+    print("PASS restored change cursor, terminal page and idempotent API revocation")
+    if prior:
+        print("PASS migration from 31, prior worker on current server and prior runtime rollback")
     assert request(review+"playlist.m3u8"+query,"GET",scoped,headers=origin)[0] in (403,409)
+    if rustfs:
+        assert sql("SELECT extract(epoch FROM retention_deadline)::bigint FROM sessions") == str(policy["retention_deadline"])
+        assert sql("SELECT count(*) FROM evidence_objects WHERE state='verified'") == "3"
+        stop(server)
+        # Advance only the restored fixture deadlines. Startup runs the real retention worker.
+        sql("UPDATE sessions SET recording_deadline=now()-interval '9 days', "
+            "upload_deadline=now()-interval '2 days', retention_deadline=now()-interval '1 day'")
+        start_server(stack, binaries, restored_env, api)
+        for _ in range(60):
+            if sql("SELECT count(*) FROM evidence_objects WHERE state='deleted'") == "3":
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("retention worker did not purge restored objects")
+        assert sql("SELECT count(*) FROM evidence_objects WHERE retention_deleted_at IS NOT NULL "
+                   "AND verified_at IS NOT NULL") == "3"
+        assert sql("SELECT count(*) FROM analysis_recovery_windows") == "0"
+        assert sql("SELECT count(*) FROM outbox WHERE event_type='session.retention_purged'") == "1"
+        purged = call(feed+f"&after={revoked['next_cursor']}", projection)
+        assert [e["event_type"] for e in purged["items"]] == ["session.retention_purged"]
+        for item in page["items"]:
+            assert request(item["url"], "GET")[0] == 404
+        print("PASS second Docker RustFS, original retention deadline, revocation and purge on restart")
     print("PASS partial HLS, byte ranges, scoped browser access, preflight, revocation")
     print("PASS 3 verified objects, 1 scoped recovery, 2 attempts, original gaps retained")
     print("PASS Docker RustFS signed uploads and downloads" if original_store != issuer

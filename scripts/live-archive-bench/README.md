@@ -96,3 +96,51 @@ Each session represents two one-second media segments per source. Even a
 successful run at the full session count cannot establish two hours of
 sustained throughput, continuous capture on physical devices or production
 object-store capacity. The load test cannot promote a release.
+
+## Two-hour coordinated soak
+
+Dispatch the pilot first and inspect its summary. Dispatch the full profile
+only when sixteen hosted Ubuntu runners can start within the same twenty
+minutes. Rerun the entire workflow after an interruption. Combining shards
+from different attempts fails verification.
+
+```sh
+gh workflow run archive-soak.yml --ref main -f full=false
+gh workflow run archive-soak.yml --ref main -f full=true
+```
+
+The pilot uses two partitions of 313 sessions and four viewers for 90
+seconds. The full profile uses 16 independent, private Compose networks.
+Eight handle 313 recordings each and eight handle 312. Two have four
+viewers and fourteen have three. All share a revision, image set and UTC
+epoch. Each partition has its own API, disposable Docker PostgreSQL 16,
+RustFS bucket, Redis, LiveKit, four media validators and four analysis
+workers with English OCR. PostgreSQL uses tmpfs. No ports are published.
+The GitHub token stays on the host for the artifact barrier.
+
+Each runner admits every participant and waits for actual decoded LiveKit
+frames before advertising readiness. The last ready artifact sets the
+common start 90 seconds later. Each live subscription must span the
+window, renew, reconnect and keep decoding with gaps no longer than 15
+seconds. Each participant closes 240 real-time 30-second intervals in the
+full profile. The generator replays three small synthetic fMP4 files per
+interval with distinct object IDs. Upload offsets spread writes across
+the next 30 seconds. All 3,600,000 uploads use signed PUTs, receipts
+and server media validation. One 500 ms screen recovery window per
+participant exercises the real OCR queue. No speech model is provisioned.
+
+Each shard retains raw API and PUT timings, receipt IDs, resource and queue
+samples and database reconciliation. Compare the manifest ID and SHA-256
+of the sorted object IDs for every session. The database must have exactly
+one verified, valid fragment per source and index with the expected
+interval and size. Validation must drain within 300 seconds. Report the
+observed time until the last analysis job completes separately. Every
+shard must pass the existing per-phase latency and error thresholds.
+The summary checks clocks, membership and totals without averaging
+percentiles. Credentials, service logs and media stay off the artifact list.
+
+This measures partitioned capacity at the reported bitrates. There is no
+shared collection cursor, common object store, multi-node LiveKit routing,
+production ingress, high-bitrate desktop capture or physical-device
+measurement. Reproduce the workload on the intended deployment before
+claiming its capacity.
