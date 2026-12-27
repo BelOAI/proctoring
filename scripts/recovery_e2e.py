@@ -134,11 +134,12 @@ def transfer_restart(stack, tmp, binaries, api, server, offer, media):
     return result
 
 
-def docker_database(stack):
+def docker_database(stack, profile=False):
     password = secrets.token_hex(24)
     container = subprocess.check_output([
         "docker", "run", "--rm", "-d", "-p", "127.0.0.1::5432", "--tmpfs",
-        "/var/lib/postgresql/data:rw,size=512m", "-e", "POSTGRES_PASSWORD", "postgres:16-alpine"
+        "/var/lib/postgresql/data:rw,size=512m", "-e", "POSTGRES_PASSWORD", "postgres:16-alpine",
+        *(["-c", "shared_preload_libraries=pg_stat_statements"] if profile else [])
     ], env=dict(os.environ, POSTGRES_PASSWORD=password), text=True).strip()
     stack.callback(subprocess.run, ["docker", "stop", container], stdout=subprocess.DEVNULL)
     address = subprocess.check_output(["docker", "port", container, "5432/tcp"], text=True).strip()
@@ -210,7 +211,7 @@ def start_server(stack, binaries, env, api):
     return server
 
 
-def run(stack, tmp):
+def environment(stack, tmp, profile=False):
     keys = synthetic.create_keypair(tmp, "test")
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     fixture.objects = {"/jwks": keys["jwks"].read_bytes()}
@@ -223,13 +224,9 @@ def run(stack, tmp):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     api = f"http://127.0.0.1:{port}"
-    container, db_url = docker_database(stack)
+    container, db_url = docker_database(stack, profile)
 
-    def sql(statement):
-        return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
-                                        "-U", "postgres", "-c", statement], text=True).strip()
-
-    original_store, rustfs = docker_storage(stack) if os.getenv("PROCTORING_TEST_RUSTFS") == "1" else (issuer, None)
+    original_store, rustfs = docker_storage(stack) if profile or os.getenv("PROCTORING_TEST_RUSTFS") == "1" else (issuer, None)
     secret = secrets.token_hex(24)
     env = dict(os.environ, PORT=str(port), DATABASE_URL=db_url,
                OIDC_ISSUER=issuer, OIDC_AUDIENCE="fixture", OIDC_JWKS_URL=issuer+"/jwks",
@@ -239,6 +236,17 @@ def run(stack, tmp):
                S3_REGION="us-east-1", RUST_LOG="warn", PROCTORING_ANALYSIS_WORKER_MODE="queue",
                PROCTORING_WORKER_STATE_DIR=str(tmp/"state"), PROCTORING_API_BASE=api,
                REVIEW_BROWSER_ORIGINS="https://review.example.test", PROCTORING_OCR_RULES="41=synthetic", PROCTORING_RECOVERY_OCR_LANGUAGES="eng")
+    return keys, fixture, issuer, api, container, original_store, rustfs, env
+
+
+def run(stack, tmp):
+    keys, fixture, issuer, api, container, original_store, rustfs, env = environment(stack, tmp)
+    secret = env["ANALYSIS_WORKER_SECRET"]
+
+    def sql(statement):
+        return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                                        "-U", "postgres", "-c", statement], text=True).strip()
+
     binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
     prior = Path(os.environ["PROCTORING_PRIOR_BIN_DIR"]) if os.getenv("PROCTORING_PRIOR_BIN_DIR") else None
     if prior:
@@ -388,6 +396,34 @@ def run(stack, tmp):
     assert init_size == offset and offset + size == screen.stat().st_size
     assert screen.read_bytes()[offset+4:offset+8] in (b'moof', b'sidx')
     assert not call(prefix+"/review/window?start_ms=2000&end_ms=3000", reviewer)["objects"]
+    # Isolated interval after the real media. Use a known visible session.
+    bounds = prefix+"/review/window?start_ms=2000&end_ms="
+    call(bounds+"302001", scoped, codes=(400,))
+    for first, last in [(1, 500), (501, 501)]:
+        sql(f"""INSERT INTO evidence_objects
+                (session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,
+                 content_type,sha256,content_md5,object_key,state,storage_etag,stored_size_bytes,
+                 verified_at,media_validation_status,media_profile,initialization_bytes)
+                SELECT '{session}',gen_random_uuid(),'display:2',n,2000+n,2001+n,size_bytes,
+                 content_type,sha256,content_md5,'bounds/'||n,state,storage_etag,stored_size_bytes,
+                 verified_at,media_validation_status,media_profile,initialization_bytes
+                FROM evidence_objects CROSS JOIN generate_series({first},{last}) n
+                WHERE session_id='{session}' AND source_id='display:1';
+                INSERT INTO session_events(session_id,sequence,event_id,event_type,occurred_at,payload)
+                SELECT '{session}',1000+n,gen_random_uuid(),'capture.coverage_gap',now(),
+                jsonb_build_object('sourceId','camera:2','startedAtMs',2000+n,'endedAtMs',2001+n)
+                FROM generate_series({first},{last}) n""")
+        if last == 500:
+            boundary = call(bounds+"302000", scoped)
+            assert len(boundary["objects"]) == 500 and len(boundary["coverage"]) == 1000
+            assert [len(p["object_ids"]) for p in boundary["playlists"]] == [16]*31+[4]
+            assert [len(p["object_ids"]) for p in call(bounds+"2017",scoped)["playlists"]] == [16]
+            assert [len(p["object_ids"]) for p in call(bounds+"2018",scoped)["playlists"]] == [16,1]
+        else:
+            for source in ["display:2", "camera:2"]:
+                call(bounds+"302000&source_id="+source, scoped, codes=(400,))
+    sql(f"DELETE FROM evidence_objects WHERE session_id='{session}' AND source_id='display:2'; DELETE FROM session_events WHERE session_id='{session}' AND sequence>1000")
+    print("PASS review window 300000/300001 ms, 500/501 objects and gaps, 16/17 playlist entries")
     filters = "?start_ms=1000&end_ms=1500"
     events = call(prefix+"/analysis/events"+filters, scoped)["items"]
     assert len(events)==1 and events[0]["details"]["permitted_through"]=="paused"

@@ -129,3 +129,26 @@ shared collection cursor, common object store, multi-node LiveKit routing,
 production ingress, high-bitrate desktop capture or physical-device
 measurement. Reproduce the workload on the intended deployment before
 claiming its capacity.
+
+## Paired archive replay
+
+On macOS or Linux install the workspace build prerequisites, ffmpeg,
+ffprobe, OpenSSL and Docker. Use a fresh no-model environment. Build each
+checkout with the same flags. Keep the old binaries in a separate directory.
+Use the same copy of this driver on both builds. Alternate order across
+three pairs and run the first warm-up separately.
+
+```sh
+cargo build --locked --workspace
+python3 scripts/live-archive-bench/compare.py target/debug "$(git rev-parse HEAD)" target/sample.json --segments 240 --ocr
+```
+
+The default is 20 segments each of microphone and screen for two recordings.
+240 replays two hours of fragments per source without waiting two hours.
+Omit --ocr to compare with recovery disabled. The worker starts after
+validation and review. Report timings separately for requests and the
+worker drain. CPU is user plus system time of one local worker. SQL counts
+are pg_stat_statements calls referencing evidence_objects during 40 window
+and 40 playlist reads. Times include localhost transport. Outputs record
+input and binary digests, not credentials. This comparison does not test
+inference accuracy, live capture or cloud throughput.
