@@ -1,11 +1,43 @@
 # Release verification
 
-The v0.1.4 release manifest records `virtualized-ci-only` qualification. In hosted CI, the toolkit installs and runs with virtual sources on Windows x64, Linux x64, and Apple Silicon macOS. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
+The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. In hosted CI, the toolkit installs and runs with virtual sources on Windows x64, Linux x64, and Apple Silicon macOS. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
 
 The physical-device, production-capacity, and final-deployer-pilot checks below
 are required before production rollout; they are not completed results in the
 published manifest. A successful Helm install, `/readyz` response, or virtual
 source run does not satisfy these checks.
+
+## Repeatable readiness checks
+
+Run `bash scripts/test-postgres.sh` to provision two disposable databases in
+Docker and check migration counts for the server and entitlement service.
+After `cargo build --workspace --locked`, run `python3 scripts/recovery_e2e.py`
+with the Tesseract English data and shared library installed. This test restores
+a logical backup to a second Docker PostgreSQL instance, switches the API to a
+separate fixture object store, hashes the recovered bytes, replays receipts and
+the manifest and verifies scoped OCR and revocation. Repeat with
+`PROCTORING_TEST_RUSTFS=1 python3 scripts/recovery_e2e.py` to exercise a
+disposable S3-compatible store as the backup source. Both runs cover a
+quiescent backup of one session. A live production failover and version rollback still
+need separate evidence.
+
+The [Docker scale comparison](https://github.com/BelOAI/proctoring/tree/main/scripts/live-archive-bench)
+measures the foreground API, live frame delivery, reconnects and queue drain.
+It uses two one-second batches per source. Keep its results separate from
+the sustained test, which requires 7,200 seconds of overlapping capture with
+a real object store, validation and analysis enabled. At 30 seconds per
+fragment that is at least 3,600,000 objects. Report p95 at most 250 ms, p99
+at most 1 s and unexpected 5xx at most 0.1% for control requests. Preserve the
+raw samples, reconcile every receipt and manifest and report both queues.
+
+For the four-hour physical client test use four CPU cores, 8 GiB RAM, two
+1080p displays, a camera and a microphone. Aggregate all client processes.
+Keep RSS at most 512 MiB and p95 CPU at most 10% of machine capacity across
+60-second windows. Record live publishing and final processing separately.
+Enable eligible detectors when resources permit. Continuous detector uptime
+is optional. Verify immediate suspension under pressure and automatic staged
+recovery. Check drift within 100 ms, then repeat with four displays and
+system audio for two hours and verify p95 drift within 150 ms.
 
 ## Rust dependency advisory scan
 

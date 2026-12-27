@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import uuid
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from fmp4_linux_e2e import VIDEO_FIXTURE, AUDIO_FIXTURE, participant_deadlines, 
 from live_view_linux_e2e import checked, synthetic
 from livekit import rtc
 
-API = "http://server:8080"
+ANALYSIS = os.environ.get("BENCH_ANALYSIS", "none")
+API = "http://server:8080" if ANALYSIS == "none" else "http://127.0.0.1:8080"
 ISSUER = "http://oidc:8765"
 KEY = Path("/keys/synthetic-oidc-private.pem")
 KID = json.loads(Path("/keys/synthetic-jwks.json").read_text())["keys"][0]["kid"]
@@ -64,14 +66,21 @@ def create_session():
     base = dict(collection_id=COLLECTION, capture_policy_version=1, **participant_deadlines(now, 10800))
     participant = dict(base, id=subject, kind="participant", host_reference=subject,
                        session_id=None, scopes=["session:create", "session:write", "evidence:write", "live:publish"])
+    if ANALYSIS != "none":
+        participant["recovery_policy"] = {"screen_ocr": ANALYSIS == "on"}
     token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", subject, participant, now + 10800)
     admission = call("/v1/sessions/admit", "POST", token, {"entitlement_id": subject, "idempotency_key":str(uuid.uuid4())}, (201,), "admission")
     sid, credential = admission["session_id"], admission["credential"]
     reviewer = dict(base, id=f"review:{sid}", kind="reviewer", host_reference=None, session_id=sid, scopes=["live:view", "review:read"])
     token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", f"reviewer:{sid}", reviewer, now + 10800)
     path = f"/v1/sessions/{sid}"
-    ack = call(path + "/events", "POST", credential, {"events":[{"sequence":1, "kind":"capture.heartbeat", "occurred_at_ms":int(time.time()*1000), "payload":{}}]}, phase="recording event")
-    assert ack["acknowledged_sequence"] == 1
+    events = [dict(sequence=1, kind="capture.heartbeat", occurred_at_ms=1, payload={})]
+    if ANALYSIS != "none":
+        events.extend(dict(sequence=i, kind="analysis.capacity", occurred_at_ms=ms,
+                           payload=dict(version=1, permittedThrough=level))
+                      for i, (ms, level) in enumerate([(1000, "paused"), (1500, "screen")], 2))
+    ack = call(path + "/events", "POST", credential, {"events": events}, phase="recording event")
+    assert ack["acknowledged_sequence"] == len(events)
     return sid, credential, token
 
 def upload_batch(path, credential, batch):
@@ -84,10 +93,18 @@ def upload_batch(path, credential, batch):
                    sha256=fixture["sha256"], content_md5=fixture["content_md5"])
         upload = call(path + "/evidence", "POST", credential, reg, (201,), "archive registration")
         url = upload["upload_url"]
-        validate_compose_storage_url(url)
+        if ANALYSIS == "none":
+            validate_compose_storage_url(url)
+        elif urllib.parse.urlsplit(url)[:2] != ("http", "127.0.0.1:9000"):
+            raise RuntimeError("unexpected storage origin")
         put = urllib.request.Request(url, data=fixture["bytes"], headers=upload["required_headers"], method="PUT")
+        started = time.perf_counter()
         with synthetic.HTTP_OPENER.open(put, timeout=20) as response:
             assert response.status in (200, 201, 204)
+        elapsed = time.perf_counter() - started
+        with metrics_lock, Path("/reports/uploads.jsonl").open("a") as log:
+            log.write(json.dumps({"source": source, "bytes": fixture["size"], "epoch": time.time(),
+                                  "elapsed_seconds": elapsed, "object_id": oid}) + "\n")
         receipt = call(path + f"/evidence/{oid}/complete", "POST", credential, {"sha256": fixture["sha256"]}, phase="archive receipt")
         assert (receipt["object_id"], receipt["state"], receipt["sha256"], receipt["size_bytes"]) == (oid, "verified", fixture["sha256"], fixture["size"])
         checkpoint("verified_receipts", oid)
@@ -96,7 +113,7 @@ def upload_batch(path, credential, batch):
 
 def complete_manifest(path, credential, items):
     manifest = dict(manifest_id=str(uuid.uuid4()), expected_object_ids=[oid for oid,_ in items],
-                    coverage=[range_ for _,range_ in items], final_event_sequence=1)
+                    coverage=[range_ for _,range_ in items], final_event_sequence=1 if ANALYSIS == "none" else 3)
     receipt = call(path + "/manifest/complete", "POST", credential, manifest, (201,200), "final manifest")
     assert receipt["storage_status"] == "complete" and receipt["object_count"] == 6
     checkpoint("accepted_manifests", manifest["manifest_id"])
@@ -244,6 +261,8 @@ async def main():
             await asyncio.sleep(1)
     else:
         raise RuntimeError("API readiness timed out")
+    if not __debug__:
+        raise RuntimeError("qualification requires assertions")
     if not 1 <= N <= 5000 or not 1 <= VIEWERS <= min(50, N):
         raise ValueError("expected at most 5,000 recordings and 50 viewers")
     admission_limit = asyncio.Semaphore(20)
@@ -278,6 +297,7 @@ async def main():
               if isinstance(r, RuntimeError) and " returned HTTP " in str(r) else "")
               for r in results if isinstance(r, BaseException)]
     foreground_seconds = time.monotonic() - run_started
+    Path("/reports/foreground.json").write_text(json.dumps({"epoch": time.time()}))
     drain_started = time.monotonic()
     drain_deadline = drain_started + 300
     drain_work = asyncio.Semaphore(16)
@@ -303,13 +323,16 @@ async def main():
         errors.append("incomplete archive reconciliation")
     if RENEW and sum(isinstance(r,dict) and r["renewed_and_reconnected"] for r in validations) != VIEWERS:
         errors.append("incomplete live reconciliation")
-    report = {"validation_workers": int(os.environ.get("MEDIA_VALIDATION_WORKERS","1")),
+    report = {"analysis": ANALYSIS, "fixture_seconds_per_source": 2,
+              "bits_per_second_by_source": {name: f["size"] * 8 for name,f,_ in SOURCES},
+              "validation_workers": int(os.environ.get("MEDIA_VALIDATION_WORKERS","1")),
               "checkpoints": checkpoints, "media_counts": media_counts,
               "foreground_seconds": round(foreground_seconds, 2),
               "queue_drain_seconds": round(time.monotonic() - drain_started, 2),
               "source_sha": os.environ.get("BENCH_SOURCE_SHA"),
               "source_mix": ["display", "camera", "microphone"],
-              "status":"fail" if errors else "pass","environment":"local-docker-postgresql-s3mock-livekit",
+              "status":"fail" if errors else "pass","environment": ("docker-postgresql-s3mock-livekit" if ANALYSIS == "none"
+                   else "docker-postgresql-rustfs-livekit-analysis"),
               "requested_concurrent_sessions":N,"requested_concurrent_views":VIEWERS,"completed_sessions":[r for r in validations if isinstance(r,dict)],"failures":errors, "elapsed_seconds": round(time.monotonic()-run_started, 2), "api_timings": timing}
     Path("/reports/mixed-smoke.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k not in ("completed_sessions", "failures")},indent=2))

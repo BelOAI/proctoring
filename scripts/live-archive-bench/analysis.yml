@@ -1,0 +1,30 @@
+# Only loopback may use plain HTTP in an analysis worker. Share the synthetic
+# storage network namespace instead of relaxing that production restriction.
+services:
+  s3:
+    image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    environment: !override
+      RUSTFS_ACCESS_KEY: e2e-access-key
+      RUSTFS_SECRET_KEY: e2e-only-secret-key
+      RUSTFS_CONSOLE_ENABLE: "false"
+  server:
+    network_mode: service:s3
+    ports: !reset []
+    environment:
+      S3_ENDPOINT: http://127.0.0.1:9000
+  analysis:
+    image: proctoring-ci/analysis-worker:candidate
+    network_mode: service:s3
+    depends_on:
+      server:
+        condition: service_started
+    cpus: 1
+    mem_limit: 1g
+    environment:
+      PROCTORING_ANALYSIS_WORKER_MODE: queue
+      PROCTORING_API_BASE: http://127.0.0.1:8080
+      ANALYSIS_WORKER_SECRET: e2e-only-analysis-worker-secret-with-32-bytes
+      PROCTORING_WORKER_STATE_DIR: /tmp/analysis
+      PROCTORING_RECOVERY_OCR_LANGUAGES: eng
+      PROCTORING_OCR_RULES: 41=synthetic
+      OMP_THREAD_LIMIT: 1
