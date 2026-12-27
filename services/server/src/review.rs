@@ -259,7 +259,7 @@ async fn read(
     }
     let (actor, _, duration_ms, expiry, retention) =
         authorized_review_session(state, session, headers, "review:annotation:read").await?;
-    let page = media_page(
+    let (page, init) = media_page(
         state,
         session,
         PlaybackQuery {
@@ -271,14 +271,10 @@ async fn read(
         retention,
         MediaScope::Window(window.start_ms, window.end_ms, window.source_id.clone()),
     )
-    .await?
-    .0;
+    .await?;
     if page.next_object_id.is_some() {
         return Err(invalid_request());
     }
-    let ids = page.items.iter().map(|i| i.object_id).collect::<Vec<_>>();
-    let init=sqlx::query_as::<_,(Uuid,i64)>("SELECT object_id,initialization_bytes FROM evidence_objects WHERE session_id=$1 AND object_id=ANY($2) AND initialization_bytes IS NOT NULL")
-        .bind(session).bind(ids).fetch_all(&state.db).await.map_err(|_|unavailable())?.into_iter().collect();
     let mut coverage = page
         .items
         .iter()

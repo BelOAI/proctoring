@@ -2429,6 +2429,7 @@ async fn playback_page(
         MediaScope::Review,
     )
     .await
+    .map(|(page, _)| Json(page))
 }
 
 enum MediaScope {
@@ -2446,7 +2447,7 @@ async fn media_page(
     token_expiry: i64,
     retention_deadline: i64,
     scope: MediaScope,
-) -> Result<Json<PlaybackPage>, ApiError> {
+) -> Result<(PlaybackPage, std::collections::HashMap<Uuid, i64>), ApiError> {
     let after = query.after_object_id.unwrap_or(Uuid::nil());
     let (start, end, source) = match &scope {
         MediaScope::Window(start, end, source) => (Some(*start), Some(*end), source.as_deref()),
@@ -2479,9 +2480,10 @@ async fn media_page(
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<i64>,
         ),
     >(
-        "SELECT e.object_id,e.source_id,e.segment_index,e.started_at_ms,e.ended_at_ms,e.stored_size_bytes,e.content_type,e.sha256,e.media_validation_status,e.object_key,e.storage_etag,m.state,m.completed_etag,e.media_profile FROM evidence_objects e LEFT JOIN evidence_multipart_uploads m ON m.session_id=e.session_id AND m.object_id=e.object_id WHERE e.session_id=$1 AND e.state='verified' AND e.object_id>$2
+        "SELECT e.object_id,e.source_id,e.segment_index,e.started_at_ms,e.ended_at_ms,e.stored_size_bytes,e.content_type,e.sha256,e.media_validation_status,e.object_key,e.storage_etag,m.state,m.completed_etag,e.media_profile,e.initialization_bytes FROM evidence_objects e LEFT JOIN evidence_multipart_uploads m ON m.session_id=e.session_id AND m.object_id=e.object_id WHERE e.session_id=$1 AND e.state='verified' AND e.object_id>$2
         AND (NOT $4 OR (e.content_type LIKE 'audio/%' AND (e.source_id LIKE 'microphone:%' OR e.source_id LIKE 'audio:%' OR e.source_id LIKE 'systemAudio:%')))
         AND ($5::uuid IS NULL OR (e.object_id=$5 AND e.media_validation_status='valid' AND e.content_type='video/mp4'))
         AND ($6::bigint IS NULL OR (e.media_profile='fmp4-v1' AND e.started_at_ms >= $6-30000 AND e.started_at_ms<$7 AND e.ended_at_ms>$6 AND ($8::text IS NULL OR e.source_id=$8)))
@@ -2503,6 +2505,7 @@ async fn media_page(
     };
     let now = chrono::Utc::now().timestamp();
     let mut items = Vec::with_capacity(rows.len());
+    let mut init = std::collections::HashMap::new();
     for (
         object_id,
         source_id,
@@ -2518,6 +2521,7 @@ async fn media_page(
         multipart_state,
         multipart_etag,
         media_profile,
+        initialization_bytes,
     ) in rows
     {
         let multipart = match (multipart_state.as_deref(), multipart_etag.as_deref()) {
@@ -2552,6 +2556,11 @@ async fn media_page(
             // them or after it marks them invalid/unavailable.
             (None, None)
         };
+        if start.is_some()
+            && let Some(bytes) = initialization_bytes
+        {
+            init.insert(object_id, bytes);
+        }
         items.push(PlaybackItem {
             object_id,
             source_id,
@@ -2577,10 +2586,13 @@ async fn media_page(
         serde_json::json!({ "object_ids": object_ids }),
     )
     .await?;
-    Ok(Json(PlaybackPage {
-        items,
-        next_object_id,
-    }))
+    Ok((
+        PlaybackPage {
+            items,
+            next_object_id,
+        },
+        init,
+    ))
 }
 
 #[derive(Deserialize)]

@@ -79,6 +79,7 @@ pub async fn audio(
         MediaScope::Audio,
     )
     .await
+    .map(|(page, _)| Json(page))
 }
 
 pub async fn next(
@@ -109,7 +110,7 @@ pub async fn next(
         after_object_id: None,
         limit: Some(1),
     };
-    let mut page = media_page(
+    let (mut page, _) = media_page(
         &state,
         session,
         query,
