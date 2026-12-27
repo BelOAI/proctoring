@@ -451,6 +451,10 @@ def inside_compose(args: argparse.Namespace) -> int:
             f"{api}/v1/sessions/{session_id}/manifest/complete", "POST", credential, manifest_request
         )
         manifest_receipt = expect(status, (200, 201), body, "manifest completion")
+        expected_digest = qualification.manifest_digest(manifest_request)
+        if (manifest_receipt.get("manifest_id") != manifest_id
+                or manifest_receipt.get("manifest_sha256") != expected_digest):
+            raise RuntimeError("manifest receipt does not bind the submitted coverage and objects")
         if manifest_receipt.get("storage_status") != "complete" or manifest_receipt.get("object_count") != 4:
             raise RuntimeError("manifest receipt did not complete for all four verified fixtures")
         expected_session_revision += 1
@@ -589,9 +593,8 @@ def inside_compose(args: argparse.Namespace) -> int:
 
         finished_wall_ms = int(time.time() * 1000)
         manifest = {
-            "manifest_id": manifest_receipt["manifest_id"], "coverage": coverage,
-            "expected_object_ids": manifest_request["expected_object_ids"],
-            "manifest_sha256": manifest_receipt["manifest_sha256"],
+            **manifest_request,
+            "manifest_sha256": expected_digest,
             "session_media_validation_status": snapshot["media_validation_status"],
             "receipt": manifest_receipt,
         }
