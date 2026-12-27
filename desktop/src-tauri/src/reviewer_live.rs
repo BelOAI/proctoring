@@ -6,7 +6,10 @@ use crate::{
 };
 use livekit::{
     options::TrackPublishOptions,
-    prelude::{LocalAudioTrack, LocalTrack, LocalVideoTrack, Room, RoomOptions, TrackSource},
+    prelude::{
+        ConnectionQuality, LocalAudioTrack, LocalTrack, LocalVideoTrack, Room, RoomOptions,
+        TrackSource,
+    },
     webrtc::{
         audio_frame::AudioFrame,
         audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource},
@@ -32,7 +35,45 @@ use uuid::Uuid;
 const DEMAND_POLL: Duration = Duration::from_secs(2);
 const LEASE_RENEWAL: Duration = Duration::from_secs(12);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const VIDEO_INTERVAL: Duration = Duration::from_millis(125);
+// A single profile for all video sources of this publication. No changes
+// to encoder inputs, audio pacing, analysis permissions or evidence events.
+#[derive(Default, Clone, Copy)]
+struct LiveVideo {
+    level: u8,
+    bad: u8,
+    good: u8,
+}
+
+impl LiveVideo {
+    // Called at most twice per second, regardless of camera count.
+    fn observe(&mut self, device: bool, link: ConnectionQuality) {
+        if device || matches!(link, ConnectionQuality::Poor | ConnectionQuality::Lost) {
+            self.good = 0;
+            self.bad += 1;
+            if self.bad >= 3 {
+                self.level = (self.level + 1).min(3);
+                self.bad = 0;
+            }
+        } else {
+            self.bad = 0;
+            self.good += 1;
+            if self.good >= 10 {
+                self.level = self.level.saturating_sub(1);
+                self.good = 0;
+            }
+        }
+    }
+
+    fn profile(self) -> (Duration, u32) {
+        let (ms, edge) = match self.level {
+            0 => (125, 640),
+            1 => (250, 640),
+            2 => (375, 480),
+            _ => (500, 320),
+        };
+        (Duration::from_millis(ms), edge)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Source {
@@ -55,6 +96,7 @@ struct Recording {
 }
 
 struct RecordingState {
+    live_video: LiveVideo,
     enabled: bool,
     finished: bool,
     generation: u64,
@@ -127,6 +169,7 @@ impl ReviewerLive {
                 enabled,
                 finished: false,
                 generation: 0,
+                live_video: LiveVideo::default(),
                 sources,
                 buffers: HashMap::new(),
                 status: Status {
@@ -232,20 +275,21 @@ impl ReviewerLive {
             return;
         };
         let now = Instant::now();
-        let generation = {
+        let (generation, edge) = {
             let Ok(mut control) = recording.state.try_lock() else {
                 return;
             };
+            let (interval, edge) = control.live_video.profile();
             let Some(Buffer::Video { last, .. }) = control.buffers.get_mut(source) else {
                 return;
             };
-            if last.is_some_and(|time| now.duration_since(time) < VIDEO_INTERVAL) {
+            if last.is_some_and(|time| now.duration_since(time) < interval) {
                 return;
             }
             *last = Some(now);
-            control.generation
+            (control.generation, edge)
         };
-        let Some(frame) = view.resize(640) else {
+        let Some(frame) = view.resize(edge) else {
             return;
         };
         if let Ok(mut control) = recording.state.try_lock() {
@@ -757,6 +801,7 @@ async fn publish_tracks(
         if state.generation != generation || !state.enabled {
             return Ok(());
         }
+        state.live_video = LiveVideo::default();
         state.buffers = sources
             .iter()
             .map(|source| (source.id.clone(), Buffer::new(source.kind)))
@@ -768,6 +813,7 @@ async fn publish_tracks(
         "Live sharing is active for these recording sources.",
         labels,
     );
+    let mut next_sample = Instant::now();
     let mut next_demand = Instant::now() + DEMAND_POLL;
     let mut next_renewal = Instant::now() + LEASE_RENEWAL;
     let mut expires_at = grant.expires_at;
@@ -778,6 +824,26 @@ async fn publish_tracks(
             || room.connection_state() == livekit::prelude::ConnectionState::Disconnected
         {
             return Err("The live room closed or its lease expired.".into());
+        }
+        if Instant::now() >= next_sample {
+            let link = room.local_participant().connection_quality();
+            let device = crate::analysis_budget::live_pressure();
+            if let Ok(mut state) = recording.state.lock() {
+                if state.generation != generation {
+                    return Ok(());
+                }
+                let previous = state.live_video.level;
+                state.live_video.observe(device, link);
+                if previous != state.live_video.level {
+                    tracing::debug!(
+                        device,
+                        ?link,
+                        level = state.live_video.level,
+                        "live video profile changed"
+                    );
+                }
+            }
+            next_sample = Instant::now() + Duration::from_millis(500);
         }
         if Instant::now() >= next_demand {
             if !recording.check_requirement(generation).await? {
@@ -859,11 +925,15 @@ fn convert(frame: Thumbnail) -> I420Buffer {
     let mut buffer = I420Buffer::new_black(width, height);
     let (ys, us, vs) = buffer.strides();
     let (luma, u, v) = buffer.data_mut();
+    // Even dimensions need no resampling. Precompute odd-width offsets
+    // once instead of performing a division for every output pixel.
+    let columns: Vec<_> = (0..width as usize)
+        .map(|x| x * frame.width as usize / width as usize * 3)
+        .collect();
     for y in 0..height as usize {
-        for x in 0..width as usize {
-            let offset = ((y * frame.height as usize / height as usize) * frame.width as usize
-                + x * frame.width as usize / width as usize)
-                * 3;
+        let row = y * frame.height as usize / height as usize * frame.width as usize * 3;
+        for (x, &column) in columns.iter().enumerate() {
+            let offset = row + column;
             let r = frame.rgb[offset] as i32;
             let g = frame.rgb[offset + 1] as i32;
             let b = frame.rgb[offset + 2] as i32;
@@ -884,11 +954,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pressure_reduces_live_rate_before_size_and_recovers_in_steps() {
+        for (device, quality) in [
+            (true, ConnectionQuality::Excellent),
+            (false, ConnectionQuality::Poor),
+            (false, ConnectionQuality::Lost),
+        ] {
+            let mut video = LiveVideo::default();
+            for _ in 0..20 {
+                video.observe(device, quality);
+                video.observe(false, ConnectionQuality::Good);
+            }
+            assert_eq!(video.profile(), (Duration::from_millis(125), 640));
+            for (ms, edge) in [(250, 640), (375, 480), (500, 320), (500, 320)] {
+                for _ in 0..3 {
+                    video.observe(device, quality);
+                }
+                assert_eq!(video.profile(), (Duration::from_millis(ms), edge));
+            }
+            for level in (0..3).rev() {
+                for _ in 0..9 {
+                    video.observe(false, ConnectionQuality::Good);
+                }
+                assert_eq!(video.level, level + 1);
+                video.observe(false, ConnectionQuality::Excellent);
+                assert_eq!(video.level, level);
+            }
+        }
+    }
+
+    #[test]
     fn disabling_live_sharing_requires_a_confirmed_clear_server_request() {
         let mut state = RecordingState {
             enabled: true,
             finished: false,
             generation: 0,
+            live_video: LiveVideo::default(),
             status: waiting(true),
             sources: Vec::new(),
             buffers: HashMap::from([("display:1".into(), Buffer::new(Kind::ScreenShare))]),
@@ -956,6 +1057,7 @@ mod tests {
                 enabled: true,
                 finished: false,
                 generation: 0,
+                live_video: LiveVideo::default(),
                 status: waiting(true),
                 sources: sources.to_vec(),
                 buffers: HashMap::new(),

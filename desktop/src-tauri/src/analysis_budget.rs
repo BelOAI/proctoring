@@ -16,6 +16,13 @@ use uuid::Uuid;
 // Only one recording can run in a desktop process. Expire permissions if the
 // sampler stalls, even if the last measured state was healthy.
 static PERMIT: AtomicU64 = AtomicU64::new(0);
+// Live video uses its own hysteresis. It must not mistake the analysis
+// restart grace period for continued CPU or memory pressure.
+static LIVE_HEADROOM_UNTIL: AtomicU64 = AtomicU64::new(0);
+pub fn live_pressure() -> bool {
+    tick() >= LIVE_HEADROOM_UNTIL.load(Ordering::Acquire)
+}
+
 fn tick() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -77,6 +84,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn start(session: Uuid, journal: Arc<Mutex<Journal>>, offset_ms: i64) -> Self {
         PERMIT.store(0, Ordering::Release);
+        LIVE_HEADROOM_UNTIL.store(0, Ordering::Release);
         let (stop, stopped) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("analysis-budget".into())
@@ -146,8 +154,16 @@ fn monitor(
     loop {
         let sample = measure(&mut system, pid);
         let elapsed = origin.elapsed();
-        let requested = budget.observe(elapsed, sample);
         let deadline = tick() + PERMIT_MS;
+        LIVE_HEADROOM_UNTIL.store(
+            if sample.as_ref().is_some_and(Sample::can_analyze) {
+                deadline
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
+        let requested = budget.observe(elapsed, sample);
         if requested == Capacity::Paused {
             PERMIT.store(0, Ordering::Release);
         }

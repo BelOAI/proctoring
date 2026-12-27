@@ -21,7 +21,8 @@ pub struct Sample {
 }
 
 impl Sample {
-    fn can_analyze(&self) -> bool {
+    /// Raw headroom, before the detector restart grace period.
+    pub fn can_analyze(&self) -> bool {
         self.resident_bytes > 0
             && self.resident_bytes < 512 * 1024 * 1024
             && (0.0..10.0).contains(&self.client_cpu_percent)

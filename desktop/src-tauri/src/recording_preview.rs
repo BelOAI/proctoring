@@ -190,12 +190,14 @@ impl VideoView<'_> {
         let width = (u64::from(self.width) * u64::from(max_edge) / scale).max(1) as u32;
         let height = (u64::from(self.height) * u64::from(max_edge) / scale).max(1) as u32;
         let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        let columns: Vec<_> = (0..width)
+            .map(|x| (u64::from(x) * u64::from(self.width) / u64::from(width)) as usize * channels)
+            .collect();
         for y in 0..height {
             let row =
                 (u64::from(y) * u64::from(self.height) / u64::from(height)) as usize * self.stride;
-            for x in 0..width {
-                let index = row
-                    + (u64::from(x) * u64::from(self.width) / u64::from(width)) as usize * channels;
+            for column in &columns {
+                let index = row + column;
                 let pixel = &self.pixels[index..index + 3];
                 if rgb_order {
                     rgb.extend_from_slice(pixel);
