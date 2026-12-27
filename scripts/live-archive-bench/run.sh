@@ -16,6 +16,16 @@ files=(-f scripts/live_view_linux_e2e_compose.yml -f scripts/live-archive-bench/
 if [[ "$BENCH_ANALYSIS" != none ]]; then
   files+=(-f scripts/live-archive-bench/analysis.yml)
 fi
+driver=mixed_scale
+export BENCH_WORKERS=2 BENCH_OBJECTS=6
+drain_attempts=360
+if [[ -n "${BENCH_BATCHES:-}" ]]; then
+  [[ "$BENCH_BATCHES" =~ ^(3|240)$ && "$BENCH_ANALYSIS" == on && "$BENCH_SHARD" =~ ^([0-9]|1[0-5])$ ]]
+  files+=(-f scripts/live-archive-bench/soak.yml)
+  driver=soak
+  export BENCH_WORKERS=4 BENCH_OBJECTS=$((3 * BENCH_BATCHES))
+  drain_attempts=1440
+fi
 export FMP4_E2E_REPORT_DIR="$report"
 export FMP4_E2E_KEY_DIR="$report/keys"
 mkdir "$FMP4_E2E_KEY_DIR"
@@ -41,7 +51,13 @@ trap cleanup EXIT
 python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR" >/dev/null
 export BENCH_SOURCE_SHA
 BENCH_SOURCE_SHA=$(git rev-parse HEAD)
-docker build -t proctoring-qualification/live-smoke:local scripts/live-archive-bench/image
+if [[ $driver == soak ]]; then
+  docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint bash \
+    -v "$report:/reports" -v "$PWD/scripts/live-archive-bench/fixtures.sh:/fixtures.sh:ro" \
+    proctoring-ci/server:candidate /fixtures.sh /reports
+else
+  docker build -t proctoring-qualification/live-smoke:local scripts/live-archive-bench/image
+fi
 docker info --format '{"cpus":{{.NCPU}},"memory_bytes":{{.MemTotal}}}' > "$report/docker-resources.json"
 docker image inspect proctoring-ci/server:candidate | python3 -c 'import json,sys; item=json.load(sys.stdin)[0]; print(json.dumps({"image_id":item.get("Id"),"architecture":item.get("Architecture"),"source_sha":(item.get("Config",{}).get("Labels") or {}).get("org.opencontainers.image.revision")}))' > "$report/server-image.json"
 if [[ "$BENCH_ANALYSIS" != none ]]; then
@@ -54,7 +70,7 @@ compose up -d --wait postgres redis s3 oidc livekit server
 network="${project}_default"
 if [[ "$BENCH_ANALYSIS" != none ]]; then
   network="container:$(compose ps -q s3)"
-  compose up -d --no-deps --scale analysis=2 analysis
+  compose up -d --no-deps --scale "analysis=$BENCH_WORKERS" analysis
   docker image inspect proctoring-ci/analysis-worker:candidate --format '{{json .Id}}' > "$report/worker-image.json"
 fi
 echo 'epoch,verified,pending,valid,failed,jobs_pending,jobs_complete,dead_letter,windows,ocr,retried,manifests,deadlocks' > "$report/queue.csv"
@@ -72,9 +88,9 @@ echo 'epoch,verified,pending,valid,failed,jobs_pending,jobs_complete,dead_letter
 sampler=$!
 rc=0
 docker run --rm --cpus 3 --memory 4g --network "$network" -e MEDIA_VALIDATION_WORKERS -e BENCH_ANALYSIS \
-  -e BENCH_SESSIONS="$recordings" -e BENCH_VIEWERS="$viewers" -e BENCH_RENEW=1 -e BENCH_SOURCE_SHA \
+  -e BENCH_BATCHES -e BENCH_SHARD -e BENCH_SESSIONS="$recordings" -e BENCH_VIEWERS="$viewers" -e BENCH_RENEW=1 -e BENCH_SOURCE_SHA \
   -v "$PWD:/workspace:ro" -v "$FMP4_E2E_KEY_DIR:/keys:ro" -v "$report:/reports" \
-  proctoring-qualification/live-smoke:local python /workspace/scripts/live-archive-bench/mixed_scale.py \
+  proctoring-qualification/live-smoke:local python /workspace/scripts/live-archive-bench/"$driver".py \
   > "$report/runner.log" 2>&1 || rc=$?
 if [[ -f "$report/mixed-smoke.json" ]]; then
   python3 - "$report/mixed-smoke.json" <<'PYTHON'
@@ -85,9 +101,13 @@ print(data.get("failures",[])[:5])
 PYTHON
 fi
 if [[ "$BENCH_ANALYSIS" != none && -f "$report/foreground.json" ]]; then
-  for attempt in {1..360}; do
+  for ((attempt=1; attempt<=drain_attempts; attempt++)); do
     sample_queue
     if python3 scripts/live-archive-bench/drain.py "$report" "$recordings" "$BENCH_ANALYSIS"; then
+      if [[ $driver == soak ]]; then
+        compose exec -T postgres psql -U proctoring -XAt -F, -v ON_ERROR_STOP=1 -v batches="$BENCH_BATCHES" \
+          < scripts/live-archive-bench/reconcile.sql > "$report/database.csv"
+      fi
       exit "$rc"
     elif [[ $? != 2 ]]; then
       exit 1

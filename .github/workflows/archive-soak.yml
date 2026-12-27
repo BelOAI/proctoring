@@ -1,0 +1,142 @@
+name: Synchronized Docker archive soak
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Two hours on 16 shards (default is a two-shard 90s pilot)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: archive-soak
+  cancel-in-progress: false
+env:
+  BENCH_BATCHES: ${{ inputs.full && '240' || '3' }}
+  BENCH_SHARDS: ${{ inputs.full && '16' || '2' }}
+  BENCH_ANALYSIS: 'on'
+  MEDIA_VALIDATION_WORKERS: '4'
+  BENCH: scripts/live-archive-bench
+  BASE: target/qualification/live-archive-bench
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build one immutable image set at the measured revision
+        run: |
+          for service in server analysis-worker; do
+            docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -t "proctoring-ci/$service:candidate" -f "services/$service/Dockerfile" .
+          done
+          docker build -t proctoring-qualification/live-smoke:local "$BENCH/image"
+          docker save proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate \
+            proctoring-qualification/live-smoke:local | zstd -T2 -3 > images.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+  load:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 310
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.full && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || '[0,1]') }}
+    env:
+      BENCH_SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - name: Start the private Compose network, admit everyone and decode live frames
+        run: |
+          zstd -dc images.tar.zst | docker load
+          rm images.tar.zst
+          df -h .
+          df -i .
+          mkdir -p "$BASE"
+          nohup bash -c '
+            rc=0
+            bash "$BENCH/run.sh" "$((312 + (BENCH_SHARD < 8)))" "$((3 + (BENCH_SHARD < 2)))" || rc=$?
+            echo "$rc" > "$BASE/exit"
+          ' </dev/null >"$BASE/driver.log" 2>&1 &
+          for _ in {1..240}; do
+            if [[ -s "$BASE/exit" ]]; then
+              tail -40 "$BASE/driver.log"
+              exit 1
+            fi
+            if compgen -G "$BASE/run-*/ready.json" >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ready-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: target/qualification/live-archive-bench/run-*/ready.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Synchronize on all admissions and decoded viewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$BENCH/barrier.py" "$BASE"/run-* "$BENCH_SHARDS"
+      - name: Hold real-time load and drain both queues
+        run: |
+          while [[ ! -s "$BASE/exit" ]]; do
+            tail -1 "$BASE"/run-*/queue.csv
+            df -kP . | tail -1
+            sleep 30
+          done
+          tail -20 "$BASE/driver.log"
+          test "$(cat "$BASE/exit")" = 0
+      - name: Reconcile manifests, validated media, OCR, live gaps and raw API samples
+        if: always()
+        run: |
+          if compgen -G "$BASE/run-*/failure.json" >/dev/null; then cat "$BASE"/run-*/failure.json; fi
+          python3 "$BENCH/check_soak.py" shard "$BASE"/run-* "$GITHUB_SHA" "$BENCH_BATCHES" "$BENCH_SHARD"
+          cp "$BASE"/run-*/result.json .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: result.json
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            target/qualification/live-archive-bench/run-*/*.json
+            target/qualification/live-archive-bench/run-*/*.jsonl
+            target/qualification/live-archive-bench/run-*/*.csv
+          if-no-files-found: error
+          retention-days: 14
+  verify:
+    needs: load
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-${{ github.run_attempt }}-*
+          path: summary
+      - run: python3 "$BENCH/check_soak.py" total summary "$GITHUB_SHA" "$BENCH_BATCHES"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: summary-${{ github.run_attempt }}
+          path: summary
+          retention-days: 30

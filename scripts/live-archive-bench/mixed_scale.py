@@ -83,15 +83,15 @@ def create_session():
     assert ack["acknowledged_sequence"] == len(events)
     return sid, credential, token
 
-def upload_batch(path, credential, batch):
+def upload_batch(path, credential, batch, duration_ms=1000, sources=SOURCES, request=call):
     coverage = []
-    for source, fixture, media_type in SOURCES:
+    for source, fixture, media_type in sources:
         oid = str(uuid.uuid4())
-        start = 1000 + batch * 1000
-        reg = dict(object_id=oid, source_id=source, segment_index=batch, started_at_ms=start, ended_at_ms=start+1000,
+        start = 1000 + batch * duration_ms
+        reg = dict(object_id=oid, source_id=source, segment_index=batch, started_at_ms=start, ended_at_ms=start+duration_ms,
                    size_bytes=fixture["size"], content_type=media_type, media_profile="fmp4-v1",
                    sha256=fixture["sha256"], content_md5=fixture["content_md5"])
-        upload = call(path + "/evidence", "POST", credential, reg, (201,), "archive registration")
+        upload = request(path + "/evidence", "POST", credential, reg, (201,), "archive registration")
         url = upload["upload_url"]
         if ANALYSIS == "none":
             validate_compose_storage_url(url)
@@ -105,18 +105,22 @@ def upload_batch(path, credential, batch):
         with metrics_lock, Path("/reports/uploads.jsonl").open("a") as log:
             log.write(json.dumps({"source": source, "bytes": fixture["size"], "epoch": time.time(),
                                   "elapsed_seconds": elapsed, "object_id": oid}) + "\n")
-        receipt = call(path + f"/evidence/{oid}/complete", "POST", credential, {"sha256": fixture["sha256"]}, phase="archive receipt")
+        receipt = request(path + f"/evidence/{oid}/complete", "POST", credential, {"sha256": fixture["sha256"]}, phase="archive receipt")
         assert (receipt["object_id"], receipt["state"], receipt["sha256"], receipt["size_bytes"]) == (oid, "verified", fixture["sha256"], fixture["size"])
         checkpoint("verified_receipts", oid)
-        coverage.append((oid, dict(source_id=source, started_at_ms=start, ended_at_ms=start+1000, state="captured")))
+        coverage.append((oid, dict(source_id=source, started_at_ms=start, ended_at_ms=start+duration_ms, state="captured")))
     return coverage
 
-def complete_manifest(path, credential, items):
+def complete_manifest(path, credential, items, sequence=None, request=call):
     manifest = dict(manifest_id=str(uuid.uuid4()), expected_object_ids=[oid for oid,_ in items],
-                    coverage=[range_ for _,range_ in items], final_event_sequence=1 if ANALYSIS == "none" else 3)
-    receipt = call(path + "/manifest/complete", "POST", credential, manifest, (201,200), "final manifest")
-    assert receipt["storage_status"] == "complete" and receipt["object_count"] == 6
+                    coverage=[range_ for _,range_ in items], final_event_sequence=sequence or (1 if ANALYSIS == "none" else 3))
+    receipt = request(path + "/manifest/complete", "POST", credential, manifest, (201,200), "final manifest")
+    assert receipt["manifest_id"] == manifest["manifest_id"]
+    assert receipt["storage_status"] == "complete" and receipt["object_count"] == len(items)
+    if sequence is None:
+        assert len(items) == 6
     checkpoint("accepted_manifests", manifest["manifest_id"])
+    return receipt["manifest_id"]
 
 
 async def run_archive_only(session, start, work):
@@ -144,7 +148,7 @@ async def live_step(stage, operation, seconds=15):
         raise LiveTimeout(stage) from None
 
 
-async def run_session(session, barrier, start, archive_done, work):
+async def run_session(session, barrier, start, archive_done, work, monitor=None):
     sid, credential, reviewer = session
     path = f"/v1/sessions/{sid}"
     live = path + "/live-view"
@@ -164,6 +168,8 @@ async def run_session(session, barrier, start, archive_done, work):
             async for event in stream:
                 if room is not vr:
                     break
+                if monitor is not None:
+                    monitor.frame()
                 frames += 1
                 decoded.set()
         finally:
@@ -193,6 +199,9 @@ async def run_session(session, barrier, start, archive_done, work):
         start.set()
         before = frames
         async def archive_live():
+            if monitor is not None:
+                await archive_done.wait()
+                return None
             items = []
             for batch in range(2):
                 async with work:
@@ -216,14 +225,18 @@ async def run_session(session, barrier, start, archive_done, work):
                 if RENEW:
                     renewed = await asyncio.to_thread(call, live+f"/leases/{viewer_id}/renew", "POST", reviewer, phase="viewer renewal")
                     await asyncio.to_thread(call, live+f"/publisher/{publisher_id}/renew", "POST", credential, phase="publisher renewal")
-                    if not reconnected.is_set():
+                    if not reconnected.is_set() and (monitor is None or monitor.started()):
                         await vr.disconnect()
                         vr = rtc.Room()
                         decoded.clear()
                         bind_viewer(vr)
                         await live_step("viewer reconnect", vr.connect(renewed["livekit_url"], renewed["token"]))
                         await live_step("frame after reconnect", decoded.wait())
-                reconnected.set()
+                        if monitor is not None:
+                            monitor.reconnected = time.time()
+                        reconnected.set()
+                else:
+                    reconnected.set()
             items = await uploads
         finally:
             uploads.cancel()
@@ -239,6 +252,8 @@ async def run_session(session, barrier, start, archive_done, work):
             task.cancel()
         await asyncio.gather(*observers,return_exceptions=True)
         await asyncio.gather(pr.disconnect(),vr.disconnect())
+    if monitor is not None:
+        return monitor.report(sid)
     async with work:
         await asyncio.to_thread(complete_manifest, path, credential, items)
     return await validate_media(path, reviewer, sid, live_frames, RENEW, work)

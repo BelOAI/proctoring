@@ -89,3 +89,38 @@ class AnalysisDrainTests(unittest.TestCase):
         self.assertEqual(services["server"]["environment"]["MEDIA_VALIDATION_WORKERS"], "4")
         self.assertEqual(services["analysis"]["environment"]["PROCTORING_API_BASE"],
                          "http://127.0.0.1:8080")
+
+
+class SoakTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        sys.path.insert(0, str(BENCH))
+        try:
+            import barrier
+            import check_soak
+            cls.barrier, cls.check = barrier, check_soak
+        finally:
+            sys.path.pop(0)
+
+    def test_barrier_requires_exact_current_attempt_and_waits_for_last(self):
+        ready = [dict(name=f"ready-2-{i}", expired=False, created_at=f"2026-01-01T00:00:0{i}Z")
+                 for i in range(2)]
+        for extra in [ready[0], dict(ready[1], expired=True), dict(ready[1], name="ready-1-1")]:
+            self.assertIsNone(self.barrier.schedule([ready[0], extra], "ready-2-", 2))
+        self.assertEqual(self.barrier.schedule(ready, "ready-2-", 2), 1767225691)
+
+    def test_soak_cannot_combine_different_starts_or_accept_incomplete_sets(self):
+        rows = []
+        for i in range(16):
+            n, v = self.check.layout(i)
+            rows.append(dict(shard=i, participants=n, viewers=v, seconds=7200, epoch=10, sha="abc",
+                             objects=n*720, decoded=100, bytes=100, analysis=dict(status="pass"), errors={}))
+        total = self.check.aggregate(rows, True, "abc")
+        self.assertEqual((total["participants"], total["viewers"], total["objects"]), (5000, 50, 3600000))
+        for change in [dict(epoch=11), dict(shard=1), dict(seconds=90), dict(sha="x"), dict(objects=0),
+                       dict(errors={"5xx": 1}), dict(analysis=dict(status="fail"))]:
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                self.check.aggregate([dict(rows[0], **change), *rows[1:]], True, "abc")
+        with self.assertRaises(AssertionError):
+            self.check.aggregate(rows[:2], True, "abc")
