@@ -19,6 +19,7 @@ fn flow(portable: bool) {
     let (verifier, challenge) = pkce_pair();
     let pending = PendingAuthorization {
         exchange_started: false,
+        require_issuer: portable,
         loopback_port: callback.as_ref().map(crate::portable::Callback::port),
         state: random_token(),
         code_verifier: verifier,
@@ -37,7 +38,12 @@ fn flow(portable: bool) {
     let expected_redirect = redirect.clone();
     let expected_challenge = challenge.clone();
     let fixture = thread::spawn(move || {
-        let metadata = serde_json::json!({"issuer":issuer,"authorization_endpoint":format!("{root}/authorize"),"token_endpoint":format!("{root}/token")});
+        let metadata = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{root}/authorize"),
+            "token_endpoint": format!("{root}/token"),
+            "authorization_response_iss_parameter_supported": portable,
+        });
         let mut consumed = false;
         // Initial discovery, exchange and a provider-level replay rejection.
         for _ in 0..5 {
@@ -98,9 +104,10 @@ fn flow(portable: bool) {
         .build()
         .unwrap()
         .block_on(async {
-            let (endpoint, _) = discover(&http_client().unwrap(), &pending.issuer)
+            let (endpoint, _, required) = discover(&http_client().unwrap(), &pending.issuer)
                 .await
                 .unwrap();
+            assert_eq!(required, pending.require_issuer);
             let url =
                 authorization_request(endpoint, &pending, &challenge, Some("contest-api")).unwrap();
             let pairs: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -115,6 +122,12 @@ fn flow(portable: bool) {
             assert!(
                 checked_callback(&format!("{link}&iss=https://foreign.example"), copy()).is_err()
             );
+            let link = if let Some(callback) = callback {
+                assert!(checked_callback(&link, copy()).is_err());
+                receive_after_invalid_returns(callback, &pending)
+            } else {
+                link
+            };
             let response = checked_callback(&link, copy()).unwrap();
             assert_eq!(
                 exchange_code(&response.pending, &response.code)
@@ -128,6 +141,43 @@ fn flow(portable: bool) {
                 .is_err());
         });
     fixture.join().unwrap();
+}
+
+fn receive_after_invalid_returns(
+    callback: crate::portable::Callback,
+    pending: &PendingAuthorization,
+) -> String {
+    let redirect = pending.redirect_uri();
+    let port = callback.port();
+    let query = format!("code=single-use&state={}", pending.state);
+    let valid = format!("{query}&iss={}", pending.issuer);
+    let client = thread::spawn(move || {
+        for (request, accepted) in [
+            (query, false),
+            (format!("{valid}&iss=other"), false),
+            (valid.replace("/tenant/", "/other/"), false),
+            (valid, true),
+        ] {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let path = format!("/oauth/callback?{request}");
+            let host = format!("127.0.0.1:{port}");
+            write!(socket, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply.starts_with("HTTP/1.1 200"), accepted);
+            assert!(!reply.contains("single-use"));
+        }
+    });
+    let result = callback.receive(
+        Duration::from_secs(10),
+        || true,
+        |link| valid_return(link, &redirect, &pending.issuer, true, &pending.state).is_ok(),
+    );
+    client.join().unwrap();
+    result.unwrap()
 }
 
 #[test]

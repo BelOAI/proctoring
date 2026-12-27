@@ -554,6 +554,8 @@ struct PendingAuthorization {
     exchange_started: bool,
     #[serde(default)]
     loopback_port: Option<u16>,
+    #[serde(default)]
+    require_issuer: bool,
     state: String,
     code_verifier: String,
     code: Option<String>,
@@ -603,6 +605,8 @@ struct ProviderMetadata {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
 }
 
 #[derive(Deserialize)]
@@ -1219,7 +1223,7 @@ async fn begin_authorization_inner(
     }
     let api_base = api_url.as_str().trim_end_matches('/').to_owned();
     let client = http_client()?;
-    let (authorization_endpoint, _) = discover(&client, &issuer).await?;
+    let (authorization_endpoint, _, require_issuer) = discover(&client, &issuer).await?;
     let auth = app.state::<AuthorizationState>();
     let mut flow = auth
         .0
@@ -1244,6 +1248,7 @@ async fn begin_authorization_inner(
     let pending = PendingAuthorization {
         exchange_started: false,
         loopback_port: callback.as_ref().map(crate::portable::Callback::port),
+        require_issuer,
         state: state.clone(),
         code_verifier,
         code: None,
@@ -1271,6 +1276,7 @@ async fn begin_authorization_inner(
     if let Some(callback) = callback {
         let handle = app.clone();
         let redirect = pending.redirect_uri();
+        let issuer = pending.issuer.clone();
         let expected = Zeroizing::new(state);
         std::thread::Builder::new()
             .name("portable-oidc".into())
@@ -1283,9 +1289,7 @@ async fn begin_authorization_inner(
                         .is_ok_and(|flow| flow.attempt == Some(attempt))
                 };
                 let accept = |link: &str| {
-                    parse_return(link, &redirect).is_ok_and(|(state, _, _)| {
-                        constant_time_equal(state.as_bytes(), expected.as_bytes())
-                    })
+                    valid_return(link, &redirect, &issuer, require_issuer, &expected).is_ok()
                 };
                 if let Some(link) = callback.receive(
                     Duration::from_secs(AUTHORIZATION_TTL_SECS as u64),
@@ -1320,6 +1324,7 @@ fn launch_entitlement(link: &str) -> Option<Option<String>> {
     let launch = Url::parse(link).ok()?;
     if launch.scheme() != "proctoring"
         || launch.host_str() != Some("launch")
+        || launch.port().is_some()
         || !matches!(launch.path(), "" | "/")
         || launch.username() != ""
         || launch.password().is_some()
@@ -1459,21 +1464,41 @@ fn validate_callback(link: &str) -> Result<CallbackPayload, String> {
 }
 
 fn checked_callback(link: &str, pending: PendingAuthorization) -> Result<CallbackPayload, String> {
-    let (returned_state, code, provider_error) = parse_return(link, &pending.redirect_uri())?;
-    let url = Url::parse(link).map_err(|_| "Invalid callback.")?;
-    let mut issuers = url.query_pairs().filter(|(k, _)| k == "iss");
-    if issuers.next().is_some_and(|(_, v)| v != pending.issuer) || issuers.next().is_some() {
-        return Err("Unexpected callback issuer.".into());
-    }
-    let code = code.unwrap_or_else(|| Zeroizing::new(String::new()));
-    if !constant_time_equal(returned_state.as_bytes(), pending.state.as_bytes()) {
-        return Err("Authorization callback state did not match.".into());
-    }
+    let (code, provider_error) = valid_return(
+        link,
+        &pending.redirect_uri(),
+        &pending.issuer,
+        pending.require_issuer,
+        &pending.state,
+    )?;
     Ok(CallbackPayload {
         pending,
-        code,
+        code: code.unwrap_or_default(),
         provider_error,
     })
+}
+
+// Validate before consuming the one-shot loopback listener, and again against
+// the current keyring entry when claiming either kind of callback.
+fn valid_return(
+    link: &str,
+    redirect: &str,
+    issuer: &str,
+    require_issuer: bool,
+    state: &str,
+) -> Result<(Option<Zeroizing<String>>, bool), String> {
+    let (returned_state, code, provider_error) = parse_return(link, redirect)?;
+    if !constant_time_equal(returned_state.as_bytes(), state.as_bytes()) {
+        return Err("Authorization callback state did not match.".into());
+    }
+    let url = Url::parse(link).map_err(|_| "Invalid callback.")?;
+    let mut issuers = url.query_pairs().filter(|(k, _)| k == "iss");
+    match issuers.next() {
+        Some((_, value)) if value == issuer && issuers.next().is_none() => {}
+        None if !require_issuer => {}
+        _ => return Err("Unexpected callback issuer.".into()),
+    }
+    Ok((code, provider_error))
 }
 
 #[cfg(test)]
@@ -1496,7 +1521,7 @@ fn parse_return(
         match key.as_ref() {
             "code" if code.is_none() => code = Some(Zeroizing::new(value.into_owned())),
             "state" if returned_state.is_none() => returned_state = Some(value.into_owned()),
-            "error" if !has_error => has_error = true,
+            "error" if !has_error && !value.is_empty() => has_error = true,
             "code" | "state" | "error" => return Err("Authorization callback is invalid.".into()),
             _ => {}
         }
@@ -1609,7 +1634,7 @@ fn unix_time() -> Result<i64, String> {
         .map_err(|_| "System clock is before Unix epoch.".into())
 }
 
-async fn discover(client: &Client, issuer: &str) -> Result<(Url, Url), String> {
+async fn discover(client: &Client, issuer: &str) -> Result<(Url, Url, bool), String> {
     checked_https_url(
         issuer,
         cfg!(any(test, feature = "ci-installed-qualification")),
@@ -1646,7 +1671,11 @@ async fn discover(client: &Client, issuer: &str) -> Result<(Url, Url), String> {
         return Err("OIDC provider issuer did not match configuration.".into());
     }
 
-    Ok((authorization_endpoint, token_endpoint))
+    Ok((
+        authorization_endpoint,
+        token_endpoint,
+        metadata.authorization_response_iss_parameter_supported,
+    ))
 }
 
 fn authorization_request(
@@ -1693,7 +1722,7 @@ async fn exchange_code(
     code: &str,
 ) -> Result<Zeroizing<String>, String> {
     let client = http_client()?;
-    let (_, token_endpoint) = discover(&client, &pending.issuer).await?;
+    let (_, token_endpoint, _) = discover(&client, &pending.issuer).await?;
     let response = client
         .post(token_endpoint)
         .form(&[
@@ -2240,6 +2269,7 @@ mod tests {
             launch_entitlement("proctoring://launch?issuer=https%3A%2F%2Fother.test").is_none()
         );
         assert!(launch_entitlement("https://launch?entitlement_id=other").is_none());
+        assert!(launch_entitlement("proctoring://launch:1234").is_none());
     }
 
     #[test]
@@ -2311,6 +2341,7 @@ mod tests {
     fn pending_flow_round_trips_consumed_code_and_short_lived_token_for_restart() {
         let pending = PendingAuthorization {
             exchange_started: false,
+            require_issuer: true,
             loopback_port: None,
             state: "state".into(),
             code_verifier: "verifier".into(),
@@ -2331,6 +2362,7 @@ mod tests {
         assert!(value.contains("short-lived-access-token"));
         let restored: PendingAuthorization = serde_json::from_str(&value).unwrap();
         assert_eq!(restored.state, pending.state);
+        assert!(restored.require_issuer);
         assert_eq!(restored.code_verifier, pending.code_verifier);
         assert_eq!(restored.code.as_deref(), Some("ephemeral-code"));
         assert_eq!(
@@ -2349,6 +2381,7 @@ mod tests {
     fn recovery_retries_only_a_saved_code_within_the_authorization_window() {
         let mut pending = PendingAuthorization {
             exchange_started: false,
+            require_issuer: false,
             loopback_port: None,
             state: "state".into(),
             code_verifier: "verifier".into(),
@@ -2382,6 +2415,7 @@ mod tests {
     fn admission_key_is_stable_for_an_unfinished_operation_but_fresh_for_a_new_one() {
         let prior = PendingAuthorization {
             exchange_started: false,
+            require_issuer: false,
             loopback_port: None,
             state: "old-state".into(),
             code_verifier: "old-verifier".into(),
