@@ -16,7 +16,10 @@ import { technicalEventsToItems, type ReviewTechnicalEvent } from "./technical-e
 
 export type { RecordingReviewDataSource, RecordingReviewEntry, RecordingReviewSeries, RecordingReviewSourceData } from "./recording-data-source.js";
 
+export { translatePlaybackStatus as russianPlaybackStatus } from "./recording-messages.js";
+
 export type RecordingReviewData = {
+  metadataPending?: boolean;
   objects: RecordingObject[];
   playlists: ServerPlaylist[];
   interval?: { startMs: number; endMs: number };
@@ -35,7 +38,7 @@ export type RecordingReviewContestMarker = { id: string; at: number; title: stri
 
 export type RecordingReviewPlayerProps = {
   data: RecordingReviewData;
-  onRefresh: (positionMs: number) => Promise<RecordingReviewData>;
+  onRefresh: (positionMs: number, signal?: AbortSignal) => Promise<RecordingReviewData>;
   onCreateNote?: (note: RecordingReviewNote) => Promise<void>;
   onPosition?: (positionMs: number) => void;
   initialPosition?: number;
@@ -151,14 +154,34 @@ export function RecordingReviewPlayer({
   const [message, setMessage] = useState("");
   const [refreshError, setRefreshError] = useState(false);
 
+  const [denied, setDenied] = useState(false);
+  const refresh = useRef<{ controller: AbortController; promise: Promise<RecordingReviewData> } | null>(null);
+  const cancelRefresh = useCallback(() => {
+    refresh.current?.controller.abort();
+    refresh.current = null;
+  }, []);
+  useEffect(() => cancelRefresh, [cancelRefresh]);
+  function revoke(error: unknown) {
+    const status = (error as { status?: number } | null)?.status;
+    if (status !== 401 && status !== 403) return false;
+    cancelRefresh();
+    for (const element of media.current.values()) element.pause();
+    setPlaying(false);
+    setDenied(true);
+    return true;
+  }
+
   const seek = useCallback((next: number) => {
     if (!Number.isFinite(next)) return;
+    cancelRefresh();
+    for (const element of media.current.values()) element.pause();
+    setRefreshError(false);
     positionRef.current = Math.min(duration, Math.max(0, next));
     setPosition(positionRef.current);
     setReady({});
     setFailures({});
     setSeekVersion(version => version + 1);
-  }, [duration]);
+  }, [duration, cancelRefresh]);
   const appliedSeek = useRef<typeof seekTarget>(undefined);
   useEffect(() => {
     if (seekTarget && appliedSeek.current !== seekTarget) {
@@ -182,20 +205,21 @@ export function RecordingReviewPlayer({
   const activeKey = activeRuns.map(({ track, run }) => readyKey(track.id, run!.id)).join(" ");
   const buffering = activeRuns.some(({ track, run }) => {
     const key = readyKey(track.id, run!.id);
-    return !ready[key] && !failures[key];
+    return !ready[key];
   });
   const outside = Boolean(data.interval && (position < data.interval.startMs ||
     (position >= data.interval.endMs && position < duration)));
-  const advancing = playing && !buffering && !outside;
+  const advancing = playing && !buffering && !outside && !denied;
+  const failed = activeRuns.filter(({ track, run }) => failures[readyKey(track.id, run!.id)]);
 
   useEffect(() => {
     const elements = [...media.current.values()];
     for (const element of elements) {
       element.playbackRate = rate;
       if (advancing) void element.play().catch(error => {
-        if (error instanceof DOMException && error.name === "NotAllowedError") setPlaying(false);
+        if (error instanceof DOMException && error.name === "NotAllowedError" && element.isConnected) setPlaying(false);
       });
-      else if (!playing || element.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) element.pause();
+      else element.pause();
     }
     if (!advancing) return;
     let frame = 0;
@@ -206,7 +230,7 @@ export function RecordingReviewPlayer({
         setPlaying(false);
         return;
       }
-      const blocked = elements.some(element => !element.paused && (element.seeking || element.readyState < 3) && !element.ended);
+      const blocked = elements.some(element => !element.ended && (element.paused || element.seeking || element.readyState < 3));
       if (!blocked) {
         positionRef.current = Math.min(duration, positionRef.current + Math.min(100, now - last) * rate);
         setPosition(positionRef.current);
@@ -215,7 +239,7 @@ export function RecordingReviewPlayer({
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    return () => { cancelAnimationFrame(frame); for (const element of elements) element.pause(); };
   }, [advancing, activeKey, duration, playing, rate]);
 
   useEffect(() => {
@@ -227,22 +251,36 @@ export function RecordingReviewPlayer({
     }
   });
 
-  const reload = useCallback(async () => {
-    try {
-      const next = await refreshRef.current(Math.floor(positionRef.current));
-      setRefreshError(false);
-      return next;
-    } catch (error) {
-      setRefreshError(true);
-      throw error;
-    }
-  }, []);
+  const reload = useCallback(() => {
+    if (refresh.current) return refresh.current.promise;
+    const controller = new AbortController();
+    const promise = Promise.resolve().then(async () => {
+      try {
+        controller.signal.throwIfAborted();
+        const next = await refreshRef.current(Math.floor(positionRef.current), controller.signal);
+        controller.signal.throwIfAborted();
+        setRefreshError(false);
+        return next;
+      } catch (error) {
+        controller.signal.throwIfAborted();
+        if (!revoke(error)) setRefreshError(true);
+        throw error;
+      } finally {
+        if (refresh.current?.controller === controller) refresh.current = null;
+      }
+    });
+    refresh.current = { controller, promise };
+    return promise;
+  }, [cancelRefresh]);
 
   useEffect(() => {
-    if (outside) void reload().catch(() => setPlaying(false));
-  }, [outside, seekVersion, reload]);
+    if (outside && !denied) void reload().catch(error => {
+      if (error?.name !== "AbortError") setPlaying(false);
+    });
+  }, [outside, seekVersion, reload, denied]);
 
   useEffect(() => {
+    if (denied) return;
     const expiries = data.objects.flatMap(item => item.url && item.expires_at ? [item.expires_at * 1000] : []);
     const due = expiries.reduce((min, expiry) => Math.min(min, expiry - 30_000), Date.now() + 240_000);
     let cancelled = false;
@@ -261,7 +299,7 @@ export function RecordingReviewPlayer({
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [data, reload]);
+  }, [data, reload, denied]);
 
   const resolve = async (objectId: string, force: boolean) => {
     const current = currentData.current.objects.find(object => object.object_id === objectId);
@@ -321,8 +359,8 @@ export function RecordingReviewPlayer({
       setDraft(undefined);
       setMessage(t("noteSaved"));
       void reload().catch(() => {});
-    } catch {
-      setMessage(t("noteError"));
+    } catch (error) {
+      if (!revoke(error)) setMessage(t("noteError"));
     } finally {
       setSaving(false);
     }
@@ -334,7 +372,6 @@ export function RecordingReviewPlayer({
       return;
     }
     if (positionRef.current >= duration) seek(0);
-    for (const element of media.current.values()) void element.play().catch(() => {});
     setPlaying(true);
   }
 
@@ -368,6 +405,26 @@ export function RecordingReviewPlayer({
     event.preventDefault();
   }
 
+  function retry(key: string) {
+    setReady(previous => ({ ...previous, [key]: false }));
+    setFailures(previous => {
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+  }
+
+  function selectTrack(id: string, enabled: boolean) {
+    const run = tracks.find(track => track.id === id)?.runs.find(run => position >= run.start && position < run.end);
+    if (run) retry(readyKey(id, run.id));
+    setHidden(previous => {
+      const next = new Set(previous);
+      if (enabled) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  if (denied) return <p role="alert">{t("denied")}</p>;
   return <section className={styles.workspace} data-inspector-open={inspectorOpen} aria-label={t("recording")}
     tabIndex={0} aria-keyshortcuts="Space ArrowLeft ArrowRight Home End M" onKeyDown={onShortcut}>
     {dataSources.filter(source => source.load && (!source.loadOnOpen || openedSources.has(source.id)))
@@ -381,13 +438,13 @@ export function RecordingReviewPlayer({
           const label = sourceLabel(track.id);
           return <div key={track.id} className={track.video ? styles.videoTile : styles.audioTile}
             data-primary={track.id === selectedVideo}>
-            {run && !failure ? <RecordingMedia run={run} seekVersion={seekVersion} label={label}
-              video={track.video} muted={track.video || muted} position={() => positionRef.current}
+            {run && !failure ? <RecordingMedia key={key} run={run} seekVersion={seekVersion} label={label}
+              video={track.video} muted={track.video || muted || !advancing} position={() => positionRef.current}
               resolve={resolve} register={node => {
                 if (node) media.current.set(track.id, node); else media.current.delete(track.id);
               }}
               onReady={value => setReady(previous => previous[key] === value ? previous : { ...previous, [key]: value })}
-              onFailure={unsupported => setFailures(previous => ({ ...previous, [key]: unsupported ? "unsupported" : "unavailable" }))} />
+              onFailure={reason => setFailures(previous => ({ ...previous, [key]: reason }))} />
               : track.video && <span className={styles.stageMessage} role="status">{t(failure ?? unavailable(track, position))}</span>}
             {track.video && <div className={styles.videoCaption}>
               <span title={track.id}>{label}</span>
@@ -403,8 +460,21 @@ export function RecordingReviewPlayer({
         })}
         {!videos.length && <div className={styles.stageMessage}>{t("noEvidence")}</div>}
       </div>
-      {(refreshError || Object.values(failures).includes("unsupported")) &&
-        <p className={styles.stageStatus} role="alert">{t(refreshError ? "unavailable" : "unsupported")}</p>}
+      {(refreshError || failed.length > 0 || hidden.size > 0) && <div className={styles.stageStatus}>
+        {refreshError && <div role="alert">{t("unavailable")}</div>}
+        {failed.map(({ track, run }) => {
+          const key = readyKey(track.id, run!.id);
+          return <div key={key} role="alert">
+            <span>{sourceLabel(track.id)} · {t(failures[key])}</span>
+            <Button size="s" onClick={() => retry(key)}>{t("retry")}</Button>
+            <Button size="s" onClick={() => selectTrack(track.id, false)}>{t("omitTrack")}</Button>
+          </div>;
+        })}
+        {[...hidden].map(id => <div key={id}>
+          <span>{t("excluded")} · {sourceLabel(id)}</span>
+          <Button size="s" onClick={() => selectTrack(id, true)}>{t("show")}</Button>
+        </div>)}
+      </div>}
     </div>
     <aside className={styles.inspector} data-open={inspectorOpen} aria-label={t("openPanel")}>
       <TabProvider value={activeTab} onUpdate={value => {
@@ -428,11 +498,7 @@ export function RecordingReviewPlayer({
         {activeTab === "sources" ? <ul className={styles.streamList}>
           {tracks.map(track => <li key={track.id} className={styles.streamRow}>
             <Switch size="m" checked={!hidden.has(track.id)} disabled={!track.runs.length}
-              onUpdate={enabled => setHidden(previous => {
-              const next = new Set(previous);
-              if (enabled) next.delete(track.id); else next.add(track.id);
-              return next;
-            })}>{sourceLabel(track.id)}</Switch>
+              onUpdate={enabled => selectTrack(track.id, enabled)}>{sourceLabel(track.id)}</Switch>
             {track.id === selectedVideo ? <Text color="secondary" variant="caption-2">{t("primaryStream")}</Text>
               : track.video && !hidden.has(track.id) && <Button size="s" view="flat"
                 aria-label={t("primary")} title={t("primary")} onClick={() => setPrimary(track.id)}>
@@ -486,7 +552,8 @@ export function RecordingReviewPlayer({
                 attribution: "sourceId" in item && item.sourceId ? `${t(item.type)} · ${sourceLabel(item.sourceId)}` : t(item.type),
               }} />)}
           </ul>
-          {!events.length && <Text as="p" className={styles.panelNote}>{t("noReports")}</Text>}
+          {data.metadataPending && <Text as="p" role="status" className={styles.panelNote}>{t("sourceLoading")}</Text>}
+          {!data.metadataPending && !events.length && <Text as="p" className={styles.panelNote}>{t("noReports")}</Text>}
         </>}
       </TabPanel>
       </TabProvider>

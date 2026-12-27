@@ -355,6 +355,17 @@ export type RecordingReviewAccess = {
 };
 
 /** A single-recording client. Dispose when the host session or recording changes. */
+export type RecordingMediaSnapshot = ReviewWindow & {
+  interval: { startMs: number; endMs: number };
+  metadataPending: true;
+  annotations: [];
+  recovery: [];
+  transcripts: [];
+  findings: [];
+  technical_events: [];
+  canComment: false;
+};
+
 export function createRecordingReviewClient(
   sessionId: string,
   issueAccess: (signal: AbortSignal) => Promise<RecordingReviewAccess>,
@@ -441,7 +452,12 @@ export function createRecordingReviewClient(
   }
 
   return {
-    async load(options: { reauthorize?: boolean; signal?: AbortSignal; positionMs?: number } = {}) {
+    async load(options: {
+      reauthorize?: boolean;
+      signal?: AbortSignal;
+      positionMs?: number;
+      onMedia?: (snapshot: RecordingMediaSnapshot) => void;
+    } = {}) {
       const position = options.positionMs ?? 0;
       if (!Number.isSafeInteger(position) || position < 0) throw new RangeError("Invalid review position");
       const startMs = Math.max(0, position - 60000);
@@ -459,7 +475,12 @@ export function createRecordingReviewClient(
         const read = <T>(run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>) =>
           request(run, batch.signal, grant);
         const [media, recovery, annotations, transcripts, findings, technical_events] = await Promise.all([
-          read(client => client.reviewWindow(sessionId, interval)),
+          read(client => client.reviewWindow(sessionId, interval)).then(window => {
+            batch.signal.throwIfAborted();
+            options.onMedia?.({ ...window, interval, metadataPending: true, annotations: [], recovery: [],
+              transcripts: [], findings: [], technical_events: [], canComment: false });
+            return window;
+          }),
           pages(async (after: number) => {
             const page = await read(client => client.recovery(sessionId, interval, after));
             return { items: page.items, next: page.next_id };
@@ -481,6 +502,7 @@ export function createRecordingReviewClient(
             return { items: page.items, next: page.next_sequence };
           }, 0),
         ]);
+        batch.signal.throwIfAborted();
         return { ...media, interval, recovery, annotations, transcripts, findings, technical_events,
           canComment: access?.can_comment ?? false };
       } finally {

@@ -89,7 +89,16 @@
   z-index: 1;
   font-size: 12px;
 }
+.beloai-review-stageStatus > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
 .beloai-review-stageStatus {
+  max-height: 55%;
+  overflow: auto;
   position: absolute;
   z-index: 2;
   inset-block-start: 38px;

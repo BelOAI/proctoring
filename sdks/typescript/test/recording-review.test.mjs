@@ -87,3 +87,40 @@ test("long seeks bound every request and renewed read-only grants cancel a pendi
   assert.equal(writes, 1);
   client.dispose();
 });
+
+test("media is usable while notes wait and stale responses cannot publish a preview", async () => {
+  const notes = Promise.withResolvers();
+  const early = Promise.withResolvers();
+  const window = { objects: [], playlists: [], coverage: [], duration_ms: 420000 };
+  const client = createRecordingReviewClient(session, async () => access("early"), async url => {
+    if (new URL(url).pathname.endsWith("/annotations")) return notes.promise;
+    return Response.json(new URL(url).pathname.endsWith("/window") ? window : { items: [] });
+  });
+  const done = client.load({ positionMs: 75000, onMedia: early.resolve });
+  const media = await early.promise;
+  assert.equal(media.metadataPending, true);
+  assert.equal(media.canComment, false);
+  assert.deepEqual(media.interval, { startMs: 15000, endMs: 315000 });
+  notes.resolve(Response.json({ items: [{ at_ms: 77777 }] }));
+  const full = await done;
+  assert.deepEqual(full.annotations, [{ at_ms: 77777 }]);
+  assert.equal(full.canComment, true);
+  client.dispose();
+
+  const late = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const stale = createRecordingReviewClient(session, async () => access("stale"), async url => {
+    if (!new URL(url).pathname.endsWith("/window")) return Response.json({ items: [] });
+    started.resolve();
+    return late.promise; // deliberately ignore AbortSignal in the transport
+  });
+  const controller = new AbortController();
+  let emitted = 0;
+  const result = stale.load({ signal: controller.signal, onMedia: () => emitted++ });
+  await started.promise;
+  controller.abort();
+  late.resolve(Response.json(window));
+  await assert.rejects(result, { name: "AbortError" });
+  assert.equal(emitted, 0);
+  stale.dispose();
+});
