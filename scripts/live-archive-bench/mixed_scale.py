@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import statistics
 import threading
 from collections import defaultdict
@@ -60,14 +61,14 @@ def call(path, method, token=None, body=None, expected=(200,), phase="API"):
 def create_session():
     now = int(time.time())
     subject = f"synthetic:combined:{uuid.uuid4()}"
-    base = dict(collection_id=COLLECTION, capture_policy_version=1, **participant_deadlines(now))
+    base = dict(collection_id=COLLECTION, capture_policy_version=1, **participant_deadlines(now, 10800))
     participant = dict(base, id=subject, kind="participant", host_reference=subject,
                        session_id=None, scopes=["session:create", "session:write", "evidence:write", "live:publish"])
-    token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", subject, participant, now + 3600)
+    token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", subject, participant, now + 10800)
     admission = call("/v1/sessions/admit", "POST", token, {"entitlement_id": subject, "idempotency_key":str(uuid.uuid4())}, (201,), "admission")
     sid, credential = admission["session_id"], admission["credential"]
     reviewer = dict(base, id=f"review:{sid}", kind="reviewer", host_reference=None, session_id=sid, scopes=["live:view", "review:read"])
-    token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", f"reviewer:{sid}", reviewer, now + 3600)
+    token = synthetic.jwt_for_session(KEY, KID, ISSUER, "proctoring-synthetic", f"reviewer:{sid}", reviewer, now + 10800)
     path = f"/v1/sessions/{sid}"
     ack = call(path + "/events", "POST", credential, {"events":[{"sequence":1, "kind":"capture.heartbeat", "occurred_at_ms":int(time.time()*1000), "payload":{}}]}, phase="recording event")
     assert ack["acknowledged_sequence"] == 1
@@ -161,29 +162,42 @@ async def run_session(session, barrier, start, archive_done, work):
         await asyncio.wait_for(barrier.wait(), 30)
         start.set()
         before = frames
-        items = await asyncio.to_thread(upload_batch,path,credential,0)
-        if RENEW:
-            await asyncio.sleep(15)
-            renewed = await asyncio.to_thread(call, live+f"/leases/{viewer_id}/renew", "POST", reviewer)
-            await asyncio.to_thread(call, live+f"/publisher/{publisher_id}/renew", "POST", credential)
-            await vr.disconnect()
-            decoded.clear()
-            vr = rtc.Room()
-            bind_viewer(vr)
-            await asyncio.wait_for(vr.connect(renewed["livekit_url"], renewed["token"]), 15)
-            await asyncio.wait_for(decoded.wait(), 15)
-        else:
-            await asyncio.sleep(1)
-        items += await asyncio.to_thread(upload_batch,path,credential,1)
-        await asyncio.sleep(1)
-        assert frames > before, "viewer decoded no new frames while archive uploads ran"
-        await asyncio.to_thread(complete_manifest, path, credential, items)
-        while not archive_done.is_set():
-            try:
-                await asyncio.wait_for(archive_done.wait(), 15)
-            except TimeoutError:
-                await asyncio.to_thread(call, live+f"/leases/{viewer_id}/renew", "POST", reviewer)
-                await asyncio.to_thread(call, live+f"/publisher/{publisher_id}/renew", "POST", credential)
+        async def archive_live():
+            items = []
+            for batch in range(2):
+                async with work:
+                    items.extend(await asyncio.to_thread(upload_batch, path, credential, batch))
+                if batch == 0:
+                    await reconnected.wait()
+            await archive_done.wait()
+            return items
+
+        reconnected = asyncio.Event()
+        uploads = asyncio.create_task(archive_live())
+        try:
+            last = before
+            while not uploads.done():
+                done, _ = await asyncio.wait([uploads], timeout=15 if RENEW else 1)
+                if done:
+                    break
+                if frames <= last:
+                    raise RuntimeError("no decoded frame during live interval")
+                last = frames
+                if RENEW:
+                    renewed = await asyncio.to_thread(call, live+f"/leases/{viewer_id}/renew", "POST", reviewer, phase="viewer renewal")
+                    await asyncio.to_thread(call, live+f"/publisher/{publisher_id}/renew", "POST", credential, phase="publisher renewal")
+                    if not reconnected.is_set():
+                        await vr.disconnect()
+                        vr = rtc.Room()
+                        decoded.clear()
+                        bind_viewer(vr)
+                        await asyncio.wait_for(vr.connect(renewed["livekit_url"], renewed["token"]), 15)
+                        await asyncio.wait_for(decoded.wait(), 15)
+                reconnected.set()
+            items = await uploads
+        finally:
+            uploads.cancel()
+            await asyncio.gather(uploads, return_exceptions=True)
         live_frames = frames-before
         await asyncio.to_thread(call, live+"/consents/screen_share", "DELETE", credential, None, (204,), "revoke sharing")
         await asyncio.to_thread(call, live+f"/leases/{viewer_id}", "DELETE", reviewer, None, (204,), "release viewer lease")
@@ -195,6 +209,8 @@ async def run_session(session, barrier, start, archive_done, work):
             task.cancel()
         await asyncio.gather(*observers,return_exceptions=True)
         await asyncio.gather(pr.disconnect(),vr.disconnect())
+    async with work:
+        await asyncio.to_thread(complete_manifest, path, credential, items)
     return await validate_media(path, reviewer, sid, live_frames, RENEW, work)
 
 
@@ -217,6 +233,7 @@ async def validate_media(path, reviewer, sid, live_frames, reconnected, work, de
     raise RuntimeError("media validation did not finish within 300 seconds")
 
 async def main():
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=32))
     run_started = time.monotonic()
     deadline = run_started + 60
     while time.monotonic() < deadline:
@@ -256,7 +273,10 @@ async def main():
                              for session in admissions[:VIEWERS]), return_exceptions=True),
             archive(), return_exceptions=True)
         results = (live if isinstance(live, list) else [live]) + (archived if isinstance(archived, list) else [archived])
-    errors = [str(result) or type(result).__name__ for result in results if isinstance(result, BaseException)]
+    # Never export provider bodies, token-bearing URLs or exception text.
+    errors = [type(r).__name__ + (": " + str(r).split(": ", 1)[0]
+              if isinstance(r, RuntimeError) and " returned HTTP " in str(r) else "")
+              for r in results if isinstance(r, BaseException)]
     foreground_seconds = time.monotonic() - run_started
     drain_started = time.monotonic()
     drain_deadline = drain_started + 300
@@ -265,7 +285,7 @@ async def main():
     validations = await asyncio.gather(
         *(validate_media(*record, drain_work, drain_deadline) for record in records),
         return_exceptions=True)
-    errors.extend(str(result) for result in validations if isinstance(result, BaseException))
+    errors.extend(type(result).__name__ for result in validations if isinstance(result, BaseException))
     media_counts = {state: sum(record.get(state, 0) for record in validation_records.values())
                     for state in ("pending", "valid", "invalid", "unavailable")}
     timing = {}
@@ -279,7 +299,12 @@ async def main():
                          "meets_thresholds": p95 <= 250 and p99 <= 1000 and errors_5xx / len(samples) <= 0.001}
     errors.extend(f"{phase} exceeded latency/error thresholds" for phase, stats in timing.items()
                   if not stats["meets_thresholds"])
-    report = {"checkpoints": checkpoints, "media_counts": media_counts,
+    if len(validations) != N or checkpoints != {"verified_receipts": N*6, "accepted_manifests": N} or media_counts["valid"] != N*6:
+        errors.append("incomplete archive reconciliation")
+    if RENEW and sum(isinstance(r,dict) and r["renewed_and_reconnected"] for r in validations) != VIEWERS:
+        errors.append("incomplete live reconciliation")
+    report = {"validation_workers": int(os.environ.get("MEDIA_VALIDATION_WORKERS","1")),
+              "checkpoints": checkpoints, "media_counts": media_counts,
               "foreground_seconds": round(foreground_seconds, 2),
               "queue_drain_seconds": round(time.monotonic() - drain_started, 2),
               "source_sha": os.environ.get("BENCH_SOURCE_SHA"),
@@ -287,7 +312,7 @@ async def main():
               "status":"fail" if errors else "pass","environment":"local-docker-postgresql-s3mock-livekit",
               "requested_concurrent_sessions":N,"requested_concurrent_views":VIEWERS,"completed_sessions":[r for r in validations if isinstance(r,dict)],"failures":errors, "elapsed_seconds": round(time.monotonic()-run_started, 2), "api_timings": timing}
     Path("/reports/mixed-smoke.json").write_text(json.dumps(report,indent=2)+"\n")
-    print(json.dumps(report,indent=2))
+    print(json.dumps({k:v for k,v in report.items() if k not in ("completed_sessions", "failures")},indent=2))
     return bool(errors)
 
 if __name__ == "__main__":

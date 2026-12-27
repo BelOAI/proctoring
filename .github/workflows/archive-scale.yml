@@ -1,0 +1,36 @@
+name: Docker archive and live scale (E3)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [1, 2, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build server at the measured revision
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t proctoring-ci/server:candidate -f services/server/Dockerfile .
+      - name: Exercise 5000 recordings with 50 real LiveKit viewers
+        env:
+          MEDIA_VALIDATION_WORKERS: ${{ matrix.workers }}
+        run: bash scripts/live-archive-bench/run.sh 5000 50
+      - name: Retain only synthetic samples, queue counts and provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-scale-${{ matrix.workers }}-${{ github.run_attempt }}
+          path: |
+            target/qualification/live-archive-bench/run-*/*.json
+            target/qualification/live-archive-bench/run-*/*.jsonl
+            target/qualification/live-archive-bench/run-*/queue.csv
+          if-no-files-found: error
+          retention-days: 14
