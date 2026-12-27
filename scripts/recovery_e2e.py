@@ -134,19 +134,7 @@ def transfer_restart(stack, tmp, binaries, api, server, offer, media):
     return result
 
 
-def run(stack, tmp):
-    keys = synthetic.create_keypair(tmp, "test")
-    fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-    fixture.objects = {"/jwks": keys["jwks"].read_bytes()}
-    fixture.leaked = False
-    threading.Thread(target=fixture.serve_forever, daemon=True).start()
-    stack.callback(fixture.server_close)
-    stack.callback(fixture.shutdown)
-    issuer = f"http://127.0.0.1:{fixture.server_port}"
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    api = f"http://127.0.0.1:{port}"
+def docker_database(stack):
     password = secrets.token_hex(24)
     container = subprocess.check_output([
         "docker", "run", "--rm", "-d", "-p", "127.0.0.1::5432", "--tmpfs",
@@ -162,20 +150,27 @@ def run(stack, tmp):
     else:
         raise RuntimeError("PostgreSQL startup timeout")
 
-    def sql(statement):
-        return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
-                                        "-U", "postgres", "-c", statement], text=True).strip()
+    return container, f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"
 
-    secret = secrets.token_hex(24)
-    env = dict(os.environ, PORT=str(port), DATABASE_URL=f"postgres://postgres:{password}@{address}/postgres?sslmode=disable",
-               OIDC_ISSUER=issuer, OIDC_AUDIENCE="fixture", OIDC_JWKS_URL=issuer+"/jwks",
-               SESSION_CREDENTIAL_PEPPER=secrets.token_hex(32), ANALYSIS_WORKER_SECRET=secret,
-               LIVEKIT_URL="ws://127.0.0.1:7880", LIVEKIT_API_KEY="test", LIVEKIT_API_SECRET=secrets.token_hex(32),
-               S3_BUCKET="test", S3_ENDPOINT=issuer, S3_ACCESS_KEY_ID="test", S3_SECRET_ACCESS_KEY="fixture",
-               S3_REGION="us-east-1", RUST_LOG="warn", PROCTORING_ANALYSIS_WORKER_MODE="queue",
-               PROCTORING_WORKER_STATE_DIR=str(tmp/"state"), PROCTORING_API_BASE=api,
-               REVIEW_BROWSER_ORIGINS="https://review.example.test", PROCTORING_OCR_RULES="41=synthetic", PROCTORING_RECOVERY_OCR_LANGUAGES="eng")
-    binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
+
+def docker_storage(stack):
+    # Use the same pinned S3 implementation as the paired Docker load runs.
+    image = "rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
+    service = subprocess.check_output([
+        "docker", "run", "-d", "--rm", "--memory=768m", "-p", "127.0.0.1::9000",
+        "-e", "RUSTFS_ACCESS_KEY=e2e-access-key", "-e", "RUSTFS_SECRET_KEY=e2e-only-secret-key",
+        "-e", "RUSTFS_CONSOLE_ENABLE=false", image], text=True).strip()
+    stack.callback(subprocess.run, ["docker", "stop", service], stdout=subprocess.DEVNULL)
+    address = subprocess.check_output(["docker", "port", service, "9000/tcp"], text=True).strip()
+    assert address.startswith("127.0.0.1:")
+    endpoint = "http://" + address
+    subprocess.run(["docker", "exec", service, "curl", "--silent", "--fail", "--show-error", "--retry", "10",
+                    "--retry-connrefused", "--retry-delay", "1", "--aws-sigv4", "aws:amz:us-east-1:s3",
+                    "-u", "e2e-access-key:e2e-only-secret-key", "-X", "PUT", "http://127.0.0.1:9000/test"], check=True)
+    return endpoint
+
+
+def start_server(stack, binaries, env, api):
     server = subprocess.Popen([binaries/"proctoring-server"], env=env)
     stack.callback(stop, server)
     for _ in range(120):
@@ -189,6 +184,41 @@ def run(stack, tmp):
         time.sleep(0.25)
     else:
         raise RuntimeError("server readiness timeout")
+
+    return server
+
+
+def run(stack, tmp):
+    keys = synthetic.create_keypair(tmp, "test")
+    fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    fixture.objects = {"/jwks": keys["jwks"].read_bytes()}
+    fixture.leaked = False
+    threading.Thread(target=fixture.serve_forever, daemon=True).start()
+    stack.callback(fixture.server_close)
+    stack.callback(fixture.shutdown)
+    issuer = f"http://127.0.0.1:{fixture.server_port}"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    api = f"http://127.0.0.1:{port}"
+    container, db_url = docker_database(stack)
+
+    def sql(statement):
+        return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                                        "-U", "postgres", "-c", statement], text=True).strip()
+
+    original_store = docker_storage(stack) if os.getenv("PROCTORING_TEST_RUSTFS") == "1" else issuer
+    secret = secrets.token_hex(24)
+    env = dict(os.environ, PORT=str(port), DATABASE_URL=db_url,
+               OIDC_ISSUER=issuer, OIDC_AUDIENCE="fixture", OIDC_JWKS_URL=issuer+"/jwks",
+               SESSION_CREDENTIAL_PEPPER=secrets.token_hex(32), ANALYSIS_WORKER_SECRET=secret,
+               LIVEKIT_URL="ws://127.0.0.1:7880", LIVEKIT_API_KEY="test", LIVEKIT_API_SECRET=secrets.token_hex(32),
+               S3_BUCKET="test", S3_ENDPOINT=original_store, S3_ACCESS_KEY_ID="e2e-access-key", S3_SECRET_ACCESS_KEY="e2e-only-secret-key",
+               S3_REGION="us-east-1", RUST_LOG="warn", PROCTORING_ANALYSIS_WORKER_MODE="queue",
+               PROCTORING_WORKER_STATE_DIR=str(tmp/"state"), PROCTORING_API_BASE=api,
+               REVIEW_BROWSER_ORIGINS="https://review.example.test", PROCTORING_OCR_RULES="41=synthetic", PROCTORING_RECOVERY_OCR_LANGUAGES="eng")
+    binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
+    server = start_server(stack, binaries, env, api)
 
     def call(path, token, body=None, codes=(200, 201)):
         code, data, _ = request(api+path, "GET" if body is None else "POST", token, body)
@@ -239,7 +269,7 @@ def run(stack, tmp):
             assert receipt["sha256"] == media["sha256"] and receipt["object_id"] == obj
         else:
             upload = call(prefix+"/evidence", credential, registration)
-            assert upload["upload_url"].startswith(issuer+"/")
+            assert upload["upload_url"].startswith(original_store+"/")
             assert request(upload["upload_url"], "PUT", raw=media["bytes"], headers=upload["required_headers"])[0] == 200
             receipt = call(prefix+"/evidence/"+obj+"/complete", credential, {"sha256": media["sha256"]})
         assert receipt["state"] == "verified"
@@ -293,7 +323,8 @@ def run(stack, tmp):
     assert sql("SELECT count(*) FROM analysis_jobs") == "0"
     manifest = dict(manifest_id=str(uuid.uuid4()), expected_object_ids=objects, coverage=coverage, final_event_sequence=2)
     for _ in range(2):
-        assert call(prefix+"/manifest/complete", credential, manifest)["object_count"] == 3
+        confirmed = call(prefix+"/manifest/complete", credential, manifest)
+        assert confirmed["object_count"] == 3
 
     for _ in range(2):
         assert request(api+prefix+"/annotations","POST",writer,note,headers=origin)[0] in (200,201)
@@ -349,10 +380,56 @@ def run(stack, tmp):
     assert not list((tmp/"state"/"tmp").iterdir())
     assert "private" not in sql("SELECT result FROM analysis_recovery_windows").lower()
     assert "synthetic" not in sql("SELECT result FROM analysis_recovery_windows").lower()
+    # Quiesce the isolated stack. Restore into a different Docker PostgreSQL
+    # and storage endpoint, retaining only the original identity trust anchor.
+    stop(worker)
+    media_snapshot = {}
+    for item in call(prefix+"/playback", reviewer)["items"]:
+        assert item["url"].startswith(original_store+"/")
+        code, raw, _ = request(item["url"], "GET")
+        assert code == 200 and hashlib.sha256(raw).hexdigest() == item["sha256"]
+        media_snapshot[urlsplit(item["url"]).path] = raw
+    stop(server)
+    backup = subprocess.check_output(["docker", "exec", container, "pg_dump", "-U", "postgres",
+                                      "-Fc", "-d", "postgres"])
+    assert len(media_snapshot) == 3
+    fixture.objects = {"/jwks": fixture.objects["/jwks"]}
+    started = time.monotonic()
+    original = container
+    container, restored_url = docker_database(stack)
+    assert container != original
+    assert not sql("SELECT to_regclass('public.sessions')")
+    subprocess.run(["docker", "exec", "-i", container, "pg_restore", "--exit-on-error",
+                    "--single-transaction", "-U", "postgres", "-d", "postgres"], input=backup, check=True)
+    restored = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    restored.objects = media_snapshot
+    restored.leaked = False
+    threading.Thread(target=restored.serve_forever, daemon=True).start()
+    stack.callback(restored.server_close)
+    stack.callback(restored.shutdown)
+    storage = f"http://127.0.0.1:{restored.server_port}"
+    start_server(stack, binaries, dict(env, DATABASE_URL=restored_url, S3_ENDPOINT=storage), api)
+    page = call(prefix+"/playback", reviewer)
+    assert {i["object_id"] for i in page["items"]} == set(objects)
+    for item in page["items"]:
+        assert item["url"].startswith(storage+"/") and item["media_validation_status"] == "valid"
+        code, raw, _ = request(item["url"], "GET")
+        assert code == 200 and hashlib.sha256(raw).hexdigest() == item["sha256"]
+        retry = call(prefix+"/evidence/"+item["object_id"]+"/complete", credential, {"sha256": item["sha256"]})
+        assert retry["state"] == "verified" and retry["sha256"] == item["sha256"]
+    replay = call(prefix+"/manifest/complete", credential, manifest)
+    assert replay["manifest_sha256"] == confirmed["manifest_sha256"]
+    assert sql("SELECT count(*) FROM session_manifests") == "1"
+    assert sql("SELECT state FROM analysis_jobs") == "complete"
+    assert call(timeline+"?start_ms=1000&end_ms=1500", reviewer)["items"] == rows
+    assert not restored.leaked
+    print(f"PASS restored Docker database, three objects, receipts, manifest and OCR in {time.monotonic()-started:.2f}s")
     sql("UPDATE sessions SET status='revoked'")
     assert request(review+"playlist.m3u8"+query,"GET",scoped,headers=origin)[0] in (403,409)
     print("PASS partial HLS, byte ranges, scoped browser access, preflight, revocation")
-    print("PASS 3 verified objects, 1 scoped recovery, 2 attempts, original gaps retained, no bearer at storage")
+    print("PASS 3 verified objects, 1 scoped recovery, 2 attempts, original gaps retained")
+    print("PASS Docker RustFS signed uploads and downloads" if original_store != issuer
+          else "PASS no bearer at fixture storage")
 
 
 if __name__ == "__main__":

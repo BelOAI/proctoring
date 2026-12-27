@@ -1,6 +1,9 @@
 //! Immediate admission control for optional work. Reporting windows are separate.
 use std::time::Duration;
 
+/// A sample may never outlive the desktop permission derived from it.
+pub const PERMIT_MS: u64 = 1500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Capacity {
@@ -38,7 +41,7 @@ impl Budget {
     pub fn observe(&mut self, now: Duration, sample: Option<Sample>) -> Capacity {
         if self
             .last_sample
-            .is_some_and(|last| now < last || now - last > Duration::from_secs(2))
+            .is_some_and(|last| now < last || now - last >= Duration::from_millis(PERMIT_MS))
         {
             self.healthy_since = None;
         }
@@ -67,6 +70,45 @@ mod tests {
             system_cpu_percent: 35.,
         }
     }
+    #[test]
+    fn repeated_pressure_and_expired_watchdog_require_gradual_recovery() {
+        let mut budget = Budget::default();
+        let mut ms = 0;
+        for cycle in 0..8 {
+            for sample in 0..=30 {
+                let level = budget.observe(Duration::from_millis(ms), Some(healthy()));
+                assert_eq!(
+                    level,
+                    [
+                        Capacity::Paused,
+                        Capacity::Lightweight,
+                        Capacity::Camera,
+                        Capacity::Screen
+                    ][sample / 10]
+                );
+                ms += 500;
+            }
+            let mut pressure = healthy();
+            match cycle % 4 {
+                0 => pressure.client_cpu_percent = 10.,
+                1 => pressure.available_bytes = (512 << 20) - 1,
+                2 => pressure.system_cpu_percent = 90.,
+                _ => pressure.resident_bytes = 512 << 20,
+            }
+            assert_eq!(
+                budget.observe(Duration::from_millis(ms), Some(pressure)),
+                Capacity::Paused
+            );
+            ms += 500;
+        }
+        for _ in 0..31 {
+            budget.observe(Duration::from_millis(ms), Some(healthy()));
+            ms += 500;
+        }
+        let expired = Duration::from_millis(ms - 500 + PERMIT_MS);
+        assert_eq!(budget.observe(expired, Some(healthy())), Capacity::Paused);
+    }
+
     #[test]
     fn pressure_preempts_all_stages_and_requires_continuous_headroom() {
         for pressure in [

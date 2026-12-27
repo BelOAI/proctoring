@@ -34,7 +34,7 @@ use proctoring_contracts::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use std::{env, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
@@ -1844,17 +1844,14 @@ async fn complete_manifest(
     {
         return Err(conflict());
     }
-    let mut intervals_by_source = std::collections::BTreeMap::<String, Vec<(i64, i64)>>::new();
+    let mut intervals_by_source = BTreeMap::<String, Vec<(i64, i64)>>::new();
     for (_, _, source_id, started_at_ms, ended_at_ms) in &objects {
         intervals_by_source
             .entry(source_id.clone())
             .or_default()
             .push((*started_at_ms, *ended_at_ms));
     }
-    if intervals_by_source
-        .values_mut()
-        .any(|intervals| !intervals_are_non_overlapping(intervals))
-    {
+    if !matches_recorded_intervals(intervals_by_source, &coverage) {
         return Err(conflict());
     }
 
@@ -1888,53 +1885,6 @@ async fn complete_manifest(
         .cloned()
         .collect::<Vec<_>>();
     if !same_coverage_ranges(submitted_non_captured, event_coverage) {
-        return Err(conflict());
-    }
-    for range in coverage
-        .iter()
-        .filter(|range| range.state == proctoring_contracts::CoverageState::Captured)
-    {
-        let segments = objects
-            .iter()
-            .filter(|(_, _, source_id, started_at_ms, ended_at_ms)| {
-                source_id == &range.source_id
-                    && *started_at_ms < range.ended_at_ms
-                    && *ended_at_ms > range.started_at_ms
-            })
-            .map(|(_, _, _, started_at_ms, ended_at_ms)| (*started_at_ms, *ended_at_ms))
-            .collect();
-        if !interval_is_covered(range.started_at_ms, range.ended_at_ms, segments) {
-            return Err(conflict());
-        }
-    }
-    for (_, _, source_id, started_at_ms, ended_at_ms) in &objects {
-        let captured = coverage
-            .iter()
-            .filter(|range| {
-                range.source_id.as_str() == source_id.as_str()
-                    && range.state == proctoring_contracts::CoverageState::Captured
-                    && range.started_at_ms < *ended_at_ms
-                    && range.ended_at_ms > *started_at_ms
-            })
-            .map(|range| (range.started_at_ms, range.ended_at_ms))
-            .collect();
-        if !interval_is_covered(*started_at_ms, *ended_at_ms, captured) {
-            return Err(conflict());
-        }
-    }
-    if coverage
-        .iter()
-        .filter(|range| range.state != proctoring_contracts::CoverageState::Captured)
-        .any(|range| {
-            objects
-                .iter()
-                .any(|(_, _, source_id, started_at_ms, ended_at_ms)| {
-                    source_id == &range.source_id
-                        && *started_at_ms < range.ended_at_ms
-                        && *ended_at_ms > range.started_at_ms
-                })
-        })
-    {
         return Err(conflict());
     }
     let object_ids: Vec<Uuid> = expected_ids.clone();
@@ -1972,26 +1922,51 @@ async fn complete_manifest(
     ))
 }
 
-fn interval_is_covered(
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    mut segments: Vec<(i64, i64)>,
+// Equality of the two unions proves coverage in both directions. Never merge
+// overlapping stored objects: those are a recording conflict. The manifest can
+// legitimately describe adjacent fragments with one continuous captured range.
+fn matches_recorded_intervals(
+    mut stored: BTreeMap<String, Vec<(i64, i64)>>,
+    coverage: &[CoverageRange],
 ) -> bool {
-    segments.sort_unstable_by_key(|segment| segment.0);
-    let mut covered_until = started_at_ms;
-    for (start, end) in segments {
-        if end <= covered_until {
-            continue;
-        }
-        if start > covered_until {
+    for intervals in stored.values_mut() {
+        if !intervals_are_non_overlapping(intervals) {
             return false;
         }
-        covered_until = covered_until.max(end);
-        if covered_until >= ended_at_ms {
-            return true;
+        coalesce_sorted(intervals);
+    }
+    let mut captured = BTreeMap::<String, Vec<(i64, i64)>>::new();
+    for range in coverage {
+        if range.state == CoverageState::Captured {
+            captured
+                .entry(range.source_id.clone())
+                .or_default()
+                .push((range.started_at_ms, range.ended_at_ms));
+        } else if let Some(spans) = stored.get(&range.source_id) {
+            let first = spans.partition_point(|&(_, end)| end <= range.started_at_ms);
+            if spans
+                .get(first)
+                .is_some_and(|&(start, _)| start < range.ended_at_ms)
+            {
+                return false;
+            }
         }
     }
-    false
+    for intervals in captured.values_mut() {
+        intervals.sort_unstable();
+        coalesce_sorted(intervals);
+    }
+    stored == captured
+}
+
+fn coalesce_sorted(spans: &mut Vec<(i64, i64)>) {
+    spans.dedup_by(|later, earlier| {
+        if later.0 > earlier.1 {
+            return false;
+        }
+        earlier.1 = earlier.1.max(later.1);
+        true
+    });
 }
 
 fn intervals_are_non_overlapping(intervals: &mut [(i64, i64)]) -> bool {
@@ -3900,6 +3875,66 @@ mod playback_tests {
 
         let mut overlapping = vec![(1, 31_001), (31_000, 61_000)];
         assert!(!intervals_are_non_overlapping(&mut overlapping));
+    }
+
+    #[test]
+    fn manifest_reconciles_exact_union_per_source_and_preserves_gaps() {
+        use CoverageState::{Captured, Gap, Unavailable};
+        let mut stored = BTreeMap::from([
+            ("display".to_owned(), vec![(6, 8), (1, 3), (3, 5)]),
+            ("camera".to_owned(), vec![(1, 8)]),
+        ]);
+        let range = |id: &str, started_at_ms, ended_at_ms, state| CoverageRange {
+            source_id: id.into(),
+            started_at_ms,
+            ended_at_ms,
+            state,
+        };
+        let mut coverage = vec![
+            range("camera", 4, 8, Captured),
+            range("display", 1, 5, Captured),
+            range("display", 5, 6, Gap),
+            range("camera", 1, 5, Captured),
+            range("display", 6, 8, Captured),
+            range("microphone", 1, 8, Unavailable),
+        ];
+        assert!(matches_recorded_intervals(stored.clone(), &coverage));
+        for extra in [
+            range("other", 1, 8, Captured),
+            range("display", 5, 6, Captured),
+            range("display", 5, 7, Gap),
+            range("camera", 2, 4, Unavailable),
+        ] {
+            coverage.push(extra);
+            assert!(!matches_recorded_intervals(stored.clone(), &coverage));
+            coverage.pop();
+        }
+        coverage[0].ended_at_ms = 7;
+        assert!(!matches_recorded_intervals(stored.clone(), &coverage));
+        coverage[0].ended_at_ms = 8;
+        stored.get_mut("display").unwrap().push((2, 4));
+        assert!(!matches_recorded_intervals(stored, &coverage));
+    }
+
+    #[test]
+    fn manifest_at_object_limit_handles_reverse_order_and_one_ms_holes() {
+        let spans: Vec<_> = (0..100_000)
+            .rev()
+            .map(|i| (1 + 30_000 * i, 30_001 + 30_000 * i))
+            .collect();
+        let mut coverage: Vec<_> = spans
+            .iter()
+            .map(|&(start, end)| CoverageRange {
+                source_id: "display".into(),
+                started_at_ms: start,
+                ended_at_ms: end,
+                state: CoverageState::Captured,
+            })
+            .collect();
+        let stored = BTreeMap::from([("display".into(), spans)]);
+        assert!(matches_recorded_intervals(stored.clone(), &coverage));
+        coverage[50_000].ended_at_ms -= 1;
+        assert!(!matches_recorded_intervals(stored, &coverage));
     }
 
     #[test]

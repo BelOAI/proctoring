@@ -1,12 +1,14 @@
 //! Bounded validation of stored MP4 evidence.
 //!
 //! Storage confirmation is not media validation. This worker claims verified
-//! objects from PostgreSQL, downloads them to a private scratch file, and asks a
-//! pinned/configured ffprobe executable to inspect the local file. Missing
+//! objects from PostgreSQL. Profiled fMP4 is bounded and inspected in memory.
+//! Legacy MP4 uses a private scratch file and configured ffprobe. Missing
 //! tools and provider errors remain explicit `unavailable` outcomes.
 
 use crate::{ObjectStorage, configured_bounded_usize};
+use proctoring_contracts::fmp4::{self, TrackKind};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{
     env,
@@ -44,6 +46,7 @@ struct Claim {
     size_bytes: i64,
     attempt: i32,
     media_profile: Option<String>,
+    sha256: String,
 }
 
 #[derive(Debug)]
@@ -189,8 +192,8 @@ fn probe_executable(path: &str) -> bool {
 }
 
 async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
-    let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32, Option<String>)>(
-        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.state='verified' AND e.media_validation_status='pending' AND s.status IN ('recording','uploading','completed') AND s.retention_deadline>now() AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile",
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, String, i64, i32, Option<String>, String)>(
+        "WITH candidate AS (SELECT e.session_id,e.object_id FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.state='verified' AND e.media_validation_status='pending' AND s.status IN ('recording','uploading','completed') AND s.retention_deadline>now() AND (e.media_validation_lease_until IS NULL OR e.media_validation_lease_until<=now()) ORDER BY e.verified_at,e.session_id,e.object_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED) UPDATE evidence_objects e SET media_validation_lease_until=now()+interval '2 minutes',media_validation_attempts=e.media_validation_attempts+1,updated_at=now() FROM candidate c WHERE e.session_id=c.session_id AND e.object_id=c.object_id RETURNING e.session_id,e.object_id,e.object_key,e.content_type,e.size_bytes,e.media_validation_attempts,e.media_profile,e.sha256",
     )
     .fetch_optional(&state.db)
     .await
@@ -203,6 +206,7 @@ async fn claim_one(state: &ValidationState) -> Result<Option<Claim>, String> {
         size_bytes: row.4,
         attempt: row.5,
         media_profile: row.6,
+        sha256: row.7,
     }))
 }
 
@@ -212,13 +216,39 @@ async fn validate_one(state: &ValidationState, claim: &Claim) -> Outcome {
             "Stored media size is outside the 1-byte to 5-GiB validation bound".into(),
         );
     }
+    if claim.media_profile.as_deref() == Some(fmp4::PROFILE) {
+        if claim.size_bytes > fmp4::MAX_OBJECT_BYTES as i64 {
+            return Outcome::Invalid("Stored fMP4 exceeds the profile size limit".into());
+        }
+        return download_and_probe(state, claim, None).await;
+    }
     let temp = match create_scratch(&state.scratch) {
         Ok(path) => path,
         Err(error) => return Outcome::Unavailable(error),
     };
-    let result = download_and_probe(state, claim, &temp).await;
+    let result = download_and_probe(state, claim, Some(&temp)).await;
     let _ = fs::remove_file(&temp);
     result
+}
+
+fn inspect_fragment(bytes: &[u8], content_type: &str, expected_sha256: &str) -> Outcome {
+    let kind = match content_type {
+        "video/mp4" => TrackKind::Video,
+        "audio/mp4" => TrackKind::Audio,
+        _ => return Outcome::Invalid("Unexpected fMP4 media type".into()),
+    };
+    if hex::encode(Sha256::digest(bytes)) != expected_sha256 {
+        return Outcome::Invalid("Stored fMP4 differs from the registered SHA-256".into());
+    }
+    match fmp4::inspect(bytes, kind) {
+        Ok(report) if report.duration.exceeds_milliseconds_with_aac_codec_padding(
+            fmp4::MAX_OBJECT_DURATION_MS as u64,
+        ) => Outcome::Invalid(
+            "fMP4 media track exceeds the 30-second profile limit plus AAC-LC priming and final-frame padding".into(),
+        ),
+        Ok(report) => Outcome::Valid(Some(report.initialization_bytes as i64)),
+        Err(error) => Outcome::Invalid(error.into()),
+    }
 }
 
 fn create_scratch(root: &Path) -> Result<PathBuf, String> {
@@ -238,7 +268,11 @@ fn create_scratch(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path) -> Outcome {
+async fn download_and_probe(
+    state: &ValidationState,
+    claim: &Claim,
+    path: Option<&Path>,
+) -> Outcome {
     let permit = match tokio::time::timeout(
         Duration::from_secs(2),
         state.storage_slots.clone().acquire_owned(),
@@ -268,14 +302,28 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
             ));
         }
     };
-    let mut file = match tokio::fs::OpenOptions::new().write(true).open(path).await {
-        Ok(file) => file,
-        Err(error) => {
-            return Outcome::Unavailable(format!(
-                "could not open private validation file: {error}"
-            ));
+    let mut file = if let Some(path) = path {
+        match tokio::fs::OpenOptions::new().write(true).open(path).await {
+            Ok(file) => Some(file),
+            Err(error) => {
+                return Outcome::Unavailable(format!(
+                    "could not open private validation file: {error}"
+                ));
+            }
         }
+    } else {
+        None
     };
+    // Each validator already needed a full fragment for structural inspection.
+    // Allocate it once, only for profiled objects and after checking the cap.
+    let mut fragment = Vec::new();
+    if file.is_none()
+        && fragment
+            .try_reserve_exact(claim.size_bytes as usize)
+            .is_err()
+    {
+        return Outcome::Retry("insufficient memory for bounded fMP4 validation".into());
+    }
     let mut bytes_written: i64 = 0;
     while let Some(next) = response.body.next().await {
         let chunk = match next {
@@ -292,14 +340,20 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
                 );
             }
         };
-        if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
-            return Outcome::Unavailable(format!(
-                "could not write validation scratch file: {error}"
-            ));
+        if let Some(file) = file.as_mut() {
+            if let Err(error) = tokio::io::AsyncWriteExt::write_all(file, &chunk).await {
+                return Outcome::Unavailable(format!(
+                    "could not write validation scratch file: {error}"
+                ));
+            }
+        } else {
+            fragment.extend_from_slice(&chunk);
         }
     }
-    if let Err(error) = tokio::io::AsyncWriteExt::flush(&mut file).await {
-        return Outcome::Unavailable(format!("could not flush private validation file: {error}"));
+    if let Some(file) = file.as_mut()
+        && let Err(error) = tokio::io::AsyncWriteExt::flush(file).await
+    {
+        return Outcome::Unavailable(format!("could not flush validation scratch file: {error}"));
     }
     drop(file);
     drop(permit);
@@ -310,41 +364,12 @@ async fn download_and_probe(state: &ValidationState, claim: &Claim, path: &Path)
     }
     match tokio::task::spawn_blocking({
         let ffprobe = state.ffprobe.clone();
-        let path = path.to_owned();
+        let path = path.map(Path::to_owned);
         let content_type = claim.content_type.clone();
-        let media_profile = claim.media_profile.clone();
-        move || {
-            use proctoring_contracts::fmp4::{self, TrackKind};
-            if media_profile.as_deref() == Some(fmp4::PROFILE) {
-                let kind = match content_type.as_str() {
-                    "video/mp4" => TrackKind::Video,
-                    "audio/mp4" => TrackKind::Audio,
-                    _ => return Outcome::Invalid("Unexpected fMP4 media type".into()),
-                };
-                let mut bytes = Vec::new();
-                use std::io::Read;
-                let result = fs::File::open(&path).and_then(|file| {
-                    file.take(fmp4::MAX_OBJECT_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)
-                });
-                if let Err(error) = result {
-                    return Outcome::Unavailable(format!("could not read fMP4 object: {error}"));
-                }
-                return match fmp4::inspect(&bytes, kind) {
-                    Ok(report)
-                        if report.duration.exceeds_milliseconds_with_aac_codec_padding(
-                            fmp4::MAX_OBJECT_DURATION_MS as u64,
-                        ) =>
-                    {
-                        Outcome::Invalid(
-                            "fMP4 media track exceeds the 30-second profile limit plus AAC-LC priming and final-frame padding".into(),
-                        )
-                    }
-                    Ok(report) => Outcome::Valid(Some(report.initialization_bytes as i64)),
-                    Err(error) => Outcome::Invalid(error.into()),
-                };
-            }
-            run_ffprobe(&ffprobe, &path, &content_type)
+        let expected = claim.sha256.clone();
+        move || match path {
+            Some(path) => run_ffprobe(&ffprobe, &path, &content_type),
+            None => inspect_fragment(&fragment, &content_type, &expected),
         }
     })
     .await
@@ -547,4 +572,46 @@ pub async fn update_status(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_validation_requires_matching_digest_kind_and_structure() {
+        for (bytes, kind, wrong_kind) in [
+            (
+                include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-video.mp4")
+                    .as_slice(),
+                "video/mp4",
+                "audio/mp4",
+            ),
+            (
+                include_bytes!("../../../crates/contracts/tests/fixtures/fmp4-audio.mp4")
+                    .as_slice(),
+                "audio/mp4",
+                "video/mp4",
+            ),
+        ] {
+            let digest = hex::encode(Sha256::digest(bytes));
+            assert!(
+                matches!(inspect_fragment(bytes, kind, &digest), Outcome::Valid(Some(n)) if n > 0)
+            );
+            assert!(matches!(
+                inspect_fragment(bytes, wrong_kind, &digest),
+                Outcome::Invalid(_)
+            ));
+            let mut changed = bytes.to_vec();
+            *changed.last_mut().unwrap() ^= 1;
+            assert!(
+                matches!(inspect_fragment(&changed, kind, &digest), Outcome::Invalid(reason) if reason.contains("SHA-256"))
+            );
+            let short = &bytes[..24];
+            assert!(matches!(
+                inspect_fragment(short, kind, &hex::encode(Sha256::digest(short))),
+                Outcome::Invalid(_)
+            ));
+        }
+    }
 }

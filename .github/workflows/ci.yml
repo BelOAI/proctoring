@@ -309,6 +309,7 @@ jobs:
           sudo apt-get install -y libtesseract5 tesseract-ocr-eng
           cargo build --workspace --locked
           python3 scripts/recovery_e2e.py
+          PROCTORING_TEST_RUSTFS=1 python3 scripts/recovery_e2e.py
       - name: Build and test the packaged Rust library bundle
         shell: bash
         run: |
