@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the exact installer inventory and Linux build provenance."""
+"""Verify the exact installer inventory and cross-platform build provenance."""
 
 import argparse
 import hashlib
@@ -19,7 +19,7 @@ MATRIX = {
 }
 
 
-def verify(root, identity, source_sha, run_url):
+def verify(root, identity, source_sha, run_url, version=None):
     expected = {
         f"desktop-{identity}-{target}": spec for target, spec in MATRIX.items()
     }
@@ -54,8 +54,12 @@ def verify(root, identity, source_sha, run_url):
             "updater_artifacts": False,
             "sha256": digest,
         }
+        if version is not None:
+            required["version"] = version
+        if "architecture" in metadata:
+            required["architecture"] = "arm64" if runner == "macos-15" else "x86_64"
         for key, value in required.items():
-            if metadata.get(key) != value:
+            if type(metadata.get(key)) is not type(value) or metadata[key] != value:
                 raise ValueError(f"{name}: mismatched {key}")
         if (directory / "SHA256SUMS").read_text() != f"{digest}  {filename}\n":
             raise ValueError(f"{name}: invalid SHA256SUMS")
@@ -71,7 +75,9 @@ def main():
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    installers = verify(args.root, args.identity, args.source_sha, args.run_url)
+    desktop = Path(__file__).resolve().parents[1] / "desktop"
+    version = json.loads((desktop / "src-tauri/tauri.conf.json").read_text())["version"]
+    installers = verify(args.root, args.identity, args.source_sha, args.run_url, version)
     args.output.write_text(json.dumps({
         "source_sha": args.source_sha,
         "workflow_run_url": args.run_url,

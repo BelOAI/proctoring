@@ -1,12 +1,54 @@
+import gzip
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import repack
 
 from repack import BLANK, EXAMPLES, checked, configuration, digest, provision
 
 
 class RepackTests(unittest.TestCase):
+    def test_verified_input_requires_both_digests_and_the_exact_source(self):
+        target = "linux-rpm"
+        base = b"base" + BLANK
+        compressed = gzip.compress(base)
+        sha = "a" * 40
+        name = repack.filename(target)
+        report = dict(version=repack.VERSION, source_sha=sha, file=name,
+                      sha256=digest(compressed), base_executable=digest(base))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/name).write_bytes(compressed)
+            path = root/f"repack-{target}.json"
+            path.write_text(json.dumps(report))
+            repack.write_sums(root)
+            self.assertEqual(repack.verified_input(target, root, sha), (base, report))
+            path.write_text(json.dumps(report, indent=2))
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                repack.verified_input(target, root, sha)
+            for key in report:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    path.write_text(json.dumps({**report, key: "wrong"}))
+                    repack.write_sums(root)
+                    repack.verified_input(target, root, sha)
+
+    def test_failed_bundle_does_not_publish_partial_output(self):
+        def fail(target, data, payload, out, report):
+            out.mkdir()
+            (out/"partial").write_bytes(b"unfinished")
+            raise RuntimeError("bundler failed")
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(repack, "source_commit"), \
+                patch.object(repack, "verified_input", return_value=(BLANK, {})), \
+                patch.object(repack.sys, "platform", "linux"), patch.object(repack, "bundle", fail):
+            out = Path(temp)/"dist"
+            with self.assertRaisesRegex(RuntimeError, "bundler failed"):
+                repack.package("linux-rpm", Path(temp), EXAMPLES/"alpha.json", out)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
     def test_two_independent_profiles_only_change_the_reserved_bytes(self):
         raw = b"prefix"+BLANK+b"tail"
         results = []

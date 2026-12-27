@@ -77,7 +77,7 @@ jobs:
           sudo apt-get update
           linux_packages="build-essential clang libclang-dev curl file libayatana-appindicator3-dev librsvg2-dev patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libgtk-3-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config xvfb xdotool"
           if [[ "${{ matrix.runner }}" == "ubuntu-22.04" ]]; then
-            linux_packages="$linux_packages rpm libfuse2"
+            linux_packages="$linux_packages rpm rpm2cpio cpio libfuse2"
           fi
           sudo apt-get install -y $linux_packages
           if [[ -d /usr/lib/llvm-18/lib ]]; then
@@ -306,6 +306,7 @@ jobs:
               "source_sha": os.environ["SOURCE_SHA"],
               "workflow_run_url": os.environ["WORKFLOW_RUN_URL"],
               "runner": os.environ["RUNNER_LABEL"],
+              "architecture": "arm64" if os.environ["RUNNER_LABEL"] == "macos-15" else "x86_64",
               "version": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text())["version"],
               "toolchain": {
                   "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
@@ -342,7 +343,7 @@ jobs:
               archive_path = portable_output / archive_name
               with tarfile.open(archive_path, "w:gz") as archive:
                   for path in sorted(portable.rglob("*")):
-                      archive.add(path, arcname=path.relative_to(portable))
+                      archive.add(path, arcname=path.relative_to(portable), recursive=False)
               build = {
                   "schemaVersion": 1,
                   "version": version,
@@ -377,6 +378,7 @@ jobs:
               --config desktop/src-tauri/installation/alpha.json --out "$RUNNER_TEMP/alpha"
             python3 scripts/repack.py "${{ matrix.suffix }}" --source "$RUNNER_TEMP/repack" \
               --config desktop/src-tauri/installation/beta.json --out "$RUNNER_TEMP/beta"
+            python3 scripts/verify_repacked.py "${{ matrix.suffix }}" "$RUNNER_TEMP"
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -441,14 +443,25 @@ jobs:
           foreach ($label in 'alpha','beta') {
             python scripts/repack.py windows-nsis-x64 --source inputs --config "desktop/src-tauri/installation/$label.json" --out $label
             if ($LASTEXITCODE) { throw 'Repack failed' }
-            $hash = (Get-Content "$label/repack.json" -Raw | ConvertFrom-Json).configuration
+            $report = Get-Content "$label/repack.json" -Raw | ConvertFrom-Json
+            $hash = $report.configuration
+            if ($report.source_sha -ne $env:GITHUB_SHA) { throw 'Wrong repack revision' }
+            $upstream = Get-Content 'inputs/repack-windows-nsis-x64.json' -Raw | ConvertFrom-Json
+            $index = if ($label -eq 'alpha') { 0 } else { 1 }
+            if ($hash -ne $upstream.variants[$index].configuration) { throw 'Wrong profile' }
+            $other = $upstream.variants[1 - $index].configuration
+            foreach ($asset in $report.artifacts.PSObject.Properties) {
+              if ((Get-FileHash -Algorithm SHA256 "$label/$($asset.Name)").Hash -ne $asset.Value) { throw 'Changed output' }
+            }
             Expand-Archive -Path "$label/*.zip" -DestinationPath "$label/portable"
             if (!(Test-Path "$label/portable/resources/portable")) { throw 'Missing portable marker' }
             $exe = "$label/portable/proctoring-desktop.exe"
             if ((Start-Process $exe "--check-installation=$hash" -Wait -PassThru).ExitCode) { throw 'Portable startup failed' }
+            if ((Start-Process $exe "--check-installation=$other" -Wait -PassThru).ExitCode -ne 78) { throw 'Portable profile mismatch' }
             $installer = (Get-ChildItem "$label/*.exe").FullName
             $dir = "$env:RUNNER_TEMP\installed-$label"
             if ((Start-Process $installer "/S /D=$dir" -Wait -PassThru).ExitCode) { throw 'Install failed' }
             if ((Start-Process "$dir/proctoring-desktop.exe" "--check-installation=$hash" -Wait -PassThru).ExitCode) { throw 'Installed startup failed' }
+            if ((Start-Process "$dir/proctoring-desktop.exe" "--check-installation=$other" -Wait -PassThru).ExitCode -ne 78) { throw 'Installed profile mismatch' }
             if ((Start-Process "$dir/uninstall.exe" '/S' -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
           }

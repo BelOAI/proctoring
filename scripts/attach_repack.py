@@ -1,12 +1,10 @@
 """Attach only qualified universal executables from this exact release run."""
-import gzip
-import json
 import os
 from pathlib import Path
 import shutil
 import sys
 
-from repack import TARGETS, VERSION, EXAMPLES, checked, configuration, digest, filename, provision
+from repack import TARGETS, EXAMPLES, configuration, digest, filename, provision, verified_input
 
 
 def attach(root, dist, sha):
@@ -15,14 +13,11 @@ def attach(root, dist, sha):
     for target in TARGETS:
         directory = root/("repack-release-"+target)
         report = directory/f"repack-{target}.json"
-        result = json.loads(report.read_text())
+        base, result = verified_input(target, directory, sha)
         name = filename(target)
-        raw = checked(directory,name)
-        base = gzip.decompress(raw)
         variants = result["variants"]
-        if (result["version"] != VERSION or result["source_sha"] != sha or result["file"] != name
-                or result["sha256"] != digest(raw) or result["base_executable"] != digest(base)
-                or len(variants)!=2 or variants[0]["executable"]==variants[1]["executable"]):
+        if (len(variants)!=2 or variants[0]["executable"]==variants[1]["executable"]
+                or (not target.startswith("windows-") and result.get("native_probe") is not True)):
             raise ValueError("mismatched repack report for "+target)
         for label, variant in zip(("alpha","beta"),variants):
             payload = configuration(EXAMPLES/(label+".json"))

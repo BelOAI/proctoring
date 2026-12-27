@@ -1,6 +1,10 @@
 # Release verification
 
-The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. In hosted CI, the toolkit installs and runs with virtual sources on Windows x64, Linux x64, and Apple Silicon macOS. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
+The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. Hosted CI checks packages on Windows, Linux and macOS. The installed application recording scenario uses virtual sources on Ubuntu. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
+
+The ordinary CI run checks the two provisioned profiles inside the final packages. It exercises the Windows installer and portable ZIP, mounts each macOS DMG, extracts DEB and RPM payloads and launches the portable Linux archive containing the matching AppImage. Each client must accept its own configuration digest and reject the other. The startup probe exits before sign-in and device capture.
+
+The fMP4 report checks that captured ranges match the union of recorded objects and that gaps are explicit. Include the original manifest request's `final_event_sequence` to compare the canonical digest with the receipt. Older exports without that field only compare the two reported hashes. The Linux API integration checks the digest independently from the request on every ordinary run.
 
 The physical-device, production-capacity, and final-deployer-pilot checks below
 are required before production rollout; they are not completed results in the

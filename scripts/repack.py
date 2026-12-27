@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -101,6 +102,40 @@ def filename(target):
     return f"repack-{target}-{VERSION}.bin.gz"
 
 
+def source_commit():
+    toolkit = ROOT / "desktop-toolkit.json"
+    if toolkit.exists():
+        metadata = json.loads(toolkit.read_bytes(), object_pairs_hook=unique)
+        if metadata["toolkit_version"] != VERSION:
+            raise ValueError("toolkit and desktop versions differ")
+        sha = metadata["source_commit"]
+    else:
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("invalid source commit")
+    return sha
+
+
+def verified_input(target, source, sha):
+    name = filename(target)
+    report = json.loads(checked(source, f"repack-{target}.json"), object_pairs_hook=unique)
+    if report["version"] != VERSION or report["file"] != name or report["source_sha"] != sha:
+        raise ValueError("universal executable does not match the toolkit revision and target")
+    compressed = checked(source, name)
+    if digest(compressed) != report["sha256"]:
+        raise ValueError("archive differs from the build report")
+    base = gzip.decompress(compressed)
+    if digest(base) != report["base_executable"]:
+        raise ValueError("executable differs from the build report")
+    return base, report
+
+
+def write_sums(out):
+    lines = [f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir())
+             if p.name != "SHA256SUMS" and p.is_file()]
+    (out/"SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+
+
 def stage(target, out):
     windows = TARGETS[target]=="nsis"
     root = NATIVE/"target"
@@ -111,8 +146,7 @@ def stage(target, out):
     out.mkdir(parents=True,exist_ok=True)
     archive = out/filename(target)
     archive.write_bytes(gzip.compress(data, compresslevel=5,mtime=0))
-    (out/"SHA256SUMS").write_text(f"{digest(archive.read_bytes())}  {archive.name}\n")
-    assert gzip.decompress(checked(out,archive.name)) == data
+    sha = source_commit()
     variants = []
     with tempfile.TemporaryDirectory() as scratch:
         for label in ("alpha","beta"):
@@ -122,16 +156,36 @@ def stage(target, out):
             if not windows or sys.platform=="win32":
                 probe(exe,payload)
             variants.append({"configuration":digest(payload),"executable":digest(exe.read_bytes())})
-    assert variants[0]["executable"]!=variants[1]["executable"]
+    if variants[0]["executable"] == variants[1]["executable"]:
+        raise ValueError("the two profiles produced identical executables")
     (out/f"repack-{target}.json").write_text(json.dumps({
-        "version":VERSION,"source_sha":os.environ.get("GITHUB_SHA"),"file":archive.name,
+        "version":VERSION,"source_sha":sha,"file":archive.name,
         "sha256":digest(archive.read_bytes()),"base_executable":digest(data),
         "native_probe":not windows or sys.platform=="win32","variants":variants},indent=2)+"\n")
+    write_sums(out)
+    verified_input(target, out, sha)
 
 
 def package(target, source, config, out):
     payload = configuration(config)
-    data = gzip.decompress(checked(source,filename(target)))
+    sha = source_commit()
+    data, report = verified_input(target, source, sha)
+    host = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
+    if target.split("-")[0] != host:
+        raise ValueError("package on the target operating system")
+    if host == "macos" and platform.machine() != ("arm64" if target.endswith("arm64") else "x86_64"):
+        raise ValueError("package on the target macOS architecture")
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Publish the output directory only after both the bundle and its checksums exist.
+    with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+        staged = Path(scratch)/"output"
+        bundle(target, data, payload, staged, report)
+        staged.rename(out)
+
+
+def bundle(target, data, payload, out, report):
     fmt = TARGETS[target]
     windows = fmt=="nsis"
     out.mkdir(parents=True,exist_ok=False)
@@ -141,6 +195,7 @@ def package(target, source, config, out):
         exe = root/"release"/binary
         prepare(exe,data,payload)
         probe(exe,payload)
+        configured = digest(exe.read_bytes())
         if windows:
             with ZipFile(out/f"beloai-proctoring-{VERSION}-windows-x64.zip","w",ZIP_DEFLATED) as z:
                 z.write(exe,binary)
@@ -166,14 +221,19 @@ def package(target, source, config, out):
             shutil.copy2(dest,image)
             image.chmod(0o755)
             launcher = folder/"beloai-proctoring"
-            launcher.write_text('#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\nexec ./beloai-proctoring.AppImage --appimage-extract-and-run "$@"\n')
+            launcher.write_text('#!/bin/sh\nset -eu\nCDPATH= cd -- "$(dirname -- "$0")"\nexec ./beloai-proctoring.AppImage --appimage-extract-and-run "$@"\n')
             launcher.chmod(0o755)
             with tarfile.open(out/f"beloai-proctoring-{VERSION}-linux-x64.tar.gz","w:gz") as tar:
                 for path in sorted(folder.iterdir()):
                     tar.add(path,arcname=path.name)
-    (out/"repack.json").write_text(json.dumps({"version":VERSION,"target":target,
-        "configuration":digest(payload),"base_executable":digest(data),"signed":False},indent=2)+"\n")
-    (out/"SHA256SUMS").write_text("".join(f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir())))
+    artifacts = {p.name: digest(p.read_bytes()) for p in sorted(out.iterdir())}
+    (out/"repack.json").write_text(json.dumps({
+        "version": VERSION, "target": target, "source_sha": report["source_sha"],
+        "input": report["file"], "input_sha256": report["sha256"],
+        "configuration": digest(payload), "base_executable": digest(data),
+        "provisioned_executable": configured, "artifacts": artifacts, "signed": False,
+    }, indent=2)+"\n")
+    write_sums(out)
 
 
 if __name__=="__main__":

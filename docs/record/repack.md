@@ -21,7 +21,9 @@ npm ci --prefix desktop
 cp desktop/src-tauri/installation/alpha.json installation.json
 ```
 
-Authenticate the checkout and checksum list independently. A hash distributed beside an untrusted binary alone is insufficient. The repacker verifies exactly one matching SHA-256 entry before decompressing. Keep a record of the upstream source SHA, input and output digests, profile digest and signing identity. The tool writes a fresh output directory with repack.json and SHA256SUMS. Always start from the universal input when changing configuration.
+Authenticate the checkout and checksum list independently. A hash distributed beside an untrusted binary alone is insufficient. Keep the matching `repack-<target>.json` next to the compressed executable. The current source tool verifies both entries in SHA256SUMS, checks the report against the toolkit version, commit and target, and compares the decompressed executable with the recorded digest before running it. A source checkout uses its Git HEAD. An extracted toolkit uses desktop-toolkit.json.
+
+The current tool publishes a fresh output directory only after bundling succeeds. Keep repack.json and SHA256SUMS with the package. The report links the source commit, input archive, base executable, profile, provisioned executable before bundling and output file digests. Record final signatures and post-signing digests separately. Earlier tools including the 0.1.7 release have a shorter report and only check the input archive against SHA256SUMS. Always start from the universal input when changing configuration.
 
 ## Installation schema v1
 

@@ -65,6 +65,21 @@ class VerifyInstallerInventory(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mismatched runner"):
                 verify(root, "release", SHA, RUN)
 
+    def test_inconsistent_version_architecture_or_signing_metadata_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.inventory(root, "test")
+            for path in root.glob("*/build.json"):
+                data = json.loads(path.read_text())
+                path.write_text(json.dumps(dict(data, version="0.1.7")))
+            verify(root, "test", SHA, RUN, "0.1.7")
+            mac = root / "desktop-test-macos-dmg-x64/build.json"
+            data = json.loads(mac.read_text())
+            for key, value in (("architecture", "arm64"), ("version", "0.1.6"), ("signed", 0)):
+                mac.write_text(json.dumps({**data, key: value}))
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "mismatched " + key):
+                    verify(root, "test", SHA, RUN, "0.1.7")
+
     def test_test_identity_includes_both_macos_architectures(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -452,8 +452,9 @@ jobs:
                   or manifest.get("sourceProject") != os.environ["GITHUB_REPOSITORY"]
                   or manifest.get("sourceTag") != os.environ["SOURCE_TAG"]
                   or manifest.get("sourceCommit") != os.environ["SOURCE_SHA"]
-                  or not re.fullmatch(re.escape(os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"]) + r"/actions/runs/[0-9]+",
-                                      manifest.get("sourceWorkflow", ""))):
+                  or manifest.get("sourceWorkflow") != (
+                      f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+                      f"/actions/runs/{os.environ['RELEASE_ARTIFACT_RUN_ID']}")):
               raise SystemExit("Workstation client provenance does not match this protected release tag")
           files = manifest.get("files")
           if not isinstance(files, list) or len(files) != 1 or files[0].get("name") != archive_name:
@@ -667,7 +668,7 @@ jobs:
                   "version": version,
                   "image": f"ghcr.io/{owner}/proctoring-platform-entitlements",
                   "digest": platform_digest,
-                  "role": "trusted Hydra consent entitlement preparation; requires the host eligibility and season-retention projector",
+                  "role": "optional entitlement preparation for integrations that project host eligibility and retention policies",
               },
               "analysis_worker": {
                   "version": version,
