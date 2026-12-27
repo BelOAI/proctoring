@@ -1,5 +1,6 @@
 //! Single-sample, bounded recovery. The only file is the original encoded
 //! object in private media staging. Decoded frames and OCR text stay in memory.
+use super::timing;
 use super::*;
 use ffmpeg_next as av;
 use proctoring_analysis_runtime::{
@@ -19,7 +20,9 @@ pub fn run(api: &Api, config: &Config, session: Uuid, deadline: i64) -> Result<(
     let path = format!("/internal/v1/analysis/sessions/{session}/recovery");
     let mut previous = 0;
     let mut backends = Backends::default();
-    while let Some(task) = api.get_json::<Option<RecoveryTask>>(&path)? {
+    while let Some(task) = timing::measure("recovery_page", || {
+        api.get_json::<Option<RecoveryTask>>(&path)
+    })? {
         let item = &task.media;
         if task.version != 1
             || task.id <= previous
@@ -39,7 +42,7 @@ pub fn run(api: &Api, config: &Config, session: Uuid, deadline: i64) -> Result<(
             return Err("Invalid recovery task binding".into());
         }
         previous = task.id;
-        let bytes = download_media(&api.client, item)?;
+        let bytes = timing::measure("video_get", || download_media(&api.client, item))?;
         fmp4::validate(&bytes, fmp4::TrackKind::Video)
             .map_err(|_| "Rejected invalid recovery object")?;
         let input = write_temp_file(&config.temp_dir, "recovery", &bytes)?;
@@ -57,19 +60,27 @@ pub fn run(api: &Api, config: &Config, session: Uuid, deadline: i64) -> Result<(
         }
         let result = frame
             .and_then(|(offset, pixels)| {
-                backends.run(
-                    task.detector,
-                    &item.source_id,
-                    item.started_at_ms + offset,
-                    &pixels,
-                )
+                let phase = match task.detector {
+                    Detector::ScreenOcr => "ocr",
+                    _ => "face_presence",
+                };
+                timing::measure(phase, || {
+                    backends.run(
+                        task.detector,
+                        &item.source_id,
+                        item.started_at_ms + offset,
+                        &pixels,
+                    )
+                })
             })
             .unwrap_or_else(|reason| Observation::Unavailable { reason });
         if !result.valid_for(task.detector, task.start_ms, task.end_ms) || now_seconds() >= deadline
         {
             return Err("Recovery result outside authorized bounds".into());
         }
-        let saved: bool = api.post_json(&format!("{path}/{}", task.id), &result)?;
+        let saved: bool = timing::measure("recovery_submit", || {
+            api.post_json(&format!("{path}/{}", task.id), &result)
+        })?;
         if !saved {
             return Err("Recovery result was not acknowledged".into());
         }

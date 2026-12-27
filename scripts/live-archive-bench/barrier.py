@@ -1,4 +1,5 @@
 """Atomic, attempt-scoped coordination on a trusted shared directory."""
+
 import json
 import time
 import uuid
@@ -21,8 +22,12 @@ def schedule(root, manifest, now):
         if not path.exists():
             return None
         ready = read(path)
-        if (ready["run"] != manifest or ready["shard"] != i or
-                ready["admitted"] != sessions or ready["viewers"] != viewers):
+        if (
+            ready["run"] != manifest
+            or ready["shard"] != i
+            or ready["admitted"] != sessions
+            or ready["viewers"] != viewers
+        ):
             raise ValueError("wrong attempt, revision, image or membership")
         stamps.append(ready["ready"])
     if not all(now - 1200 <= stamp <= now + 2 for stamp in stamps):
@@ -45,7 +50,7 @@ def synchronize(root, manifest, index, local, process, timeout=1200):
             if epoch and index == 0:
                 if (root / "start.json").exists():
                     raise ValueError("start already issued")
-                write(root / "start.json", dict(epoch=epoch, run=manifest))
+                write(root / "start.json", {"epoch": epoch, "run": manifest})
             if epoch and (root / "start.json").exists():
                 common = read(root / "start.json")
                 if common["run"] != manifest or not 1 < common["epoch"] - time.time() <= 120:

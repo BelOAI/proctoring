@@ -152,3 +152,24 @@ are pg_stat_statements calls referencing evidence_objects during 40 window
 and 40 playlist reads. Times include localhost transport. Outputs record
 input and binary digests, not credentials. This comparison does not test
 inference accuracy, live capture or cloud throughput.
+
+Optional comparison modes can be combined.
+
+* `--meter` sends the fixture's small uploads and downloads through a
+  loopback HTTP meter scoped to the Docker store. Each sample records
+  method, status, time and byte counts. It rejects bodies above 1 MiB.
+  Compare metered runs only to other metered runs.
+* `--interrupt --segments 30` kills the local queue worker after at least
+  eight transcripts, expires its test lease, starts another worker and
+  requires a single retry and unique intervals in both result tables.
+* `--synthetic-overlap` expects the frame-mean test graph and pinned
+  runtime from the [native contract test](../README.md). Both jobs must
+  report the expected result on every microphone interval. This is a
+  test graph, unsuitable for evaluating speech detection quality.
+
+The driver enables `PROCTORING_ANALYSIS_TIMINGS=1` for local workers.
+Each job emits one aggregate JSON line to stderr with phase counts and
+elapsed microseconds. It excludes identification and content. Report
+queue age at worker launch separately from processing time. Earlier
+worker versions do not emit these samples. Changing the native ONNX
+Runtime library or its pin requires restarting a running worker.

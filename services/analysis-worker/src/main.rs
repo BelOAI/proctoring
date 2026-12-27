@@ -1,5 +1,6 @@
 mod audio_decode;
 mod recovery;
+mod timing;
 
 #[cfg(feature = "native-speech-onnx")]
 use proctoring_analysis_runtime::speech_overlap::OnnxSpeechOverlapBackend;
@@ -706,6 +707,7 @@ fn run_session(
     lease: Option<QueueLease>,
     profile: i32,
 ) -> Result<(), String> {
+    let _timings = timing::Report::start();
     let store = Store::open(config.state_dir.join(format!("session-{session}.sqlite3")))?;
     if store
         .retention_deadline()?
@@ -731,7 +733,7 @@ fn run_session(
         audio_decode::initialize()?;
         recovery::run(&api, config, session, retention.retention_deadline)?;
     }
-    let backend = match WhisperCppBackend::discover() {
+    let backend = match timing::measure("transcription_setup", WhisperCppBackend::discover) {
         Ok(backend)
             if matches!(
                 backend.availability(),
@@ -744,7 +746,7 @@ fn run_session(
     };
     #[cfg(feature = "native-speech-onnx")]
     let speech_backend: Box<dyn NativeSpeechOverlapBackend> =
-        match OnnxSpeechOverlapBackend::discover() {
+        match timing::measure("overlap_setup", OnnxSpeechOverlapBackend::discover) {
             Ok(backend) => Box::new(backend),
             Err(reason) => Box::new(UnavailableSpeechOverlapBackend::new(reason)),
         };
@@ -803,7 +805,9 @@ fn for_each_playback(
             } else {
                 format!("/sessions/{session}/playback")
             };
-            api.get_json(&format!("{endpoint}?limit={PAGE_SIZE}{cursor}"))
+            timing::measure("audio_page", || {
+                api.get_json(&format!("{endpoint}?limit={PAGE_SIZE}{cursor}"))
+            })
         },
         process,
     )
@@ -970,10 +974,12 @@ fn process_playback_item(
     {
         return Ok(0);
     }
-    let media = download_media(&api.client, &item)?;
-    let input = write_temp_file(&config.temp_dir, "media", &media)?;
+    let media = timing::measure("audio_get", || download_media(&api.client, &item))?;
+    let input = timing::measure("audio_stage", || {
+        write_temp_file(&config.temp_dir, "media", &media)
+    })?;
     drop(media);
-    let audio_result = match has_audio(&input.0) {
+    let audio_result = match timing::measure("probe", || has_audio(&input.0)) {
         Ok(value) => value,
         Err(_) => {
             let attempts = store.record_extraction_failure(
@@ -1133,14 +1139,16 @@ fn process_playback_item(
                     speech_backend.availability(),
                     SpeechOverlapAvailability::Available
                 );
-                match wav_to_mono_s16le_16khz(&wav, needs_samples) {
+                match timing::measure("pcm", || wav_to_mono_s16le_16khz(&wav, needs_samples)) {
                     Ok(samples) => {
-                        let observation = speech_backend.analyze(SpeechOverlapRequest {
-                            source_id: &item.source_id,
-                            started_at_ns: start_ns,
-                            ended_at_ns: end_ns,
-                            sample_rate: 16_000,
-                            samples: &samples,
+                        let observation = timing::measure("overlap", || {
+                            speech_backend.analyze(SpeechOverlapRequest {
+                                source_id: &item.source_id,
+                                started_at_ns: start_ns,
+                                ended_at_ns: end_ns,
+                                sample_rate: 16_000,
+                                samples: &samples,
+                            })
                         });
                         let payload = overlap_finding_payload(
                             &item,
@@ -1175,11 +1183,13 @@ fn process_playback_item(
                 return Ok(());
             }
             let payload = if let Some(backend) = backend {
-                let result = backend.transcribe(TranscriptionRequest {
-                    source_id: &item.source_id,
-                    started_at_ns: start_ns,
-                    ended_at_ns: end_ns,
-                    audio_wav: &wav,
+                let result = timing::measure("transcription", || {
+                    backend.transcribe(TranscriptionRequest {
+                        source_id: &item.source_id,
+                        started_at_ns: start_ns,
+                        ended_at_ns: end_ns,
+                        audio_wav: &wav,
+                    })
                 });
                 transcript_payload(
                     &item,
@@ -1656,7 +1666,9 @@ fn for_each_audio_window(
             }
             let offset_ms = started_ms.saturating_sub(item.started_at_ms);
             let duration_ms = ended_ms.saturating_sub(started_ms);
-            let Ok(wav) = audio_decode::extract_window(input, offset_ms, duration_ms) else {
+            let Ok(wav) = timing::measure("audio_decode", || {
+                audio_decode::extract_window(input, offset_ms, duration_ms)
+            }) else {
                 process(AudioWindowResult::Failed {
                     started_ms,
                     ended_ms,
@@ -2174,8 +2186,10 @@ fn queue_and_send(
     retention_deadline: i64,
     payload: TranscriptSegmentCreate,
 ) -> Result<(), String> {
-    store.enqueue(session, &payload)?;
-    flush_pending(api, store, session, retention_deadline)
+    timing::measure("submit", || {
+        store.enqueue(session, &payload)?;
+        flush_pending(api, store, session, retention_deadline)
+    })
 }
 
 fn queue_and_send_finding(
@@ -2185,8 +2199,10 @@ fn queue_and_send_finding(
     retention_deadline: i64,
     payload: AutomatedFindingCreate,
 ) -> Result<(), String> {
-    store.enqueue_finding(session, &payload)?;
-    flush_pending(api, store, session, retention_deadline)
+    timing::measure("submit", || {
+        store.enqueue_finding(session, &payload)?;
+        flush_pending(api, store, session, retention_deadline)
+    })
 }
 
 fn flush_pending(
