@@ -36,6 +36,8 @@ TREE_PATHS = (
     "scripts/repack.py",
     "docs/record/repack.md",
     "deploy/linux/proctoring-transfer.service",
+    "deploy/linux/transfer.env.example",
+    "deploy/linux/README.md",
     "crates/contracts",
     "crates/client-core",
     "crates/analysis-runtime",

@@ -396,6 +396,22 @@ jobs:
           path: ${{ runner.temp }}/windows-portable
           if-no-files-found: error
           retention-days: 5
+      - name: Package and start the separate managed transfer service on Ubuntu 22.04
+        if: matrix.suffix == 'linux-deb-ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p proctoring-client-core --bin proctoring-transferd --target-dir "$RUNNER_TEMP/transfer-target"
+          python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$GITHUB_SHA" --build "$RUNNER_TEMP/transfer-target/release/proctoring-transferd"
+          bash scripts/ci-systemd-transfer.sh "$RUNNER_TEMP"/service/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: matrix.suffix == 'linux-deb-ubuntu-22.04'
+        with:
+          name: managed-transfer-${{ inputs.identity }}-linux-x64
+          path: ${{ runner.temp }}/service/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:

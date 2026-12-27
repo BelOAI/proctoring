@@ -94,8 +94,7 @@ pub(super) fn handoff(
     let mut code = [0];
     stream.read_exact(&mut code)?;
     if code[0] == SEND {
-        verify_local_segment(segment)?;
-        let mut file = File::open(&segment.path)?.take(segment.registration.size_bytes);
+        let mut file = verify_local_segment(segment)?.take(segment.registration.size_bytes);
         if io::copy(&mut file, &mut stream)? != segment.registration.size_bytes {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }

@@ -384,6 +384,17 @@ jobs:
           name: workstation-client-linux
           path: ${{ runner.temp }}/proctoring-workstation-client
 
+      - name: Download the managed Linux transfer service
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
+          name: managed-transfer-release-linux-x64
+          path: ${{ runner.temp }}/service
+      - name: Reconcile the service archive with the tagged source
+        run: |
+          python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$RELEASE_SOURCE_SHA"
+          cp "$RUNNER_TEMP/service/proctoring-transfer-${{ steps.version.outputs.version }}-linux-x64.tar.gz" dist/
       - name: Download universal repack inputs
         uses: actions/download-artifact@v4
         with:
@@ -647,6 +658,15 @@ jobs:
           rust_libraries = Path(f"dist/proctoring-rust-libraries-{version}.tar.gz")
           desktop_toolkit = Path(f"dist/proctoring-desktop-toolkit-{version}.tar.gz")
           desktop_installers = json.loads(Path("dist/desktop-installers.json").read_text())
+          service_archive = Path(f"dist/proctoring-transfer-{version}-linux-x64.tar.gz")
+          managed_transfer = {
+              "artifact": service_archive.name,
+              "sha256": hashlib.sha256(service_archive.read_bytes()).hexdigest(),
+              "source_commit": os.environ["RELEASE_SOURCE_SHA"],
+              "platform": "linux-x64",
+              "service_manager": "systemd",
+              "optional": True,
+          }
           image = f"ghcr.io/{owner}/proctoring-server"
           repack = {
               "schema_version": 1,
@@ -701,6 +721,7 @@ jobs:
                 "consumption": "Extract outside the host repository and depend on its exact-version crate paths; keep the host Cargo.lock for third-party dependencies.",
               },
               "desktop": {
+                  "managed_transfer": managed_transfer,
                   "status": "unsigned-installers",
                   "qualification_scope": "virtualized-ci-only",
                   "packaged_client": True,
@@ -747,6 +768,7 @@ jobs:
                   "sha256": hashlib.sha256(desktop_toolkit.read_bytes()).hexdigest(),
               },
               "desktop_installers": desktop_installers,
+              "managed_transfer": managed_transfer,
               "repack": repack,
           }
           Path("dist/build-manifest.json").write_text(json.dumps(build, indent=2) + "\n")

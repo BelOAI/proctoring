@@ -35,6 +35,9 @@ class DesktopToolkitPackageTests(unittest.TestCase):
                     {
                         "proctoring-desktop-toolkit/desktop/src-tauri/src/lib.rs",
                         "proctoring-desktop-toolkit/scripts/repack.py",
+                        "proctoring-desktop-toolkit/deploy/linux/proctoring-transfer.service",
+                        "proctoring-desktop-toolkit/deploy/linux/transfer.env.example",
+                        "proctoring-desktop-toolkit/deploy/linux/README.md",
                         "proctoring-desktop-toolkit/desktop/src-tauri/installation/installation.schema.json",
                         "proctoring-desktop-toolkit/docs/record/repack.md",
                         "proctoring-desktop-toolkit/desktop/native/macos/Sources/ProctoringMacCapture/CaptureFFI.swift",
