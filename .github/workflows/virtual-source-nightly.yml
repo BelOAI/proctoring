@@ -166,7 +166,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build disposable server image
-        run: docker build --platform linux/amd64 -t proctoring-ci/server:candidate --file services/server/Dockerfile .
+        run: docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t proctoring-ci/server:candidate --file services/server/Dockerfile .
       - name: Create disposable OIDC keys
         run: |
           mkdir -p "$FMP4_E2E_REPORT_DIR"
@@ -219,7 +219,7 @@ jobs:
           grep 'proctoring_http_request_duration_seconds_.*sessions/admit' "$FMP4_E2E_REPORT_DIR/server-metrics.prom"
       - name: Build no-model analysis worker image
         continue-on-error: true
-        run: docker build --platform linux/amd64 -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
+        run: docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
       - name: Run analysis worker self-test without a model
         continue-on-error: true
         shell: bash
@@ -231,6 +231,11 @@ jobs:
           --load-report "$FMP4_E2E_REPORT_DIR/synthetic-api-load.json"
           --worker-report "$FMP4_E2E_REPORT_DIR/analysis-worker-self-test.json"
           --report-dir "$RUNNER_TEMP/nightly-companion-report"
+      - name: Check four recordings and one reconnecting viewer on RustFS
+        run: |
+          python3 scripts/live-archive-bench/local.py build --runner-only
+          python3 scripts/live-archive-bench/local.py
+          cp target/qualification/live-archive-bench/run-*/result.json "$FMP4_E2E_REPORT_DIR/live-smoke.json"
       - name: Retain nightly companion reports
         if: always()
         uses: actions/upload-artifact@v4

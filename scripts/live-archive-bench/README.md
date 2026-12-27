@@ -1,22 +1,20 @@
-# Docker fixture recording and live-view check
+# Local Docker archive and live checks
 
-Use the default manual workflow for the full Docker comparison. It runs
-5,000 recordings and 50 viewers with an isolated RustFS object store,
-PostgreSQL, Redis, LiveKit and two analysis workers. Each recording uploads
-two one-second batches from one display, camera and microphone. Admission
-concurrency is 20 and archive concurrency is 16. Live viewers reconnect and
-renew leases while the other recordings upload. This measures the Docker
-fixture only. It does not qualify sustained production throughput.
+Use a clean checkout, Python 3.11+, OpenSSL and Docker Compose with
+`!override` support on an isolated engine. Reserve the candidate tags below.
+No GitHub access or token is needed. Run from the repository root.
 
 ```sh
-gh workflow run archive-scale.yml --ref main
+python3 scripts/live-archive-bench/local.py build
+python3 scripts/live-archive-bench/local.py
 ```
 
-For a short S3Mock smoke test build `proctoring-ci/server:candidate` from
-the candidate revision using `services/server/Dockerfile`. Run
-`bash scripts/live-archive-bench/run.sh 50 5` from the repository root.
-The local script accepts recordings (1–5000) and viewers (1–50, no greater
-than recordings). Existing control driver safety bounds are unchanged.
+The default and the extended CI smoke test use **four recordings, one
+viewer and three 30-second batches** with RustFS, Docker PostgreSQL,
+Redis, LiveKit, four validators and four analysis workers. A successful
+run checks 36 objects, four manifests, OCR, reconnect and renewal. Keep
+the host clock synchronized. Use Ctrl+C for cleanup. Each invocation
+uses a new directory and Compose project. Never reuse an attempt.
 
 Each verified receipt and accepted manifest is checkpointed independently of
 media validation. After foreground completion, validation gets a separate
@@ -33,10 +31,15 @@ harness never stops another project's containers.
 
 ## Reproducible comparisons
 
-Build from a clean checkout. The manual GitHub Actions workflow runs each
-configuration on its own Ubuntu VM with the same container limits. Each run
-uses a fresh Compose project. The exit handler removes only its own volumes
-and synthetic keys. Never point the workload at an external installation.
+For two one-second batches per source use the following explicit commands.
+Each matrix lane uses 5,000 sessions and 50 viewers. Large profiles are
+disabled in GitHub Actions. Allow ample local RAM and disk.
+
+```sh
+BENCH_ANALYSIS=off bash scripts/live-archive-bench/run.sh 50 5
+python3 scripts/live-archive-bench/local.py matrix
+python3 scripts/live-archive-bench/summarize.py target/qualification/live-archive-bench/run-EXAMPLE
+```
 
 The RustFS matrix compares one, two and four validators with two queue
 workers. The fourth run enables OCR with four validators. Every session
@@ -44,43 +47,11 @@ has one simulated 500 ms screen analysis pause. A PostgreSQL deadlock fails
 reconciliation even if receipts match. For a comparison of OCR policies use
 the two runs with four validators.
 
-The historical S3Mock matrix remains available. Two three-job series reached
-the 120-minute timeout before finishing 30,000 uploads per job. Keep those
-results separate from RustFS. The second command includes the S3Mock matrix
-and adds the two RustFS policy runs with four validators.
-
-```sh
-gh workflow run archive-scale.yml --ref main -f provider_matrix=false
-gh workflow run archive-scale.yml --ref main -f compare_recovery=true
-```
-
 On RustFS both workers share the test storage network
 namespace with the server so the worker can use HTTP on loopback. This does
 not change transport checks for production. The worker image includes English
 Tesseract. Unconfigured speech models still report unavailable. Neither lane
 qualifies speech quality or the capacity of a production inference fleet.
-
-To run locally, reserve sufficient disk and memory for the entire Compose
-stack and choose unused candidate tags on an isolated Docker engine.
-
-```sh
-docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
-  -t proctoring-ci/server:candidate -f services/server/Dockerfile .
-docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
-  -t proctoring-ci/analysis-worker:candidate -f services/analysis-worker/Dockerfile .
-for workers in 1 2 4; do
-  MEDIA_VALIDATION_WORKERS="$workers" BENCH_ANALYSIS=off bash scripts/live-archive-bench/run.sh 5000 50
-done
-MEDIA_VALIDATION_WORKERS=4 BENCH_ANALYSIS=on bash scripts/live-archive-bench/run.sh 5000 50
-```
-
-Inspect raw reports independently with the following commands. Use a new output
-directory for each run. Preserve failed runs for comparison.
-
-```sh
-gh run download "$RUN_ID" --dir "target/qualification/$RUN_ID"
-python3 scripts/live-archive-bench/summarize.py "target/qualification/$RUN_ID"/docker-scale-*/run-*
-```
 
 The summary recomputes phase percentiles from raw observations and reconciles
 unique synthetic IDs with the checkpoint stream. Each release of a viewer lease
@@ -99,15 +70,30 @@ object-store capacity. The load test cannot promote a release.
 
 ## Two-hour coordinated soak
 
-Dispatch the pilot first and inspect its summary. Dispatch the full profile
-only when sixteen hosted Ubuntu runners can start within the same twenty
-minutes. Rerun the entire workflow after an interruption. Combining shards
-from different attempts fails verification.
+Use a trusted, empty, shared path with atomic rename and synchronized UTC
+clocks. Build once. Transfer the same image archive to every Docker host
+of the same architecture and check out the identical clean revision.
+Run the pilot on two hosts first. Only choose `full` explicitly on 16 hosts.
+Use a new path per attempt. Example for the pilot:
 
 ```sh
-gh workflow run archive-soak.yml --ref main -f full=false
-gh workflow run archive-soak.yml --ref main -f full=true
+docker save -o /shared/images.tar proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate proctoring-qualification/live-smoke:local
+# On each additional host
+docker load -i /shared/images.tar
+# Once on the coordinator
+python3 scripts/live-archive-bench/local.py init pilot /shared/pilot-01
+# Concurrently on each host, with its own index 0..1 (0..15 for full)
+python3 scripts/live-archive-bench/local.py run /shared/pilot-01 "$INDEX"
+# Once after every host has succeeded
+python3 scripts/live-archive-bench/local.py finish /shared/pilot-01
 ```
+
+The shared directory contains only the attempt manifest, readiness and
+timing records and reconciled summaries. Keep each host's raw reports.
+An incomplete set times out after 20 minutes before start. A failure
+marker cancels peers. After a hard kill, remove only the affected Compose
+project and its client container, then delete the synthetic keys under
+its run directory. Never combine results from separate attempts.
 
 The pilot uses two partitions of 313 sessions and four viewers for 90
 seconds. The full profile uses 16 independent, private Compose networks.
@@ -116,10 +102,9 @@ viewers and fourteen have three. All share a revision, image set and UTC
 epoch. Each partition has its own API, disposable Docker PostgreSQL 16,
 RustFS bucket, Redis, LiveKit, four media validators and four analysis
 workers with English OCR. PostgreSQL uses tmpfs. No ports are published.
-The GitHub token stays on the host for the artifact barrier.
 
 Each runner admits every participant and waits for actual decoded LiveKit
-frames before advertising readiness. The last ready artifact sets the
+frames before advertising readiness. Host zero waits for all markers and sets the
 common start 90 seconds later. Each live subscription must span the
 window, renew, reconnect and keep decoding with gaps no longer than 15
 seconds. Each participant closes 240 real-time 30-second intervals in the

@@ -11,8 +11,8 @@ def layout(i):
     return 312 + (i < 8), 3 + (i < 2)
 
 
-def inspect(root, run, i, seconds, sha):
-    n, v = layout(i)
+def inspect(root, run, i, seconds, sha, expected=None):
+    n, v = expected or layout(i)
     per_session = seconds // 10
     count = n * per_session
     assert run["shard"] == i and run["seconds"] == seconds and run["sha"] == sha
@@ -67,17 +67,18 @@ def inspect(root, run, i, seconds, sha):
                 phases=phases, errors=dict(errors), analysis=analysis)
 
 
-def aggregate(rows, full, sha):
-    assert len(rows) == (16 if full else 2)
+def aggregate(rows, full, sha, smoke=False):
+    assert not (full and smoke)
+    assert len(rows) == (1 if smoke else 16 if full else 2)
     assert len({r["epoch"] for r in rows}) == 1
     for i, row in enumerate(sorted(rows, key=lambda x: x["shard"])):
         assert row["shard"] == i and row["sha"] == sha
-        assert (row["participants"], row["viewers"]) == layout(i)
+        assert (row["participants"], row["viewers"]) == ((4, 1) if smoke else layout(i))
         assert row["seconds"] == (7200 if full else 90)
         assert row["objects"] == row["participants"] * row["seconds"]//10
         assert not row["errors"] and row["analysis"]["status"] == "pass"
     totals = {k: sum(r[k] for r in rows) for k in ("participants", "viewers", "objects", "decoded", "bytes")}
-    return dict(scope="partitioned-docker" if full else "pilot", sha=sha, epoch=rows[0]["epoch"],
+    return dict(scope="smoke" if smoke else "partitioned-docker" if full else "pilot", sha=sha, epoch=rows[0]["epoch"],
                 seconds=rows[0]["seconds"], shards=len(rows), **totals)
 
 

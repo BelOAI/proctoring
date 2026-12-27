@@ -1,4 +1,4 @@
-# Only ephemeral GitHub-hosted VMs. No host ports or external dependencies.
+# Disposable Docker hosts only. No host ports or external dependencies.
 networks:
   default:
     internal: true

@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-recordings=${1:-5000}
-viewers=${2:-50}
+recordings=${1:-4}
+viewers=${2:-1}
 [[ "$recordings" =~ ^[0-9]+$ && "$viewers" =~ ^[0-9]+$ ]]
 (( recordings >= 1 && recordings <= 5000 && viewers >= 1 && viewers <= 50 && viewers <= recordings ))
 export MEDIA_VALIDATION_WORKERS=${MEDIA_VALIDATION_WORKERS:-1}
 [[ "$MEDIA_VALIDATION_WORKERS" =~ ^(1|2|4)$ ]]
 export FMP4_E2E_REPO="$PWD" FMP4_E2E_API_PORT=${FMP4_E2E_API_PORT:-28481}
 mkdir -p target/qualification/live-archive-bench
-report=$(mktemp -d "$PWD/target/qualification/live-archive-bench/run-XXXXXX")
-export BENCH_ANALYSIS=${BENCH_ANALYSIS:-none}
+report=${BENCH_REPORT:-$(mktemp -d "$PWD/target/qualification/live-archive-bench/run-XXXXXX")}
+[[ "$(dirname "$report")" == "$PWD/target/qualification/live-archive-bench" && "$(basename "$report")" =~ ^run-[a-zA-Z0-9_-]+$ && ! -L "$report" ]]
+if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  (( recordings <= 4 && viewers <= 1 && ${BENCH_BATCHES:-3} == 3 ))
+fi
+export BENCH_ANALYSIS=${BENCH_ANALYSIS:-on}
 [[ "$BENCH_ANALYSIS" =~ ^(none|off|on)$ ]]
 files=(-f scripts/live_view_linux_e2e_compose.yml -f scripts/live-archive-bench/limits.yml)
 if [[ "$BENCH_ANALYSIS" != none ]]; then
@@ -36,6 +40,7 @@ sample_queue() {
     < scripts/live-archive-bench/queues.sql >> "$report/queue.csv"
 }
 cleanup() {
+  docker rm -f "$project-client" >/dev/null 2>&1 || true
   if [[ -n "${sampler:-}" ]]; then
     kill "$sampler" 2>/dev/null || true
     wait "$sampler" 2>/dev/null || true
@@ -48,6 +53,7 @@ cleanup() {
   echo "Reports: $report"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR" >/dev/null
 export BENCH_SOURCE_SHA
 BENCH_SOURCE_SHA=$(git rev-parse HEAD)
@@ -55,8 +61,6 @@ if [[ $driver == soak ]]; then
   docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint bash \
     -v "$report:/reports" -v "$PWD/scripts/live-archive-bench/fixtures.sh:/fixtures.sh:ro" \
     proctoring-ci/server:candidate /fixtures.sh /reports
-else
-  docker build -t proctoring-qualification/live-smoke:local scripts/live-archive-bench/image
 fi
 docker info --format '{"cpus":{{.NCPU}},"memory_bytes":{{.MemTotal}}}' > "$report/docker-resources.json"
 docker image inspect proctoring-ci/server:candidate | python3 -c 'import json,sys; item=json.load(sys.stdin)[0]; print(json.dumps({"image_id":item.get("Id"),"architecture":item.get("Architecture"),"source_sha":(item.get("Config",{}).get("Labels") or {}).get("org.opencontainers.image.revision")}))' > "$report/server-image.json"
@@ -87,7 +91,7 @@ echo 'epoch,verified,pending,valid,failed,jobs_pending,jobs_complete,dead_letter
 ) &
 sampler=$!
 rc=0
-docker run --rm --cpus 3 --memory 4g --network "$network" -e MEDIA_VALIDATION_WORKERS -e BENCH_ANALYSIS \
+docker run --rm --name "$project-client" --cpus 3 --memory 4g --network "$network" -e MEDIA_VALIDATION_WORKERS -e BENCH_ANALYSIS \
   -e BENCH_BATCHES -e BENCH_SHARD -e BENCH_SESSIONS="$recordings" -e BENCH_VIEWERS="$viewers" -e BENCH_RENEW=1 -e BENCH_SOURCE_SHA \
   -v "$PWD:/workspace:ro" -v "$FMP4_E2E_KEY_DIR:/keys:ro" -v "$report:/reports" \
   proctoring-qualification/live-smoke:local python /workspace/scripts/live-archive-bench/"$driver".py \

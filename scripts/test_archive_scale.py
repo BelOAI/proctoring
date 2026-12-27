@@ -104,11 +104,35 @@ class SoakTests(unittest.TestCase):
             sys.path.pop(0)
 
     def test_barrier_requires_exact_current_attempt_and_waits_for_last(self):
-        ready = [dict(name=f"ready-2-{i}", expired=False, created_at=f"2026-01-01T00:00:0{i}Z")
-                 for i in range(2)]
-        for extra in [ready[0], dict(ready[1], expired=True), dict(ready[1], name="ready-1-1")]:
-            self.assertIsNone(self.barrier.schedule([ready[0], extra], "ready-2-", 2))
-        self.assertEqual(self.barrier.schedule(ready, "ready-2-", 2), 1767225691)
+        data = dict(layout=[[4, 1], [3, 1]], sha="abc", attempt="A", images=["1"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i in range(2):
+                self.assertIsNone(self.barrier.schedule(root, data, 10000))
+                (root/str(i)).mkdir()
+                marker = root/str(i)/"ready.json"
+                ready = dict(run=data, shard=i, admitted=4-i, viewers=1, ready=9999)
+                self.barrier.write(marker, ready)
+            self.assertEqual(self.barrier.schedule(root, data, 10000), 10090)
+            for change in [dict(run=dict(data, **x)) for x in
+                           [dict(attempt="B"), dict(sha="def"), dict(images=["2"])]] + [
+                               dict(shard=0), dict(viewers=0), dict(ready=1), dict(ready=10003)]:
+                self.barrier.write(marker, dict(ready, **change))
+                with self.assertRaises(ValueError):
+                    self.barrier.schedule(root, data, 10000)
+            (root/"1"/"failed").touch()
+            with self.assertRaises(RuntimeError):
+                from unittest.mock import Mock
+                self.barrier.synchronize(root, data, 0, root, Mock(**{"poll.return_value": None}))
+
+    def test_smoke_is_separate_from_pilot_and_requires_every_object(self):
+        row = dict(shard=0, participants=4, viewers=1, seconds=90, epoch=10, sha="abc",
+                   objects=36, decoded=100, bytes=100, analysis=dict(status="pass"), errors={})
+        self.assertEqual(self.check.aggregate([row], False, "abc", smoke=True)["objects"], 36)
+        with self.assertRaises(AssertionError):
+            self.check.aggregate([row], False, "abc")
+        with self.assertRaises(AssertionError):
+            self.check.aggregate([dict(row, objects=35)], False, "abc", smoke=True)
 
     def test_soak_cannot_combine_different_starts_or_accept_incomplete_sets(self):
         rows = []

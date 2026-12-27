@@ -123,8 +123,9 @@ async def exercise():
     async def record():
         global epoch
         await asyncio.wait_for(ready.wait(), 60)
-        (ROOT / "ready.json").write_text(json.dumps(dict(shard=SHARD, admitted=bench.N,
+        (ROOT / "ready.tmp").write_text(json.dumps(dict(shard=SHARD, admitted=bench.N,
                                             viewers=bench.VIEWERS, ready=time.time())))
+        (ROOT / "ready.tmp").replace(ROOT / "ready.json")
         async with asyncio.timeout(1500):
             while not SCHEDULE.is_file():
                 await asyncio.sleep(0.5)

@@ -23,7 +23,9 @@ need separate evidence.
 
 The [Docker scale comparison](https://github.com/BelOAI/proctoring/tree/main/scripts/live-archive-bench)
 measures the foreground API, live frame delivery, reconnects and queue drain.
-It uses two one-second batches per source. Keep its results separate from
+The default uses four sessions and one viewer for 90 seconds. Larger profiles
+are explicit local commands. The matrix uses two one-second batches per source.
+Keep its results separate from
 the sustained test, which requires 7,200 seconds of overlapping capture with
 a real object store, validation and analysis enabled. At 30 seconds per
 fragment that is at least 3,600,000 objects. Report p95 at most 250 ms, p99
