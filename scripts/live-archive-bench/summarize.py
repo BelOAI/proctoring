@@ -17,8 +17,45 @@ def records(path):
             yield json.loads(line)
 
 
+def timings(root, errors):
+    times = defaultdict(list)
+    failed = Counter()
+    for sample in records(root / "requests.jsonl"):
+        times[sample["phase"]].append(sample["elapsed_ms"])
+        failed[sample["phase"]] += int(sample["unexpected_5xx"])
+    phases = {}
+    for phase, values in times.items():
+        cuts = statistics.quantiles(values, n=100, method="inclusive") if len(values)>1 else values*99
+        phases[phase] = dict(requests=len(values), p95_ms=round(cuts[94], 2),
+                             p99_ms=round(cuts[98], 2), unexpected_5xx=failed[phase])
+        if cuts[94] > 250 or cuts[98] > 1000 or failed[phase] > len(values)*0.001:
+            errors["SLO miss: " + phase] += 1
+    return phases
+
+
+def incomplete(root):
+    # A hosted runner can reach its deadline while the client is still
+    # uploading. Preserve its measured subset, without treating it as a pass.
+    errors = Counter({"missing final report": 1})
+    counts = Counter()
+    if (root / "checkpoints.jsonl").exists():
+        counts.update(row["kind"] for row in records(root / "checkpoints.jsonl"))
+    last = None
+    if (root / "queue.csv").exists():
+        with (root / "queue.csv").open() as stream:
+            last = next(reversed(list(csv.DictReader(stream))), None)
+    phases = timings(root, errors) if (root / "requests.jsonl").exists() else {}
+    return dict(status="fail", scope="incomplete-docker-fixture", directory=root.name,
+                receipts=counts["verified_receipts"], manifests=counts["accepted_manifests"],
+                last_sample=last, phases=phases, errors=dict(errors))
+
+
 def summarize(root):
+    if not (root / "mixed-smoke.json").exists():
+        return incomplete(root)
     report = load(root / "mixed-smoke.json")
+    if "completed_sessions" not in report:
+        return incomplete(root)
     errors = Counter(report.get("failures", []))
     n = report["requested_concurrent_sessions"]
     views = report["requested_concurrent_views"]
@@ -43,19 +80,8 @@ def summarize(root):
     if len({r["session_id"] for r in sessions}) != n or valid != 6*n:
         errors["validation incomplete"] += 1
 
-    times = defaultdict(list)
-    failed = Counter()
-    for sample in records(root / "requests.jsonl"):
-        times[sample["phase"]].append(sample["elapsed_ms"])
-        failed[sample["phase"]] += int(sample["unexpected_5xx"])
-    phases = {}
-    for phase, values in times.items():
-        cuts = statistics.quantiles(values, n=100, method="inclusive") if len(values)>1 else values*99
-        phases[phase] = dict(requests=len(values), p95_ms=round(cuts[94], 2),
-                             p99_ms=round(cuts[98], 2), unexpected_5xx=failed[phase])
-        if cuts[94] > 250 or cuts[98] > 1000 or failed[phase] > len(values)*0.001:
-            errors["SLO miss: " + phase] += 1
-    if any(len(times[phase]) != expected for phase, expected in
+    phases = timings(root, errors)
+    if any(phases.get(phase, {}).get("requests") != expected for phase, expected in
            [("admission", n), ("recording event", n), ("archive registration", 6*n),
             ("archive receipt", 6*n), ("final manifest", n), ("release viewer lease", views)]):
         errors["request reconciliation failed"] += 1
@@ -89,6 +115,8 @@ def summarize(root):
 
     analysis = None
     if mode != "none":
+        if not (root / "analysis.json").exists():
+            return incomplete(root)
         analysis = load(root / "analysis.json")
         if analysis["status"] != "pass" or analysis["screen_ocr"] != (mode == "on"):
             errors["analysis reconciliation failed"] += 1

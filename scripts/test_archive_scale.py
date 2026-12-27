@@ -6,12 +6,35 @@ import shutil
 import subprocess
 import json
 import unittest
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "scripts/live-archive-bench"
 SPEC = importlib.util.spec_from_file_location("drain", BENCH / "drain.py")
 drain = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(drain)
+
+
+SUMMARY = importlib.util.spec_from_file_location("summarize", BENCH / "summarize.py")
+summary = importlib.util.module_from_spec(SUMMARY)
+SUMMARY.loader.exec_module(summary)
+
+
+class InterruptedRunTests(unittest.TestCase):
+    def test_partial_report_retains_measurements_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(summary.summarize(root)["status"], "fail")
+            (root / "requests.jsonl").write_text(json.dumps(dict(
+                phase="archive receipt", elapsed_ms=300, unexpected_5xx=False)) + "\n")
+            (root / "checkpoints.jsonl").write_text('{"kind":"verified_receipts","id":"receipt"}\n')
+            (root / "queue.csv").write_text("epoch,valid,pending\n123,0,1\n")
+            result = summary.summarize(root)
+            self.assertEqual(result["status"], "fail")
+            self.assertEqual(result["receipts"], 1)
+            self.assertEqual(result["last_sample"]["pending"], "1")
+            self.assertEqual(result["phases"]["archive receipt"]["p95_ms"], 300)
+            self.assertIn("SLO miss: archive receipt", result["errors"])
 
 
 class AnalysisDrainTests(unittest.TestCase):

@@ -1892,20 +1892,23 @@ async fn complete_manifest(
         .bind(session_id).bind(body.manifest_id).bind(&object_ids).bind(&coverage_json).bind(body.final_event_sequence).bind(&digest).bind(coverage.iter().map(|c|c.ended_at_ms).max()).execute(&mut *tx).await.map_err(|_| conflict())?;
     let revision: i64 = sqlx::query_scalar("UPDATE sessions SET status='completed',capture_status='complete',storage_status='complete',revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
         .bind(session_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
-    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.storage_completed',jsonb_build_object('session_id',$1::text,'manifest_id',$3::text,'manifest_sha256',$4::text,'object_count',$5::integer,'final_event_sequence',$6::bigint,'coverage',$7::jsonb,'media_validation_status','pending','review_status','pending'))")
-        .bind(session_id).bind(revision).bind(body.manifest_id).bind(&digest).bind(object_ids.len() as i32).bind(body.final_event_sequence).bind(coverage_json).execute(&mut *tx).await.map_err(|_| unavailable())?;
-    media_validation::update_status(&mut tx, session_id)
-        .await
-        .map_err(|_| unavailable())?;
-    let validation_status: String =
-        sqlx::query_scalar("SELECT media_validation_status FROM sessions WHERE id=$1")
-            .bind(session_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| unavailable())?;
+    // Recovery can scan many intervals. Stage it before the first outbox
+    // insert serializes this collection. Workers cannot see jobs until commit.
     let profile = recovery::stage(&mut tx, session_id).await?;
     sqlx::query("INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version) VALUES($1,$2,$3,$4) ON CONFLICT(session_id,profile_version) DO NOTHING")
         .bind(Uuid::new_v4()).bind(session_id).bind(session.6).bind(profile).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let change = media_validation::prepare_status(&mut tx, session_id, &session.4)
+        .await
+        .map_err(|_| unavailable())?;
+    sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.storage_completed',jsonb_build_object('session_id',$1::text,'manifest_id',$3::text,'manifest_sha256',$4::text,'object_count',$5::integer,'final_event_sequence',$6::bigint,'coverage',$7::jsonb,'media_validation_status','pending','review_status','pending'))")
+        .bind(session_id).bind(revision).bind(body.manifest_id).bind(&digest).bind(object_ids.len() as i32).bind(body.final_event_sequence).bind(coverage_json).execute(&mut *tx).await.map_err(|_| unavailable())?;
+    let validation_status = if let Some(change) = change {
+        let status = change.desired.to_owned();
+        change.publish(&mut tx).await.map_err(|_| unavailable())?;
+        status
+    } else {
+        session.4
+    };
     tx.commit().await.map_err(|_| unavailable())?;
     Ok((
         StatusCode::CREATED,

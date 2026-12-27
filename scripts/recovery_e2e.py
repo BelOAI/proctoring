@@ -326,6 +326,12 @@ def run(stack, tmp):
         confirmed = call(prefix+"/manifest/complete", credential, manifest)
         assert confirmed["object_count"] == 3
 
+    assert confirmed["media_validation_status"] == "complete"
+    assert sql("SELECT string_agg(event_type,',' ORDER BY revision) FROM outbox WHERE event_type IN "
+               "('session.storage_completed','session.media_validation_updated')") == (
+                   "session.storage_completed,session.media_validation_updated")
+    assert sql("SELECT max(revision)=count(*) AND count(DISTINCT revision)=count(*) FROM outbox") == "t"
+
     for _ in range(2):
         assert request(api+prefix+"/annotations","POST",writer,note,headers=origin)[0] in (200,201)
     assert len(call(prefix+"/annotations"+filters, scoped)["items"])==1

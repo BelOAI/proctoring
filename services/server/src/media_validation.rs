@@ -518,18 +518,25 @@ async fn finish(
         tx.rollback().await.map_err(|error| error.to_string())?;
         return Ok(());
     }
-    let object_revision: i64 = sqlx::query_scalar(
-        "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision",
+    let (object_revision, storage, current): (i64, String, String) = sqlx::query_as(
+        "UPDATE sessions SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision,storage_status,media_validation_status",
     )
     .bind(claim.session_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
+    let change = if storage == "complete" {
+        prepare_status(&mut tx, claim.session_id, &current).await?
+    } else {
+        None
+    };
     sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'evidence.media_validated',jsonb_build_object('session_id',$1::text,'object_id',$3::text,'media_validation_status',$4::text,'reason',NULLIF($5,'')))")
         .bind(claim.session_id).bind(object_revision).bind(claim.object_id).bind(status).bind(truncate_error(reason))
         .execute(&mut *tx).await.map_err(|error| error.to_string())?;
 
-    update_status(&mut tx, claim.session_id).await?;
+    if let Some(change) = change {
+        change.publish(&mut tx).await?;
+    }
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -538,40 +545,63 @@ fn truncate_error(value: &str) -> String {
     value.chars().take(512).collect()
 }
 
-// Also called when the last object was validated before manifest submission.
-// A single invalid object cannot release the job while others remain pending.
-pub async fn update_status(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+// The first outbox insert locks the collection cursor until commit. Calculate
+// the aggregate under the session lock before taking that shared lock. Publish
+// it after its triggering event, in the same transaction and revision order.
+#[must_use]
+pub(super) struct StatusChange {
     session_id: Uuid,
-) -> Result<(), String> {
-    let session = sqlx::query_as::<_, (String, String)>(
-        "SELECT storage_status,media_validation_status FROM sessions WHERE id=$1 FOR UPDATE",
-    )
-    .bind(session_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|error| error.to_string())?;
-    if session.0 == "complete" {
-        let counts = sqlx::query_as::<_, (i64, i64, i64)>("SELECT count(*),count(*) FILTER (WHERE media_validation_status='valid'),count(*) FILTER (WHERE media_validation_status IN ('invalid','unavailable')) FROM evidence_objects WHERE session_id=$1 AND state='verified'")
-            .bind(session_id).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
-        let desired = if counts.0 > counts.1 + counts.2 {
-            "pending"
-        } else if counts.2 > 0 {
-            "failed"
-        } else if counts.0 == counts.1 {
-            "complete"
-        } else {
-            "pending"
-        };
-        if desired != session.1 {
-            let revision: i64 = sqlx::query_scalar("UPDATE sessions SET media_validation_status=$2,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
-                .bind(session_id).bind(desired).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
-            sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.media_validation_updated',jsonb_build_object('session_id',$1::text,'media_validation_status',$3::text,'valid_objects',$4::bigint,'invalid_or_unavailable_objects',$5::bigint,'total_objects',$6::bigint))")
+    revision: i64,
+    pub(super) desired: &'static str,
+    counts: (i64, i64, i64),
+}
+
+impl StatusChange {
+    pub(super) async fn publish(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), String> {
+        let Self {
+            session_id,
+            revision,
+            desired,
+            counts,
+        } = self;
+        sqlx::query("INSERT INTO outbox(aggregate_id,revision,event_type,payload) VALUES($1,$2,'session.media_validation_updated',jsonb_build_object('session_id',$1::text,'media_validation_status',$3::text,'valid_objects',$4::bigint,'invalid_or_unavailable_objects',$5::bigint,'total_objects',$6::bigint))")
                 .bind(session_id).bind(revision).bind(desired).bind(counts.1).bind(counts.2).bind(counts.0)
                 .execute(&mut **tx).await.map_err(|error| error.to_string())?;
-        }
+
+        Ok(())
     }
-    Ok(())
+}
+
+// Callers hold the session lock and have already confirmed storage completion.
+// A single invalid object cannot release the job while others remain pending.
+pub(super) async fn prepare_status(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session_id: Uuid,
+    current: &str,
+) -> Result<Option<StatusChange>, String> {
+    let counts = sqlx::query_as::<_, (i64, i64, i64)>("SELECT count(*),count(*) FILTER (WHERE media_validation_status='valid'),count(*) FILTER (WHERE media_validation_status IN ('invalid','unavailable')) FROM evidence_objects WHERE session_id=$1 AND state='verified'")
+        .bind(session_id).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
+    let desired = if counts.0 != counts.1 + counts.2 {
+        "pending"
+    } else if counts.2 > 0 {
+        "failed"
+    } else {
+        "complete"
+    };
+    if desired == current {
+        return Ok(None);
+    }
+    let revision: i64 = sqlx::query_scalar("UPDATE sessions SET media_validation_status=$2,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING revision")
+        .bind(session_id).bind(desired).fetch_one(&mut **tx).await.map_err(|error| error.to_string())?;
+    Ok(Some(StatusChange {
+        session_id,
+        revision,
+        desired,
+        counts,
+    }))
 }
 
 #[cfg(test)]
