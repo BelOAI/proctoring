@@ -33,7 +33,8 @@ ready() {
   exit 1
 }
 ready
-sudo -u nobody -g proctoring-upload python3 - "$socket" <<'PY'
+echo "Checking the socket with upload group membership"
+sudo runuser -u nobody -g proctoring-upload -- python3 - "$socket" <<'PY'
 import socket, sys
 with socket.socket(socket.AF_UNIX) as stream:
     stream.settimeout(3)
@@ -42,7 +43,8 @@ with socket.socket(socket.AF_UNIX) as stream:
     if stream.recv(1) != b"\x03":
         raise SystemExit("Expected rejection of invalid handoff")
 PY
-sudo -u nobody python3 - "$socket" <<'PY'
+echo "Checking the socket without upload group membership"
+sudo runuser -u nobody -- python3 - "$socket" <<'PY'
 import socket, sys
 with socket.socket(socket.AF_UNIX) as stream:
     stream.settimeout(3)
