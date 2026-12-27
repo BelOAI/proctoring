@@ -679,13 +679,8 @@ fn self_test() -> Result<(), String> {
     if !audio_decode::has_audio(&fixture)? {
         return Err("native_decoder_fixture_has_no_audio".into());
     }
-    let temp_path = env::temp_dir().join(format!(
-        "proctoring-analysis-self-test-{}.wav",
-        Uuid::new_v4()
-    ));
-    let result = audio_decode::extract_window(&fixture, &temp_path, 500, 300);
-    let _ = fs::remove_file(&temp_path);
-    result?;
+    let wav = audio_decode::extract_window(&fixture, 500, 300)?;
+    wav_to_mono_s16le_16khz(&wav, true)?;
     let model_status = match WhisperCppBackend::discover() {
         Ok(backend)
             if matches!(
@@ -958,8 +953,26 @@ fn process_playback_item(
     )? {
         return Ok(0);
     }
+    // Only the server can confirm a prior write. A partial pair still needs
+    // the media, as does a different detector configuration or coverage range.
+    let id_key = transcription_key(backend, ffmpeg_version, ffprobe_version);
+    let finding_key = speech_overlap_key(speech_backend, ffmpeg_version, ffprobe_version);
+    if !existing.is_empty()
+        && !existing_findings.is_empty()
+        && all_windows_confirmed(
+            item.object_id,
+            &ranges,
+            &id_key,
+            &finding_key,
+            existing,
+            existing_findings,
+        )?
+    {
+        return Ok(0);
+    }
     let media = download_media(&api.client, &item)?;
     let input = write_temp_file(&config.temp_dir, "media", &media)?;
+    drop(media);
     let audio_result = match has_audio(&input.0) {
         Ok(value) => value,
         Err(_) => {
@@ -1034,7 +1047,6 @@ fn process_playback_item(
     // WAV before inference could otherwise fill the worker's disk.
     let mut count = 0usize;
     let extraction = for_each_audio_window(
-        config,
         &input.0,
         &item,
         &ranges,
@@ -1100,13 +1112,11 @@ fn process_playback_item(
                 window.ended_ms,
                 &pipeline_key,
             )?;
-            let id_key = transcription_key(backend, ffmpeg_version, ffprobe_version);
-            let wav = read_bounded(&window.wav_path.0, MAX_WAV_BYTES as usize)?;
+            let wav = window.wav;
             let start_ns = (window.started_ms as u64).saturating_mul(1_000_000).max(1);
             let end_ns = (window.ended_ms as u64)
                 .saturating_mul(1_000_000)
                 .max(start_ns + 1);
-            let finding_key = speech_overlap_key(speech_backend, ffmpeg_version, ffprobe_version);
             let finding_id = finding_id(
                 item.object_id,
                 window.started_ms,
@@ -1119,7 +1129,11 @@ fn process_playback_item(
                 if *finding_count >= MAX_SESSION_FINDINGS {
                     return Err("Session analysis exceeds the configured finding limit".into());
                 }
-                match wav_to_mono_s16le_16khz(&wav) {
+                let needs_samples = matches!(
+                    speech_backend.availability(),
+                    SpeechOverlapAvailability::Available
+                );
+                match wav_to_mono_s16le_16khz(&wav, needs_samples) {
                     Ok(samples) => {
                         let observation = speech_backend.analyze(SpeechOverlapRequest {
                             source_id: &item.source_id,
@@ -1583,7 +1597,7 @@ fn has_audio(input: &Path) -> Result<bool, String> {
 struct AudioWindow {
     started_ms: i64,
     ended_ms: i64,
-    wav_path: TempFile,
+    wav: Vec<u8>,
 }
 
 enum AudioWindowResult {
@@ -1596,14 +1610,7 @@ enum AudioWindowResult {
     },
 }
 
-fn for_each_audio_window(
-    config: &Config,
-    input: &Path,
-    item: &PlaybackItem,
-    ranges: &[(i64, i64)],
-    mut is_terminal: impl FnMut(i64, i64) -> Result<bool, String>,
-    mut process: impl FnMut(AudioWindowResult) -> Result<(), String>,
-) -> Result<(), String> {
+fn validate_window_count(ranges: &[(i64, i64)]) -> Result<(), String> {
     let mut planned_windows = 0usize;
     for (start, end) in ranges {
         let count = window_count(*start, *end);
@@ -1614,6 +1621,34 @@ fn for_each_audio_window(
         }
         planned_windows += count as usize;
     }
+    Ok(())
+}
+
+fn all_windows_confirmed(
+    object: Uuid,
+    ranges: &[(i64, i64)],
+    transcript_key: &str,
+    overlap_key: &str,
+    transcripts: &std::collections::HashSet<Uuid>,
+    findings: &std::collections::HashSet<Uuid>,
+) -> Result<bool, String> {
+    validate_window_count(ranges)?;
+    Ok(ranges.iter().all(|&(start, end)| {
+        windows(start, end).into_iter().all(|(a, b)| {
+            transcripts.contains(&transcript_id(object, a, b, transcript_key))
+                && findings.contains(&finding_id(object, a, b, overlap_key))
+        })
+    }))
+}
+
+fn for_each_audio_window(
+    input: &Path,
+    item: &PlaybackItem,
+    ranges: &[(i64, i64)],
+    mut is_terminal: impl FnMut(i64, i64) -> Result<bool, String>,
+    mut process: impl FnMut(AudioWindowResult) -> Result<(), String>,
+) -> Result<(), String> {
+    validate_window_count(ranges)?;
     for (start, end) in ranges {
         for (started_ms, ended_ms) in windows(*start, *end) {
             if is_terminal(started_ms, ended_ms)? {
@@ -1621,8 +1656,7 @@ fn for_each_audio_window(
             }
             let offset_ms = started_ms.saturating_sub(item.started_at_ms);
             let duration_ms = ended_ms.saturating_sub(started_ms);
-            let wav_path = TempFile(unique_temp_path(&config.temp_dir, "audio", "wav"));
-            if audio_decode::extract_window(input, &wav_path.0, offset_ms, duration_ms).is_err() {
+            let Ok(wav) = audio_decode::extract_window(input, offset_ms, duration_ms) else {
                 process(AudioWindowResult::Failed {
                     started_ms,
                     ended_ms,
@@ -1630,20 +1664,8 @@ fn for_each_audio_window(
                     reason: "ffmpeg_extract_failed",
                 })?;
                 continue;
-            }
-            let metadata = match fs::metadata(&wav_path.0) {
-                Ok(metadata) => metadata,
-                Err(_) => {
-                    process(AudioWindowResult::Failed {
-                        started_ms,
-                        ended_ms,
-                        failure_code: "ffmpeg_extract_failed",
-                        reason: "ffmpeg_output_missing",
-                    })?;
-                    continue;
-                }
             };
-            if metadata.len() < 44 || metadata.len() > MAX_WAV_BYTES {
+            if wav.len() < 44 || wav.len() > MAX_WAV_BYTES as usize {
                 process(AudioWindowResult::Failed {
                     started_ms,
                     ended_ms,
@@ -1655,7 +1677,7 @@ fn for_each_audio_window(
             process(AudioWindowResult::Ready(AudioWindow {
                 started_ms,
                 ended_ms,
-                wav_path,
+                wav,
             }))?;
         }
     }
@@ -2044,7 +2066,7 @@ fn emit_overlap_without_audio(
     Ok(count)
 }
 
-fn wav_to_mono_s16le_16khz(wav: &[u8]) -> Result<Vec<i16>, String> {
+fn wav_to_mono_s16le_16khz(wav: &[u8], needs_samples: bool) -> Result<Vec<i16>, String> {
     if wav.len() < 44
         || wav.len() > MAX_WAV_BYTES as usize
         || &wav[..4] != b"RIFF"
@@ -2090,6 +2112,11 @@ fn wav_to_mono_s16le_16khz(wav: &[u8]) -> Result<Vec<i16>, String> {
     let data = data.ok_or_else(|| "speech-overlap WAV data chunk is missing".to_owned())?;
     if data.is_empty() || data.len() % 2 != 0 {
         return Err("speech-overlap WAV data length is invalid".into());
+    }
+    // Unavailable backends only consume timing and source identity. Keep
+    // every header and length check even when no sample copy is needed.
+    if !needs_samples {
+        return Ok(Vec::new());
     }
     Ok(data
         .chunks_exact(2)
@@ -2566,14 +2593,6 @@ fn unique_temp_path(directory: &Path, prefix: &str, extension: &str) -> PathBuf 
     directory.join(format!("{prefix}-{}.{}", Uuid::new_v4(), extension))
 }
 
-fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path).map_err(|_| "Could not inspect extracted WAV".to_owned())?;
-    if metadata.len() > max as u64 {
-        return Err("Extracted WAV exceeds worker input bounds".into());
-    }
-    fs::read(path).map_err(|_| "Could not read extracted WAV".into())
-}
-
 #[derive(Debug)]
 struct TempFile(PathBuf);
 
@@ -2686,15 +2705,6 @@ mod tests {
     #[test]
     fn oversized_multi_range_object_is_rejected_before_any_window_is_staged() {
         let item = item(0, 60_000);
-        let config = Config {
-            api_base: "https://api.invalid".into(),
-            token: None,
-            session_id: Some(Uuid::from_u128(1)),
-            worker_mode: false,
-            worker_secret: None,
-            state_dir: PathBuf::new(),
-            temp_dir: PathBuf::new(),
-        };
         // The first range is valid, but the total object exceeds its window
         // budget. Validation must finish before the callback stages any WAV.
         let ranges = [
@@ -2706,7 +2716,6 @@ mod tests {
         ];
         let mut staged = 0usize;
         let result = for_each_audio_window(
-            &config,
             Path::new("missing-media"),
             &item,
             &ranges,
@@ -2738,6 +2747,25 @@ mod tests {
             },
         ];
         assert_eq!(captured_intersections(&coverage, &item), vec![(0, 40_000)]);
+    }
+
+    #[test]
+    fn resumed_analysis_requires_both_results_per_exact_window() {
+        let object = Uuid::new_v4();
+        let ids = [
+            transcript_id(object, 1, 30001, "a"),
+            transcript_id(object, 30001, 31001, "a"),
+        ]
+        .into();
+        let mut findings = std::collections::HashSet::from([finding_id(object, 1, 30001, "b")]);
+        let done = |findings: &std::collections::HashSet<Uuid>, key: &str, end| {
+            all_windows_confirmed(object, &[(1, end)], "a", key, &ids, findings).unwrap()
+        };
+        assert!(!done(&findings, "b", 31001));
+        findings.insert(finding_id(object, 30001, 31001, "b"));
+        assert!(done(&findings, "b", 31001));
+        assert!(!done(&findings, "c", 31001));
+        assert!(!done(&findings, "b", 31000));
     }
 
     #[test]
@@ -2930,16 +2958,6 @@ mod tests {
     fn persistent_ffmpeg_failure_is_retried_then_terminal_windows_are_skipped() {
         let root = std::env::temp_dir().join(format!("analysis-ffmpeg-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let config = Config {
-            api_base: "https://api.invalid".into(),
-            token: None,
-            session_id: Some(Uuid::from_u128(33)),
-            worker_mode: false,
-            worker_secret: None,
-            state_dir: root.clone(),
-            temp_dir: root.join("tmp"),
-        };
-        fs::create_dir_all(&config.temp_dir).unwrap();
         let media_item = item(1_000, 31_000);
         let session = Uuid::from_u128(34);
         let pipeline = extraction_pipeline_key("ffmpeg-test", "ffprobe-test");
@@ -2948,7 +2966,6 @@ mod tests {
 
         for expected in 1..=MAX_EXTRACTION_ATTEMPTS {
             let result = for_each_audio_window(
-                &config,
                 Path::new("unused-media"),
                 &media_item,
                 &ranges,
@@ -3008,7 +3025,6 @@ mod tests {
 
         let mut callbacks = 0;
         for_each_audio_window(
-            &config,
             Path::new("unused-media"),
             &media_item,
             &ranges,
@@ -3105,11 +3121,14 @@ mod tests {
         wav.extend_from_slice(&4u32.to_le_bytes());
         wav.extend_from_slice(&(-123i16).to_le_bytes());
         wav.extend_from_slice(&456i16.to_le_bytes());
-        assert_eq!(wav_to_mono_s16le_16khz(&wav).unwrap(), vec![-123, 456]);
+        assert_eq!(
+            wav_to_mono_s16le_16khz(&wav, true).unwrap(),
+            vec![-123, 456]
+        );
 
         let mut stereo = wav.clone();
         stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
-        assert!(wav_to_mono_s16le_16khz(&stereo).is_err());
+        assert!(wav_to_mono_s16le_16khz(&stereo, true).is_err());
     }
 
     #[test]

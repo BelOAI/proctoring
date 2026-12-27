@@ -1,7 +1,6 @@
 //! Bounded, in-process audio extraction through the dynamically linked libav API.
 use ffmpeg_next as av;
 use std::{
-    fs::File,
     io::Write,
     path::Path,
     time::{Duration, Instant},
@@ -36,14 +35,9 @@ pub fn has_audio(path: &Path) -> Result<bool, String> {
         .any(|stream| stream.parameters().medium() == av::media::Type::Audio))
 }
 
-/// Decode only the requested time interval and write mono 16 kHz PCM WAV.
+/// Decode only the requested time interval and return mono 16 kHz PCM WAV.
 /// Output storage is capped at 1 MB (the worker's existing Whisper limit).
-pub fn extract_window(
-    path: &Path,
-    output: &Path,
-    start_ms: i64,
-    duration_ms: i64,
-) -> Result<(), String> {
+pub fn extract_window(path: &Path, start_ms: i64, duration_ms: i64) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let input = av::format::input_with_interrupt(path, move || Instant::now() >= deadline)
         .map_err(|_| "libav_input_open_failed")?;
@@ -90,7 +84,9 @@ pub fn extract_window(
 
     let requested_start = start_ms as f64 / 1000.0;
     let requested_end = requested_start + duration_ms as f64 / 1000.0;
-    let mut pcm = Vec::with_capacity((duration_ms.max(0) as usize).saturating_mul(32));
+    const HEADER: usize = 44;
+    let mut wav = Vec::with_capacity(HEADER + (duration_ms.clamp(0, 30_000) as usize) * 32);
+    wav.resize(HEADER, 0);
     let mut decoded = av::frame::Audio::empty();
     let mut finished_window = false;
     for (packet_stream, packet) in input.packets() {
@@ -125,10 +121,10 @@ pub fn extract_window(
                 .min(frame_samples)
                 .max(keep_start.min(frame_samples))
                 * 2;
-            if pcm.len().saturating_add(hi.saturating_sub(lo)) > 1_000_000 {
+            if wav.len().saturating_add(hi.saturating_sub(lo)) > HEADER + 1_000_000 {
                 return Err("libav_output_limit_exceeded".into());
             }
-            pcm.extend_from_slice(&data[lo..hi]);
+            wav.extend_from_slice(&data[lo..hi]);
             if frame_end >= requested_end {
                 finished_window = true;
                 break;
@@ -138,12 +134,13 @@ pub fn extract_window(
             break;
         }
     }
-    if pcm.is_empty() {
+    if wav.len() == HEADER {
         return Err("libav_no_audio_samples".into());
     }
-    let mut file = File::create(output).map_err(|_| "libav_output_create_failed")?;
+    let len = (wav.len() - HEADER) as u32;
+    let mut file = &mut wav[..HEADER];
     file.write_all(b"RIFF")
-        .and_then(|_| file.write_all(&((36 + pcm.len()) as u32).to_le_bytes()))
+        .and_then(|_| file.write_all(&(36 + len).to_le_bytes()))
         .and_then(|_| file.write_all(b"WAVEfmt "))
         .and_then(|_| file.write_all(&16u32.to_le_bytes()))
         .and_then(|_| file.write_all(&1u16.to_le_bytes()))
@@ -153,11 +150,10 @@ pub fn extract_window(
         .and_then(|_| file.write_all(&2u16.to_le_bytes()))
         .and_then(|_| file.write_all(&16u16.to_le_bytes()))
         .and_then(|_| file.write_all(b"data"))
-        .and_then(|_| file.write_all(&(pcm.len() as u32).to_le_bytes()))
-        .and_then(|_| file.write_all(&pcm))
+        .and_then(|_| file.write_all(&len.to_le_bytes()))
         .map_err(|_| "libav_output_write_failed")?;
-    file.flush().map_err(|_| "libav_output_write_failed")?;
-    Ok(())
+    debug_assert!(file.is_empty());
+    Ok(wav)
 }
 
 #[cfg(test)]
@@ -169,15 +165,24 @@ mod fixture_tests {
             .join("../../crates/contracts/tests/fixtures/fmp4-audio.mp4");
         assert!(has_audio(&input).unwrap());
         for (offset, duration) in [(500, 300), (900, 300)] {
-            let out = std::env::temp_dir().join(format!("libav-check-{offset}.wav"));
-            extract_window(&input, &out, offset, duration).unwrap();
-            let bytes = std::fs::read(&out).unwrap();
+            let bytes = extract_window(&input, offset, duration).unwrap();
+            assert_eq!(
+                super::super::wav_to_mono_s16le_16khz(&bytes, true)
+                    .unwrap()
+                    .len()
+                    * 2,
+                bytes.len() - 44
+            );
+            assert!(
+                super::super::wav_to_mono_s16le_16khz(&bytes, false)
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(&bytes[..4], b"RIFF");
             assert!(bytes.len() > 44 && bytes.len() <= 1_000_044);
             if offset == 900 {
                 assert!(bytes.len() < 44 + duration as usize * 32);
             }
-            std::fs::remove_file(out).unwrap();
         }
     }
 }
