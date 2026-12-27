@@ -23,7 +23,7 @@ Use the chart, SDKs, and desktop source bundle from the same release when connec
 
 3. Compare the displayed SHA-256 with the entry for that file in `SHA256SUMS`. Install the package after the digests match.
 
-The macOS download is an Apple Silicon DMG. Intel macOS is a source-build target. See [release verification](verification.md) for tested environments.
+Choose the Intel or Apple Silicon DMG matching the Mac. For Windows and Linux portable clients, keep the complete extracted directory together. Organizers can [provision an installation](../record/repack.md) using the toolkit and matching universal input from this release. See [release verification](verification.md) for tested environments.
 
 ## Install the SDKs
 

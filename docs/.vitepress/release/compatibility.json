@@ -1,41 +1,41 @@
 {
-  "version": "0.1.4",
+  "version": "0.1.7",
   "qualification_scope": "virtualized-ci-only",
   "api": "/v1",
   "openapi": "openapi.yaml",
   "server": {
-    "version": "0.1.4",
+    "version": "0.1.7",
     "image": "ghcr.io/beloai/proctoring-server",
-    "digest": "sha256:879d6d56e43c5c86787447fd246f70ce2397a4f4393a5946d356b7c8d729682a"
+    "digest": "sha256:9c0794325d139167dabfc475cfeba1142f4e7c96b8238494f5d231a3e1dc2a80"
   },
   "platform_entitlements": {
-    "version": "0.1.4",
+    "version": "0.1.7",
     "image": "ghcr.io/beloai/proctoring-platform-entitlements",
-    "digest": "sha256:53778c226a4c48559a5c624e4dac5b64bd8cd6f8e0eebbd264cc007759acb1c4",
+    "digest": "sha256:58088b0ef68e0ee4b237264c0ad5a402280d77f1c7289080809114c7e57916b4",
     "role": "trusted Hydra consent entitlement preparation; requires the host eligibility and season-retention projector"
   },
   "analysis_worker": {
-    "version": "0.1.4",
+    "version": "0.1.7",
     "image": "ghcr.io/beloai/proctoring-analysis-worker",
-    "digest": "sha256:d5d08363014d8ec6695f515c30f7d8f9e83082b880fb434614c0be4e8b3cfc73",
+    "digest": "sha256:3a143a54ee19321c1e41b41406b992a7b19ecf88d98041f05edec71e3419e9a1",
     "queue": "PostgreSQL-backed system queue; tasks are enqueued on completed sessions"
   },
   "chart": {
-    "version": "0.1.4",
+    "version": "0.1.7",
     "oci": "oci://ghcr.io/beloai/charts/proctoring",
-    "digest": "sha256:3ac40ba57c433aa2d920a10a2d58e9535e65e2316a77447519e656d2fad9e7cd"
+    "digest": "sha256:cd58c97b103341e60c40a11081ac3a0c0b012fef2ec9d924efa1bd47589dc51f"
   },
   "sdks": {
-    "typescript": "@beloai/proctoring-sdk@0.1.4",
-    "python": "beloai-proctoring-sdk==0.1.4",
-    "react-review": "@beloai/proctoring-review@0.1.4"
+    "typescript": "@beloai/proctoring-sdk@0.1.7",
+    "python": "beloai-proctoring-sdk==0.1.7",
+    "react-review": "@beloai/proctoring-review@0.1.7"
   },
   "rust_libraries": {
     "status": "versioned-source-bundle",
-    "version": "0.1.4",
-    "artifact": "proctoring-rust-libraries-0.1.4.tar.gz",
-    "sha256": "1f487e99513ea83af16106e492c881fc6f8b26f60f21c327261f93b09598857a",
-    "source_commit": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "version": "0.1.7",
+    "artifact": "proctoring-rust-libraries-0.1.7.tar.gz",
+    "sha256": "7128929bf4e21c9bfe4a9ee8f2f52cca3972151ed79557f4a2dee576a70169c8",
+    "source_commit": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
     "packages": [
       "proctoring-contracts",
       "proctoring-client-core",
@@ -48,64 +48,231 @@
     "status": "unsigned-installers",
     "qualification_scope": "virtualized-ci-only",
     "packaged_client": true,
+    "repack": {
+      "schema_version": 1,
+      "schema": "installation.schema.json",
+      "tool": "repack.py",
+      "guide": "repack.md",
+      "configuration_required": true,
+      "inputs": [
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-linux-appimage-0.1.7.bin.gz",
+          "sha256": "2199ae032e08a65d03501f6cbcdac0486219e1852a9137e19338aff7119b3f91",
+          "base_executable": "17b004d623e93181619475e41ff7fd7e98c3a6ed286e41ba87a7643b85a89fce",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "0eb98c7f8bfa33134094e3e35bdcfb1e905449f02b2812090da661ecb28d846d"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "36d27abd5d85f023d2c8c73933dbee55bb6571b7dfe4a562d2586e9b6e9077c1"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-linux-deb-ubuntu-22.04-0.1.7.bin.gz",
+          "sha256": "2199ae032e08a65d03501f6cbcdac0486219e1852a9137e19338aff7119b3f91",
+          "base_executable": "17b004d623e93181619475e41ff7fd7e98c3a6ed286e41ba87a7643b85a89fce",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "0eb98c7f8bfa33134094e3e35bdcfb1e905449f02b2812090da661ecb28d846d"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "36d27abd5d85f023d2c8c73933dbee55bb6571b7dfe4a562d2586e9b6e9077c1"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-linux-deb-ubuntu-24.04-0.1.7.bin.gz",
+          "sha256": "733841f8789378d35f168bc92caddf3544db3913ac5689a3947546dcb24f2952",
+          "base_executable": "40c58d2da5af546d2649586a8854d2ab645dc6d86622025d3d44d7afd980dc70",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "7a80be640cf1b8a17a905006613afbca7e4d570a5141270490b8282ce4c5bdd2"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "d0ad0ad51ab45da74ba16a71a7b8a18ff19dda338018fea3429f18f2bb69c76e"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-linux-rpm-0.1.7.bin.gz",
+          "sha256": "2199ae032e08a65d03501f6cbcdac0486219e1852a9137e19338aff7119b3f91",
+          "base_executable": "17b004d623e93181619475e41ff7fd7e98c3a6ed286e41ba87a7643b85a89fce",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "0eb98c7f8bfa33134094e3e35bdcfb1e905449f02b2812090da661ecb28d846d"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "36d27abd5d85f023d2c8c73933dbee55bb6571b7dfe4a562d2586e9b6e9077c1"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-macos-dmg-arm64-0.1.7.bin.gz",
+          "sha256": "c6d76c0bcb11fec5fb5d7275bc00ae2d5c2d59cdfccf986551beb6b613692c06",
+          "base_executable": "b6942f0261f70aaccd986f8abef4ea1cfed289d20c91d823e6cd9194de89a4f4",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "468f4c58e27d5a6a66a40a390eef9687c770c48042c99ecde2ae547677d22676"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "72d215cb87c4c115a85f1b94e38b5d1b1e46cd0b7df12c270905dedd3cecc587"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-macos-dmg-x64-0.1.7.bin.gz",
+          "sha256": "dff5ea5276283065b6dd0cd8d80557f1245a07f4cda398a110744ba36aed41c7",
+          "base_executable": "7582675c7f53ab46f5b31cf95faf0afaca3b4fe9b9b52c8ad53faf1946bbfe32",
+          "native_probe": true,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "b1ee27dd29ba3bc8cde027aa21e57a167c1ef2f2d92950d7a88343c86997e692"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "387b2a9674fed33885eb8de37e1abfb3dc7dc1a715db9691416e8fcacd064e39"
+            }
+          ]
+        },
+        {
+          "version": "0.1.7",
+          "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+          "file": "repack-windows-nsis-x64-0.1.7.bin.gz",
+          "sha256": "dd740bed4a9c316cb70b293ae132ad95a1bb0344cfc95603ac07fdef8ca1b43c",
+          "base_executable": "757a086cc3e9d05e9d071ef37646f584692ac23216ec796d13117aba87d5a590",
+          "native_probe": false,
+          "variants": [
+            {
+              "configuration": "a49c49930eff522207b4ed687a821edcdc06432899c33ad2842813f8e6c8b66e",
+              "executable": "39d4b5453ca7e8c5ffbc5995df40b2f1f4f49fea050622d2faf1a0ad2df18dc4"
+            },
+            {
+              "configuration": "e1df968b28cf56930e756443b9a2f645021639bfb79ac896460b9e4a0f8a491e",
+              "executable": "048837ac4aab7d6434911e8ad603316497c47b4b59c65c5ebdc7846810a847be"
+            }
+          ]
+        }
+      ]
+    },
     "signed": false,
     "updater_feed_published": false,
     "installers": [
       {
         "artifact": "desktop-release-linux-appimage",
-        "file": "desktop-release-linux-appimage-0.1.4.AppImage",
-        "sha256": "b18d4a2853998a7fe4039301f6603eca1871c134fab9179a8150e1fd5f5af8e5",
+        "file": "desktop-release-linux-appimage-0.1.7.AppImage",
+        "sha256": "583efb7056f5b7a289e9606260680baafda812ac3cc9b6a0264711b3221f978e",
         "runner": "ubuntu-22.04",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "appimage"
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "appimage",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       },
       {
         "artifact": "desktop-release-linux-deb-ubuntu-22.04",
-        "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.4.deb",
-        "sha256": "5c8b98ffcf6b695511dc0abdc0b995317b52602b656d5bd4e110f2e525edb14d",
+        "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.7.deb",
+        "sha256": "0fabb4e18f94b90f00dc6af9322ef25bb527cf77a36d63fd4822b92e532a0825",
         "runner": "ubuntu-22.04",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "deb"
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "deb",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       },
       {
         "artifact": "desktop-release-linux-deb-ubuntu-24.04",
-        "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.4.deb",
-        "sha256": "1a767ab55476fd76c156d922294822c77605fe0ea3a9c0f166f373cd5d1ff098",
+        "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.7.deb",
+        "sha256": "7932ae3c355302d1dc7df12cf6aea68e24609ad6e4abc2035723b4cfbf417f63",
         "runner": "ubuntu-24.04",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "deb"
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "deb",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       },
       {
         "artifact": "desktop-release-linux-rpm",
-        "file": "desktop-release-linux-rpm-0.1.4.rpm",
-        "sha256": "a0ef4f386f5527f561c8c7d1d4f1e6591bbfb27a7bfb66d33501a29b69b6c7ae",
+        "file": "desktop-release-linux-rpm-0.1.7.rpm",
+        "sha256": "498d9cd874f46b6bbc5ebd32a88234f6e0b6e2196d68acd5ea2c9822296acb68",
         "runner": "ubuntu-22.04",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "rpm"
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "rpm",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       },
       {
         "artifact": "desktop-release-macos-dmg-arm64",
-        "file": "desktop-release-macos-dmg-arm64-0.1.4.dmg",
-        "sha256": "2964f6f1384b5476d22d466a2dccddef733f17310035ccd869a485028d28f75c",
+        "file": "desktop-release-macos-dmg-arm64-0.1.7.dmg",
+        "sha256": "47bc42adc89c79754631889a059287fa1f71ad7ae99e160decbabb3934ac09f3",
         "runner": "macos-15",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "dmg"
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "dmg",
+        "architecture": "arm64",
+        "version": "0.1.7"
+      },
+      {
+        "artifact": "desktop-release-macos-dmg-x64",
+        "file": "desktop-release-macos-dmg-x64-0.1.7.dmg",
+        "sha256": "ca04a22912befae53c503f5638a9c94eff3adba3f0b2ea8cbb2d03208d369b23",
+        "runner": "macos-15-intel",
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "dmg",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       },
       {
         "artifact": "desktop-release-windows-nsis-x64",
-        "file": "desktop-release-windows-nsis-x64-0.1.4.exe",
-        "sha256": "1d59a74bf81c15871773cba07aaecf7bd3c2c89d31fe86dd879c25184ff36be3",
-        "runner": "windows-latest",
-        "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-        "format": "nsis"
+        "file": "desktop-release-windows-nsis-x64-0.1.7.exe",
+        "sha256": "14866f454d3c16166b8f876af47dda13dd203f5f6ff612b17ad42dc2203e5027",
+        "runner": "ubuntu-24.04",
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "nsis",
+        "architecture": "x86_64",
+        "version": "0.1.7"
+      },
+      {
+        "artifact": "desktop-release-windows-portable-x64",
+        "file": "desktop-release-windows-portable-x64-0.1.7.zip",
+        "sha256": "33b6978bce1e7b133bce4581e662be522ae1a7ebcb65ffb2d58673f7345d2dfd",
+        "runner": "ubuntu-24.04",
+        "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+        "format": "zip",
+        "architecture": "x86_64",
+        "version": "0.1.7"
       }
     ],
-    "toolkit_artifact": "proctoring-desktop-toolkit-0.1.4.tar.gz",
-    "toolkit_sha256": "8c6255c87f3a1a5158577f8b90ccdcd28a6d4dc95384cbb377927bb8500ba2d0",
-    "toolkit_version": "0.1.4",
-    "source_commit": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
+    "toolkit_artifact": "proctoring-desktop-toolkit-0.1.7.tar.gz",
+    "toolkit_sha256": "e432cea2e885d6674536d86663ad62bb4385a7d178831840e2088a73918f534f",
+    "toolkit_version": "0.1.7",
+    "source_commit": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
     "verification": "Extracted bundle file hashes and provenance verified before release attachment.",
-    "reason": "Installers are built and cold-start checked; code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates."
+    "reason": "Linux packages are cold-start checked, Windows NSIS installers are exercised under Wine, and macOS DMGs are checked for integrity, architecture, version and identity. Code signing, notarization, updater feeds, physical-device qualification, and production parity remain separate gates."
   },
   "models": {
     "status": "not-published",

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 // published-release downloads. Keep the strict release check for explicit
 // release verification, while allowing ordinary source docs builds.
 process.env.ALLOW_UNRELEASED_API_CONTRACT ??= '1'
-const { compatibility, downloadUrl, installers, packages, prerelease, releaseUrl, tag } = await import('./release.mjs')
+const { compatibility, downloadUrl, installers, packages, portable, prerelease, releaseUrl, tag } = await import('./release.mjs')
 
 const generated = new URL('../public/generated/', import.meta.url)
 mkdirSync(generated, { recursive: true })
@@ -43,6 +43,7 @@ const table = [
     if (!target) throw new Error(`Missing installer platform label for ${artifact}`)
     return `| ${target} | [${file}](${downloadUrl(file)}) | \`${sha256}\` |`
   }),
+  `| Linux x64 (portable tar.gz) | [${portable.name}](${downloadUrl(portable.name)}) | \`${portable.sha256}\` |`,
 ]
 const asset = (file, label = file) => `[${label}](${downloadUrl(file)})`
 writeFileSync(new URL('./release.generated.md', import.meta.url), [
@@ -56,6 +57,7 @@ writeFileSync(new URL('./release.generated.md', import.meta.url), [
   `| Server image | \`${compatibility.server.image}@${compatibility.server.digest}\` |`,
   ...packages.map(({ name, file }) => `| ${name} | ${asset(file)} |`),
   `| Desktop source toolkit | ${asset(compatibility.desktop.toolkit_artifact)} |`,
+  `| Provisioning | ${asset('repack.md', 'Release guide')} · ${asset('installation.schema.json', 'Configuration schema')} · ${asset('CLIENT_BUILD.json', 'Linux portable manifest')} |`,
   `| Verification | ${asset('SHA256SUMS')} · ${asset('build-manifest.json', 'Build manifest')} · ${asset('compatibility.json', 'Compatibility manifest')} |`,
   '',
 ].join('\n'))

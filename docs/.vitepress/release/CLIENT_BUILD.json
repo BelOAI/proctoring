@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.7",
+  "platforms": [
+    "linux"
+  ],
+  "sourceProject": "BelOAI/proctoring",
+  "sourceTag": "v0.1.7",
+  "sourceCommit": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+  "sourceWorkflow": "https://github.com/BelOAI/proctoring/actions/runs/52002610622",
+  "files": [
+    {
+      "name": "beloai-proctoring-0.1.7-linux-x64.tar.gz",
+      "kind": "installer",
+      "platform": "linux",
+      "bytes": 128199875,
+      "sha256": "9bcd3aedfb4d7b2e3c75c6f56b0dfadf3f800918afa1411aa41842ef18289b50"
+    }
+  ]
+}

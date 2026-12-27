@@ -10,6 +10,8 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 export const compatibility = JSON.parse(read('compatibility.json'))
 export const installers = JSON.parse(read('desktop-installers.json'))
+const workstation = JSON.parse(read('CLIENT_BUILD.json'))
+export const portable = workstation.files[0]
 export const tag = `v${compatibility.version}`
 export const prerelease = compatibility.qualification_scope === 'virtualized-ci-only'
 export const releaseUrl = `https://github.com/${repo}/releases/tag/${tag}`
@@ -28,13 +30,26 @@ export const packages = [
 
 assert.match(tag, /^v\d+\.\d+\.\d+$/)
 assert.deepEqual(installers, compatibility.desktop.installers)
+assert.equal(workstation.sourceCommit, compatibility.desktop.source_commit)
+assert.equal(workstation.sourceTag, tag)
+assert.equal(workstation.version, compatibility.version)
+assert.equal(workstation.files.length, 1)
+assert.equal(portable.name, `beloai-proctoring-${compatibility.version}-linux-x64.tar.gz`)
+assert.equal(checksums[portable.name], portable.sha256)
+assert.equal(installers.length, 8)
+assert.equal(new Set(installers.map(i => i.artifact)).size, installers.length)
 for (const { file, sha256: expected, source_sha } of installers) {
   assert.equal(checksums[file], expected, file)
   assert.equal(source_sha, compatibility.desktop.source_commit, file)
 }
-for (const file of ['desktop-installers.json', 'compatibility.json']) {
+for (const file of ['desktop-installers.json', 'compatibility.json', 'CLIENT_BUILD.json']) {
   assert.equal(sha256(read(file)), checksums[file], file)
 }
+for (const input of compatibility.desktop.repack.inputs) {
+  assert.equal(input.source_sha, workstation.sourceCommit)
+  assert.equal(checksums[input.file], input.sha256)
+}
+for (const file of ['repack.md', 'installation.schema.json', 'repack.py']) assert.ok(checksums[file], file)
 for (const { file } of packages) assert.ok(checksums[file], file)
 assert.equal(checksums[compatibility.desktop.toolkit_artifact], compatibility.desktop.toolkit_sha256)
 const sourceOpenapiHash = sha256(readFileSync(new URL('../openapi.yaml', import.meta.url)))

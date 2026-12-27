@@ -1,50 +1,82 @@
 [
   {
     "artifact": "desktop-release-linux-appimage",
-    "file": "desktop-release-linux-appimage-0.1.4.AppImage",
-    "sha256": "b18d4a2853998a7fe4039301f6603eca1871c134fab9179a8150e1fd5f5af8e5",
+    "file": "desktop-release-linux-appimage-0.1.7.AppImage",
+    "sha256": "583efb7056f5b7a289e9606260680baafda812ac3cc9b6a0264711b3221f978e",
     "runner": "ubuntu-22.04",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "appimage"
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "appimage",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   },
   {
     "artifact": "desktop-release-linux-deb-ubuntu-22.04",
-    "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.4.deb",
-    "sha256": "5c8b98ffcf6b695511dc0abdc0b995317b52602b656d5bd4e110f2e525edb14d",
+    "file": "desktop-release-linux-deb-ubuntu-22.04-0.1.7.deb",
+    "sha256": "0fabb4e18f94b90f00dc6af9322ef25bb527cf77a36d63fd4822b92e532a0825",
     "runner": "ubuntu-22.04",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "deb"
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "deb",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   },
   {
     "artifact": "desktop-release-linux-deb-ubuntu-24.04",
-    "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.4.deb",
-    "sha256": "1a767ab55476fd76c156d922294822c77605fe0ea3a9c0f166f373cd5d1ff098",
+    "file": "desktop-release-linux-deb-ubuntu-24.04-0.1.7.deb",
+    "sha256": "7932ae3c355302d1dc7df12cf6aea68e24609ad6e4abc2035723b4cfbf417f63",
     "runner": "ubuntu-24.04",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "deb"
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "deb",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   },
   {
     "artifact": "desktop-release-linux-rpm",
-    "file": "desktop-release-linux-rpm-0.1.4.rpm",
-    "sha256": "a0ef4f386f5527f561c8c7d1d4f1e6591bbfb27a7bfb66d33501a29b69b6c7ae",
+    "file": "desktop-release-linux-rpm-0.1.7.rpm",
+    "sha256": "498d9cd874f46b6bbc5ebd32a88234f6e0b6e2196d68acd5ea2c9822296acb68",
     "runner": "ubuntu-22.04",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "rpm"
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "rpm",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   },
   {
     "artifact": "desktop-release-macos-dmg-arm64",
-    "file": "desktop-release-macos-dmg-arm64-0.1.4.dmg",
-    "sha256": "2964f6f1384b5476d22d466a2dccddef733f17310035ccd869a485028d28f75c",
+    "file": "desktop-release-macos-dmg-arm64-0.1.7.dmg",
+    "sha256": "47bc42adc89c79754631889a059287fa1f71ad7ae99e160decbabb3934ac09f3",
     "runner": "macos-15",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "dmg"
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "dmg",
+    "architecture": "arm64",
+    "version": "0.1.7"
+  },
+  {
+    "artifact": "desktop-release-macos-dmg-x64",
+    "file": "desktop-release-macos-dmg-x64-0.1.7.dmg",
+    "sha256": "ca04a22912befae53c503f5638a9c94eff3adba3f0b2ea8cbb2d03208d369b23",
+    "runner": "macos-15-intel",
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "dmg",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   },
   {
     "artifact": "desktop-release-windows-nsis-x64",
-    "file": "desktop-release-windows-nsis-x64-0.1.4.exe",
-    "sha256": "1d59a74bf81c15871773cba07aaecf7bd3c2c89d31fe86dd879c25184ff36be3",
-    "runner": "windows-latest",
-    "source_sha": "d9818f2b7b90ca51325f55aad3187598ea22c81f",
-    "format": "nsis"
+    "file": "desktop-release-windows-nsis-x64-0.1.7.exe",
+    "sha256": "14866f454d3c16166b8f876af47dda13dd203f5f6ff612b17ad42dc2203e5027",
+    "runner": "ubuntu-24.04",
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "nsis",
+    "architecture": "x86_64",
+    "version": "0.1.7"
+  },
+  {
+    "artifact": "desktop-release-windows-portable-x64",
+    "file": "desktop-release-windows-portable-x64-0.1.7.zip",
+    "sha256": "33b6978bce1e7b133bce4581e662be522ae1a7ebcb65ffb2d58673f7345d2dfd",
+    "runner": "ubuntu-24.04",
+    "source_sha": "08f371d3f77aab3d710dad1f9575e6afeaebd923",
+    "format": "zip",
+    "architecture": "x86_64",
+    "version": "0.1.7"
   }
 ]
