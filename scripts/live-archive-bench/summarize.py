@@ -36,7 +36,7 @@ def timings(root, errors):
 def incomplete(root):
     # A hosted runner can reach its deadline while the client is still
     # uploading. Preserve its measured subset, without treating it as a pass.
-    errors = Counter({"missing final report": 1})
+    errors = Counter({"incomplete qualification evidence": 1})
     counts = Counter()
     if (root / "checkpoints.jsonl").exists():
         counts.update(row["kind"] for row in records(root / "checkpoints.jsonl"))
@@ -54,8 +54,12 @@ def summarize(root):
     if not (root / "mixed-smoke.json").exists():
         return incomplete(root)
     report = load(root / "mixed-smoke.json")
-    if "completed_sessions" not in report:
-        return incomplete(root)
+    if "completed_sessions" not in report or not all(
+            (root / name).exists() for name in ("checkpoints.jsonl", "requests.jsonl", "queue.csv")):
+        partial = incomplete(root)
+        for name, count in Counter(report.get("failures", [])).items():
+            partial["errors"][name] = count
+        return partial
     errors = Counter(report.get("failures", []))
     n = report["requested_concurrent_sessions"]
     views = report["requested_concurrent_views"]

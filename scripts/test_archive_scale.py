@@ -27,6 +27,13 @@ class InterruptedRunTests(unittest.TestCase):
             self.assertEqual(summary.summarize(root)["status"], "fail")
             (root / "requests.jsonl").write_text(json.dumps(dict(
                 phase="archive receipt", elapsed_ms=300, unexpected_5xx=False)) + "\n")
+            (root / "mixed-smoke.json").write_text(json.dumps(
+                dict(completed_sessions=[], status="fail", failures=["TimeoutError"]*51)))
+            partial = summary.summarize(root)
+            self.assertEqual(partial["status"], "fail")
+            self.assertEqual(partial["receipts"], 0)
+            self.assertEqual(partial["errors"]["TimeoutError"], 51)
+            (root / "mixed-smoke.json").unlink()
             (root / "checkpoints.jsonl").write_text('{"kind":"verified_receipts","id":"receipt"}\n')
             (root / "queue.csv").write_text("epoch,valid,pending\n123,0,1\n")
             result = summary.summarize(root)

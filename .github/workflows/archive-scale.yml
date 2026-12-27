@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       provider_matrix:
-        description: Run only the RustFS worker matrix plus the paired OCR comparison
+        description: Use RustFS with analysis workers (disable to replay S3Mock)
         type: boolean
-        default: false
+        default: true
       compare_recovery:
-        description: Include paired Docker recovery runs with two analysis workers
+        description: Replay S3Mock plus two RustFS recovery runs (overrides provider_matrix)
         type: boolean
         default: false
 permissions:
@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(inputs.provider_matrix &&
+          ${{ fromJSON(inputs.provider_matrix && !inputs.compare_recovery &&
             '[{"workers":1,"mode":"off"},{"workers":2,"mode":"off"},{"workers":4,"mode":"off"},{"workers":4,"mode":"on"}]'
             || inputs.compare_recovery &&
             '[{"workers":1,"mode":"none"},{"workers":2,"mode":"none"},{"workers":4,"mode":"none"},{"workers":4,"mode":"off"},{"workers":4,"mode":"on"}]'

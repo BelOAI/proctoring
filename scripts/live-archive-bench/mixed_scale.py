@@ -133,6 +133,17 @@ async def run_archive_only(session, start, work):
     return await validate_media(path, reviewer, sid, 0, False, work)
 
 
+class LiveTimeout(TimeoutError):
+    """Only fixed stage names may enter the exported diagnostics."""
+
+
+async def live_step(stage, operation, seconds=15):
+    try:
+        return await asyncio.wait_for(operation, seconds)
+    except TimeoutError:
+        raise LiveTimeout(stage) from None
+
+
 async def run_session(session, barrier, start, archive_done, work):
     sid, credential, reviewer = session
     path = f"/v1/sessions/{sid}"
@@ -146,11 +157,13 @@ async def run_session(session, barrier, start, archive_done, work):
     frames = 0
     observers = []
     publishing = None
-    async def watch(track):
+    async def watch(room, track):
         nonlocal frames
         stream = rtc.VideoStream(track)
         try:
             async for event in stream:
+                if room is not vr:
+                    break
                 frames += 1
                 decoded.set()
         finally:
@@ -159,7 +172,7 @@ async def run_session(session, barrier, start, archive_done, work):
         @room.on("track_subscribed")
         def subscribed(track, publication, participant):
             if track.kind == rtc.TrackKind.KIND_VIDEO:
-                observers.append(asyncio.create_task(watch(track)))
+                observers.append(asyncio.create_task(watch(room, track)))
     bind_viewer(vr)
     async def publish(source):
         tick = 0
@@ -169,14 +182,14 @@ async def run_session(session, barrier, start, archive_done, work):
             tick += 18
             await asyncio.sleep(0.1)
     try:
-        await asyncio.wait_for(vr.connect(viewer["livekit_url"], viewer["token"]), 15)
-        await asyncio.wait_for(pr.connect(publisher["livekit_url"], publisher["token"]), 15)
+        await live_step("viewer connect", vr.connect(viewer["livekit_url"], viewer["token"]))
+        await live_step("publisher connect", pr.connect(publisher["livekit_url"], publisher["token"]))
         source = rtc.VideoSource(160,90)
         track = rtc.LocalVideoTrack.create_video_track("fixture-screen",source)
         await pr.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_SCREENSHARE))
         publishing = asyncio.create_task(publish(source))
-        await asyncio.wait_for(decoded.wait(), 15)
-        await asyncio.wait_for(barrier.wait(), 30)
+        await live_step("first decoded frame", decoded.wait())
+        await live_step("all viewers ready", barrier.wait(), 30)
         start.set()
         before = frames
         async def archive_live():
@@ -208,8 +221,8 @@ async def run_session(session, barrier, start, archive_done, work):
                         vr = rtc.Room()
                         decoded.clear()
                         bind_viewer(vr)
-                        await asyncio.wait_for(vr.connect(renewed["livekit_url"], renewed["token"]), 15)
-                        await asyncio.wait_for(decoded.wait(), 15)
+                        await live_step("viewer reconnect", vr.connect(renewed["livekit_url"], renewed["token"]))
+                        await live_step("frame after reconnect", decoded.wait())
                 reconnected.set()
             items = await uploads
         finally:
@@ -281,7 +294,7 @@ async def main():
         work = asyncio.Semaphore(16)
         async def archive():
             try:
-                await asyncio.wait_for(start.wait(), 90)
+                await live_step("archive start", start.wait(), 90)
                 return await asyncio.gather(
                     *(run_archive_only(session, start, work) for session in admissions[VIEWERS:]),
                     return_exceptions=True)
@@ -293,7 +306,7 @@ async def main():
             archive(), return_exceptions=True)
         results = (live if isinstance(live, list) else [live]) + (archived if isinstance(archived, list) else [archived])
     # Never export provider bodies, token-bearing URLs or exception text.
-    errors = [type(r).__name__ + (": " + str(r).split(": ", 1)[0]
+    errors = [f"LiveTimeout: {r}" if isinstance(r, LiveTimeout) else type(r).__name__ + (": " + str(r).split(": ", 1)[0]
               if isinstance(r, RuntimeError) and " returned HTTP " in str(r) else "")
               for r in results if isinstance(r, BaseException)]
     foreground_seconds = time.monotonic() - run_started

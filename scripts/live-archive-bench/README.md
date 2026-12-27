@@ -1,19 +1,22 @@
 # Docker fixture recording and live-view check
 
-Build `proctoring-ci/server:candidate` from the candidate revision using
-`services/server/Dockerfile`, then run from the repository root:
+Use the default manual workflow for the full Docker comparison. It runs
+5,000 recordings and 50 viewers with an isolated RustFS object store,
+PostgreSQL, Redis, LiveKit and two analysis workers. Each recording uploads
+two one-second batches from one display, camera and microphone. Admission
+concurrency is 20 and archive concurrency is 16. Live viewers reconnect and
+renew leases while the other recordings upload. This measures the Docker
+fixture only. It does not qualify sustained production throughput.
 
 ```sh
-bash scripts/live-archive-bench/run.sh 5000 50
+gh workflow run archive-scale.yml --ref main
 ```
 
-Arguments independently select recordings (1–5000) and live viewers (1–50,
-no greater than recordings). This uses the existing isolated PostgreSQL,
-S3Mock and LiveKit Compose fixture. It does not qualify production capacity:
-each recording uploads two fixture batches from one display, camera and mic.
-Admission concurrency is 20 and archive concurrency is 16. No synthetic
-control driver's safety bounds are changed. Live viewers reconnect and renew
-leases while the other recordings upload.
+For a short S3Mock smoke test build `proctoring-ci/server:candidate` from
+the candidate revision using `services/server/Dockerfile`. Run
+`bash scripts/live-archive-bench/run.sh 50 5` from the repository root.
+The local script accepts recordings (1–5000) and viewers (1–50, no greater
+than recordings). Existing control driver safety bounds are unchanged.
 
 Each verified receipt and accepted manifest is checkpointed independently of
 media validation. After foreground completion, validation gets a separate
@@ -35,25 +38,23 @@ configuration on its own Ubuntu VM with the same container limits. Each run
 uses a fresh Compose project. The exit handler removes only its own volumes
 and synthetic keys. Never point the workload at an external installation.
 
+The RustFS matrix compares one, two and four validators with two queue
+workers. The fourth run enables OCR with four validators. Every session
+has one simulated 500 ms screen analysis pause. A PostgreSQL deadlock fails
+reconciliation even if receipts match. For a comparison of OCR policies use
+the two runs with four validators.
+
+The historical S3Mock matrix remains available. Two three-job series reached
+the 120-minute timeout before finishing 30,000 uploads per job. Keep those
+results separate from RustFS. The second command includes the S3Mock matrix
+and adds the two RustFS policy runs with four validators.
+
 ```sh
+gh workflow run archive-scale.yml --ref main -f provider_matrix=false
 gh workflow run archive-scale.yml --ref main -f compare_recovery=true
 ```
 
-For a separate one, two and four validator matrix on RustFS with the same
-two analysis workers throughout, use the following command. The fourth run
-turns OCR on with four validators. A PostgreSQL deadlock fails reconciliation,
-even if all receipts eventually match.
-
-```sh
-gh workflow run archive-scale.yml --ref main -f provider_matrix=true
-```
-
-The default matrix runs one, two and four validators. The optional comparison
-adds two runs with a disposable RustFS object store, four validators,
-two queue workers and one simulated
-500 ms screen analysis pause in every session. The organizer policy permits
-server OCR in only one run. Compare these two runs to one another. Comparisons to the first three runs
-also change storage providers. Both workers share the test storage network
+On RustFS both workers share the test storage network
 namespace with the server so the worker can use HTTP on loopback. This does
 not change transport checks for production. The worker image includes English
 Tesseract. Unconfigured speech models still report unavailable. Neither lane
@@ -68,11 +69,9 @@ docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
 docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
   -t proctoring-ci/analysis-worker:candidate -f services/analysis-worker/Dockerfile .
 for workers in 1 2 4; do
-  MEDIA_VALIDATION_WORKERS="$workers" bash scripts/live-archive-bench/run.sh 5000 50
+  MEDIA_VALIDATION_WORKERS="$workers" BENCH_ANALYSIS=off bash scripts/live-archive-bench/run.sh 5000 50
 done
-for mode in off on; do
-  MEDIA_VALIDATION_WORKERS=4 BENCH_ANALYSIS="$mode" bash scripts/live-archive-bench/run.sh 5000 50
-done
+MEDIA_VALIDATION_WORKERS=4 BENCH_ANALYSIS=on bash scripts/live-archive-bench/run.sh 5000 50
 ```
 
 Inspect raw reports independently with the following commands. Use a new output
