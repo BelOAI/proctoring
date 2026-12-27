@@ -110,6 +110,9 @@ impl Installation {
             hash.update(part);
             hash.update([0]);
         }
+        if machine_mode() {
+            hash.update(b"managed-recorder-v1");
+        }
         hex::encode(hash.finalize())
     }
 }
@@ -145,10 +148,26 @@ fn loaded() -> &'static Result<Option<(Installation, String)>, ()> {
 pub fn get() -> Option<&'static Installation> {
     loaded().as_ref().ok()?.as_ref().map(|v| &v.0)
 }
+pub fn machine_mode() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("PROCTORING_MACHINE_MODE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub fn startup() {
     if loaded().is_err() {
         eprintln!("Invalid installation configuration");
         std::process::exit(78)
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--machine-profile")) {
+        let Some(config) = get().filter(|config| config.managed_linux) else {
+            std::process::exit(78)
+        };
+        println!(
+            "{}",
+            serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"installation_id":config.installation_id,"api_base":config.api_base})
+        );
+        std::process::exit(0);
     }
     if let Some(expected) = std::env::args_os()
         .nth(1)

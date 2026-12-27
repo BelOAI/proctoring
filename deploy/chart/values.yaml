@@ -110,6 +110,11 @@ mediaValidation:
   ffprobePath: ffprobe
   tmpdir: /tmp/proctoring-media-validation
   scratchSizeLimit: 20Gi
+machineOidc:
+  enabled: false
+  issuer: ""
+  audience: ""
+  jwksUrl: ""
 oidc:
   issuer: ""
   audience: ""

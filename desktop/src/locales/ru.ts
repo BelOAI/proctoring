@@ -12,6 +12,8 @@ export const ru = {
   workspace: "Рабочая область",
   captureAndSharing: "Состояние записи и трансляции",
   idle: "Ожидание",
+  managedWorkstation: "Управляемое рабочее место",
+  managedWaiting: "Организатор запускает запись удалённо. Состояние записи и трансляции отображается в верхней панели.",
   recordingOff: "Запись выключена",
   checkingRecorder: "Проверка записи",
   recording: "Идёт запись",

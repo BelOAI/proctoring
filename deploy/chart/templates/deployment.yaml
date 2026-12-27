@@ -65,6 +65,11 @@ spec:
           env:
             - { name: PORT, value: {{ .Values.service.port | quote }} }
             - { name: SKIP_MIGRATIONS, value: "true" }
+            {{- if .Values.machineOidc.enabled }}
+            - { name: MACHINE_OIDC_ISSUER, value: {{ required "Set machineOidc.issuer" .Values.machineOidc.issuer | quote }} }
+            - { name: MACHINE_OIDC_AUDIENCE, value: {{ required "Set machineOidc.audience" .Values.machineOidc.audience | quote }} }
+            - { name: MACHINE_OIDC_JWKS_URL, value: {{ required "Set machineOidc.jwksUrl" .Values.machineOidc.jwksUrl | quote }} }
+            {{- end }}
             - { name: OIDC_ISSUER, value: {{ .Values.oidc.issuer | quote }} }
             - { name: OIDC_AUDIENCE, value: {{ .Values.oidc.audience | quote }} }
             - { name: OIDC_JWKS_URL, value: {{ .Values.oidc.jwksUrl | quote }} }

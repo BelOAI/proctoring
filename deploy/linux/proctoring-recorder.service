@@ -1,0 +1,15 @@
+[Unit]
+Description=Visible Proctoring recorder for the managed graphical session
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Environment=PROCTORING_MACHINE_MODE=1
+ExecStart=/usr/bin/proctoring-desktop
+Restart=on-failure
+RestartSec=5
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target

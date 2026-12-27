@@ -76,3 +76,7 @@ If build-manifest.json lists `managed_transfer`, download the matching `proctori
 Follow the service archive's README.md on the managed workstation. Set PROCTORING_API_BASE to the exact provisioned api_base. The quota defaults to 20 GiB. Restrict the proctoring-upload group to trusted workstation users. Enable the service before provisioning with `managed_linux` set to true. The state directory pins one API on first start. A different installation requires its own queue. The desktop packages do not activate a system service by default.
 
 The service accepts only finalized media bytes and an upload capability. It retries acknowledged transfers independently. The desktop retains its copy pending a verified receipt. Events, participant confirmation and final manifest remain desktop operations. Never wipe the participant profile until reconciliation. Test outage, logout, reboot, quota exhaustion and account turnover before rolling out.
+
+### Optional managed recording
+
+Use the matching Linux service archive on registered hosts. Its README documents the machine authorization file, separate issuer, pre-login diagnostics and SSH commands. Install the visible user recorder and the control socket separately. Keep machine credentials out of repack inputs and public images. See the [managed recording guide](https://github.com/BelOAI/proctoring/blob/main/deploy/linux/README.md#managed-recording-over-ssh).

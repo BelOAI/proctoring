@@ -1180,6 +1180,8 @@ export interface operations {
             header?: {
                 /** @description Required for participant clients admitting to sessions with mandatory live viewing. */
                 "X-Proctoring-Live-Policy"?: "1";
+                /** @description Use the separate machine issuer for admission (1) or a read-only pre-login check (check). */
+                "X-Proctoring-Machine"?: "1" | "check";
             };
             path?: never;
             cookie?: never;
@@ -1232,6 +1234,13 @@ export interface operations {
                         process_risk_policy: components["schemas"]["ProcessRiskPolicy"] | null;
                     };
                 };
+            };
+            /** @description Machine preflight passed without creating a session */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Invalid host access token */
             401: {

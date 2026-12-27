@@ -16,6 +16,10 @@ paths:
           name: X-Proctoring-Live-Policy
           schema: { type: string, enum: ['1'] }
           description: Required for participant clients admitting to sessions with mandatory live viewing.
+        - in: header
+          name: X-Proctoring-Machine
+          schema: { type: string, enum: ['1', 'check'] }
+          description: Use the separate machine issuer for admission (1) or a read-only pre-login check (check).
       requestBody:
         required: true
         content:
@@ -28,6 +32,8 @@ paths:
                 entitlement_id: { type: string, minLength: 1, maxLength: 128 }
                 idempotency_key: { type: string, format: uuid, description: Stable across retries of one admission command }
       responses:
+        '204':
+          description: Machine preflight passed without creating a session
         '426':
           description: The client must support mandatory live viewing to open this session.
           content:

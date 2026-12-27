@@ -9,6 +9,7 @@ export type CaptureAvailability = {
 };
 
 export type DesktopStatus = {
+  machineMode?: boolean;
   version: string;
   updateChannel: string;
   capture: CaptureAvailability;

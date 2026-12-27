@@ -55,3 +55,7 @@ For the field rules and deadline constraints, see [claims and scopes](../referen
 
 Use the [pinned SDK downloads](../reference/downloads.md#install-the-sdks) to
 install the TypeScript, React, or Python package for the documented release.
+
+## Managed Linux workstations
+
+For a registered machine, enable a separate trusted device issuer. The external registration script writes a private `/etc/proctoring/machine.json` file. Only the system broker reads the confidential client secret. The machine uses a signed `machine` grant without browser sign-in. See the [machine file, provider settings, boot check and SSH commands](https://github.com/BelOAI/proctoring/blob/main/deploy/linux/README.md#managed-recording-over-ssh). The systemd archive includes the guide and sample file.

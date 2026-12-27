@@ -1629,10 +1629,15 @@ pub fn linux_audio_devices() -> Result<Vec<AudioDeviceStatus>, String> {
 /// remote. IDs are local node names used for a fresh lookup when recording.
 #[command]
 pub async fn linux_camera_devices() -> Result<Vec<CameraDeviceStatus>, String> {
-    let mut portal = tokio::time::timeout(PORTAL_DEADLINE, PortalCameraSession::request_access())
-        .await
-        .map_err(|_| "The desktop camera consent request timed out.".to_owned())?
-        .map_err(|error| error.to_string())?;
+    let mut portal =
+        match tokio::time::timeout(PORTAL_DEADLINE, PortalCameraSession::request_access())
+            .await
+            .map_err(|_| "The desktop camera consent request timed out.".to_owned())?
+        {
+            Ok(portal) => portal,
+            Err(proctoring_linux_capture::CaptureError::SourceUnavailable(_)) => return Ok(vec![]),
+            Err(error) => return Err(error.to_string()),
+        };
     let remote = portal
         .take_pipewire_remote()
         .map_err(|error| error.to_string())?;
@@ -1675,6 +1680,34 @@ fn x11_display_status(display: X11Display) -> X11DisplayStatus {
 /// selected by the UI and are never inferred from labels.
 #[command]
 pub async fn linux_start_recording(
+    app: AppHandle,
+    capture_state: State<'_, LinuxCaptureState>,
+    desktop: State<'_, DesktopState>,
+    session_id: String,
+    audio_sources: Vec<AudioSelection>,
+    camera_device_id: Option<String>,
+    camera_device_ids: Option<Vec<String>>,
+    reviewer_live: Option<bool>,
+    expected_policy: Option<crate::live_policy::RecordingPolicy>,
+) -> Result<LinuxCaptureStatus, ParticipantError> {
+    if crate::installation::machine_mode() {
+        return Err("Start managed recording through the local control service.".into());
+    }
+    start_durable(
+        app,
+        capture_state,
+        desktop,
+        session_id,
+        audio_sources,
+        camera_device_id,
+        camera_device_ids,
+        reviewer_live,
+        expected_policy,
+    )
+    .await
+}
+
+pub(crate) async fn start_durable(
     app: AppHandle,
     capture_state: State<'_, LinuxCaptureState>,
     desktop: State<'_, DesktopState>,
@@ -1901,6 +1934,15 @@ pub async fn linux_start_recording(
                     None => "Could not verify that the desktop granted all displays. Check system screen recording permissions and try again.".into(),
                 },
             ));
+        }
+    }
+    if crate::installation::machine_mode() {
+        if let LinuxDisplaySession::Wayland(display) = &session.display {
+            if let Some(token) = display.restore_token() {
+                if crate::auth::write_keyring_entry("managed-screen-grant", token).is_err() {
+                    tracing::warn!("Could not store renewed screen permission");
+                }
+            }
         }
     }
     let cameras = camera_ids
@@ -3235,6 +3277,9 @@ fn mark_recording_worker_failed(
 pub async fn linux_begin_raw_capture(
     state: State<'_, LinuxCaptureState>,
 ) -> Result<LinuxCaptureStatus, String> {
+    if crate::installation::machine_mode() {
+        return Err("Raw capture is disabled on managed workstations.".into());
+    }
     {
         let mut lifecycle = state
             .0
@@ -3311,15 +3356,27 @@ async fn start_display_capture(timeline_offset_ns: u64) -> Result<LinuxCaptureSe
         });
     }
 
-    let display = tokio::time::timeout(PORTAL_DEADLINE, PortalDisplaySession::request_monitors())
-        .await
-        .map_err(|_| "The desktop ScreenCast consent request timed out.".to_owned())?
-        .map_err(|error| match error {
-            proctoring_linux_capture::CaptureError::PermissionDenied => {
-                "The participant denied or cancelled desktop capture consent.".into()
+    let display = tokio::time::timeout(PORTAL_DEADLINE, async {
+        if crate::installation::machine_mode() {
+            let saved = crate::auth::read_keyring_entry("managed-screen-grant")
+                .ok()
+                .flatten();
+            if saved.is_some() {
+                let _ = crate::auth::delete_keyring_entry("managed-screen-grant");
             }
-            error => error.to_string(),
-        })?;
+            PortalDisplaySession::managed_monitors(saved.as_deref()).await
+        } else {
+            PortalDisplaySession::request_monitors().await
+        }
+    })
+    .await
+    .map_err(|_| "The desktop ScreenCast consent request timed out.".to_owned())?
+    .map_err(|error| match error {
+        proctoring_linux_capture::CaptureError::PermissionDenied => {
+            "The participant denied or cancelled desktop capture consent.".into()
+        }
+        error => error.to_string(),
+    })?;
     let clock = SessionClock::start_at(timeline_offset_ns);
     let worker_clock = clock.clone();
     let (display, video) = tauri::async_runtime::spawn_blocking(move || {

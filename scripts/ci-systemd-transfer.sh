@@ -60,3 +60,39 @@ sudo systemctl restart "$unit"
 ready
 [[ $(sudo stat -c '%d:%i' "$state/transfers.sqlite3") == "$before" ]]
 echo "Managed queue persisted across a systemd restart with restricted socket access"
+
+# Boot diagnostics must work before any GUI login and must not grant control
+# to the group allowed to hand off evidence.
+sudo groupadd --system proctoring-control
+sudo install -m 0755 "$work/proctoringctl.py" /usr/local/bin/proctoringctl
+sudo install -m 0644 "$work/proctoring-control.socket" "$work/proctoring-control@.service" /etc/systemd/system/
+sudo systemctl daemon-reload
+trap 'sudo systemctl stop proctoring-control.socket "$unit" || true' EXIT
+sudo systemctl start proctoring-control.socket
+sudo python3 - "$work" <<'PY'
+import importlib.util, json, pathlib, subprocess, sys, uuid
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("broker", root / "proctoringctl.py")
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+version = json.loads((root / "transfer-build.json").read_text())["version"]
+api = next(line.split("=",1)[1] for line in (root / "transfer.env.example").read_text().splitlines()
+           if line.startswith("PROCTORING_API_BASE="))
+cli.transfer(api, version)
+try:
+    cli.transfer("https://other.example/v1", version)
+except cli.Failure:
+    pass
+else:
+    raise RuntimeError("transfer accepted another installation")
+def rejected(group, args, error):
+    result = subprocess.run(["runuser", "-u", "nobody", "-g", group, "--",
+                             "/usr/local/bin/proctoringctl", *args], capture_output=True, timeout=15)
+    data = json.loads(result.stdout)
+    assert result.returncode == 1 and data["ok"] is False and data["error"] == error, data
+    return data
+rejected("proctoring-upload", ["status"], "forbidden")
+data = rejected("proctoring-control", ["check"], "missing_config")
+assert data["boot_id"] == pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+rejected("proctoring-control", ["start", str(uuid.uuid4())], "not_ready")
+PY

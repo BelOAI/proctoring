@@ -91,7 +91,7 @@ async function openApp(t, options = {}) {
     function result(command, args) {
       switch (command) {
         case "desktop_status":
-          return { version: "0.1.0", updateChannel: "stable", capture: { platform, state: "available" },
+          return { machineMode: options.machineMode, version: "0.1.0", updateChannel: "stable", capture: { platform, state: "available" },
             authorization: state.authorization, integration: { state: "configured", blockers: [] },
             queuedEvents: 0, pendingEvidenceUploads: session.pendingSegments, confirmedEvidenceUploads: session.confirmedSegments };
         case "local_sessions":
@@ -1215,4 +1215,21 @@ test("all desktop platforms apply organizer device minima without relaxing displ
     return failures;
   });
   assert.deepEqual(results, []);
+});
+
+test("managed workstations show remote recording and local stop without a login", async t => {
+  const page = await openApp(t, { platform: "linux", machineMode: true, signedOut: true,
+    initialHeading: "Managed workstation" });
+  assert.equal(await button(page, "Sign in").count(), 0);
+  assert.equal(await button(page, "Start recording").count(), 0);
+  await page.evaluate(() => {
+    const state = window.testDesktop;
+    state.sessions = [state.session];
+    state.authorization = { state: "admitted", sessionId: state.session.id };
+    state.recorder = { state: "recording", sessionId: state.session.id, recordingId: "remote-1" };
+  });
+  await button(page, "Stop recording").waitFor();
+  assert.equal((await calls(page, "begin_authorization")).length, 0);
+  assert.equal((await calls(page, "linux_camera_devices")).length, 0);
+  assert.equal((await calls(page, "linux_start_recording")).length, 0);
 });

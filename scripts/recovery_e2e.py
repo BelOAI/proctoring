@@ -241,6 +241,8 @@ def environment(stack, tmp, profile=False):
 
 def run(stack, tmp):
     keys, fixture, issuer, api, container, original_store, rustfs, env = environment(stack, tmp)
+    env.update(MACHINE_OIDC_ISSUER=issuer+"/machines", MACHINE_OIDC_AUDIENCE="recorders",
+               MACHINE_OIDC_JWKS_URL=issuer+"/jwks")
     secret = env["ANALYSIS_WORKER_SECRET"]
 
     def sql(statement):
@@ -591,6 +593,29 @@ def run(stack, tmp):
         for item in page["items"]:
             assert request(item["url"], "GET")[0] == 404
         print("PASS second Docker RustFS, original retention deadline, revocation and purge on restart")
+    # Use a second issuer with the SAME test signing key to catch trust mix-ups.
+    def machine_request(kind="machine", audience="recorders", authority=issuer+"/machines", mode="1"):
+        grant = dict(policy, kind=kind)
+        jwt = synthetic.jwt_for_session(keys["private_key"], "test", authority, audience,
+                                        "desk-17", grant, now+3600)
+        return request(api+"/v1/sessions/admit", "POST", jwt, admission,
+                       headers={"X-Proctoring-Machine": mode})[:2]
+
+    count_before = sql("SELECT count(*) FROM sessions")
+    assert machine_request(mode="check") == (204, b"")
+    assert sql("SELECT count(*) FROM sessions") == count_before
+    assert machine_request("participant")[0] == 403
+    assert machine_request(audience="fixture")[0] == 401
+    assert machine_request(authority=issuer)[0] == 401
+    call("/v1/sessions/admit", sign(dict(policy, kind="machine")), admission, (403,))
+    status, data = machine_request()
+    assert status == 201, status
+    machine = json.loads(data)
+    assert machine["session_id"] != session
+    assert json.loads(machine_request()[1])["session_id"] == machine["session_id"]
+    assert call("/v1/sessions/"+machine["session_id"]+"/capabilities",
+                machine["credential"])["session_id"] == machine["session_id"]
+    print("PASS isolated machine admission, replay, role, issuer, audience and scoped credential")
     print("PASS partial HLS, byte ranges, scoped browser access, preflight, revocation")
     print("PASS 3 verified objects, 1 scoped recovery, 2 attempts, original gaps retained")
     print("PASS Docker RustFS signed uploads and downloads" if original_store != issuer

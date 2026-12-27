@@ -1,0 +1,13 @@
+[Unit]
+Description=Local controls for managed Proctoring workstations
+
+[Socket]
+ListenStream=/run/proctoring-control.sock
+SocketMode=0660
+SocketGroup=proctoring-control
+Accept=yes
+MaxConnections=8
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

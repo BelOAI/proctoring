@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "desktop_user": "contest",
+  "api_base": "https://api.example.org/v1",
+  "issuer": "https://devices.example.org",
+  "client_id": "lab-a-017",
+  "client_secret": "EXAMPLE-ONLY",
+  "audience": "recorders",
+  "entitlement_id": "round-1"
+}

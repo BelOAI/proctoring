@@ -30,6 +30,8 @@ mod linux_fmp4;
 #[cfg(target_os = "linux")]
 mod linux_live_publisher;
 #[cfg(target_os = "linux")]
+mod linux_machine;
+#[cfg(target_os = "linux")]
 mod linux_ocr;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod live_policy;
@@ -121,6 +123,7 @@ pub(crate) struct DesktopState {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopStatus {
+    machine_mode: bool,
     version: &'static str,
     update_channel: &'static str,
     capture: capture::CaptureAvailability,
@@ -212,6 +215,7 @@ fn desktop_status(
     let (pending_evidence_uploads, confirmed_evidence_uploads) =
         journal.upload_totals().map_err(|e| e.to_string())?;
     Ok(DesktopStatus {
+        machine_mode: installation::machine_mode(),
         version: env!("CARGO_PKG_VERSION"),
         update_channel: if portable::enabled() {
             "portable"
@@ -432,7 +436,7 @@ async fn cleanup_session_files(
 }
 
 fn process_deep_link(app: &tauri::AppHandle, value: &url::Url) {
-    if value.scheme() == "proctoring" {
+    if !installation::machine_mode() && value.scheme() == "proctoring" {
         auth::handle_deep_link(app.clone(), value.as_str().to_owned());
     }
 }
@@ -505,6 +509,11 @@ pub fn run() {
         app.manage(linux_capture::LinuxCaptureState::default());
         #[cfg(target_os = "linux")]
         app.manage(linux_live_publisher::LinuxLivePublisherState::default());
+        #[cfg(target_os = "linux")]
+        if installation::machine_mode() {
+            linux_machine::listen(app.handle().clone())?;
+            return Ok(());
+        }
         #[cfg(any(target_os = "linux", all(debug_assertions, target_os = "windows")))]
         if !portable::enabled() {
             app.deep_link().register_all()?;

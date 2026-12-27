@@ -24,6 +24,7 @@ pub struct PortalDisplaySession {
     _session: ashpd::desktop::Session<Screencast>,
     remote: Option<OwnedFd>,
     streams: Vec<PortalStream>,
+    restore_token: Option<String>,
 }
 
 /// Permission-scoped camera portal session. The returned FD is restricted to
@@ -74,6 +75,20 @@ impl PortalDisplaySession {
     /// available displays; the caller must verify the selected set against the
     /// session's capture policy before recording.
     pub async fn request_monitors() -> Result<Self, CaptureError> {
+        Self::select_monitors(false, None).await
+    }
+
+    /// Ask the portal to renew its own previous grant. The compositor remains
+    /// free to prompt again, return no token, or refuse permission.
+    pub async fn managed_monitors(token: Option<&str>) -> Result<Self, CaptureError> {
+        Self::select_monitors(true, token).await
+    }
+
+    pub fn restore_token(&self) -> Option<&str> {
+        self.restore_token.as_deref()
+    }
+
+    async fn select_monitors(managed: bool, token: Option<&str>) -> Result<Self, CaptureError> {
         let portal = Screencast::new()
             .await
             .map_err(|error| map_portal_error(error.to_string()))?;
@@ -88,7 +103,12 @@ impl PortalDisplaySession {
                     .set_cursor_mode(CursorMode::METADATA)
                     .set_sources(SourceType::MONITOR)
                     .set_multiple(true)
-                    .set_persist_mode(PersistMode::DoNot),
+                    .set_restore_token(token)
+                    .set_persist_mode(if managed {
+                        PersistMode::ExplicitlyRevoked
+                    } else {
+                        PersistMode::DoNot
+                    }),
             )
             .await
             .map_err(|error| map_portal_error(error.to_string()))?;
@@ -124,6 +144,7 @@ impl PortalDisplaySession {
             _portal: portal,
             _session: session,
             remote: Some(remote),
+            restore_token: streams.restore_token().map(str::to_owned),
             streams: stream_descriptors,
         })
     }

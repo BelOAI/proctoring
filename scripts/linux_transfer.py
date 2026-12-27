@@ -13,7 +13,9 @@ VERSION = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text())["
 ARCHIVE = f"proctoring-transfer-{VERSION}-linux-x64.tar.gz"
 DAEMON = "proctoring-transferd"
 MANIFEST = "transfer-build.json"
-STATIC = ("proctoring-transfer.service", "transfer.env.example", "README.md")
+STATIC = ("proctoring-transfer.service", "transfer.env.example", "README.md",
+          "proctoringctl.py", "proctoring-control.socket", "proctoring-control@.service",
+          "proctoring-recorder.service", "proctoring-preflight.service", "machine.example.json")
 
 
 def metadata(files, sha):
@@ -38,7 +40,7 @@ def build(directory, sha, executable):
     with tarfile.open(directory / ARCHIVE, "x:gz") as output:
         for name, data in files.items():
             entry = tarfile.TarInfo(name)
-            entry.mode = 0o755 if name == DAEMON else 0o644
+            entry.mode = 0o755 if name in (DAEMON, "proctoringctl.py") else 0o644
             entry.size = len(data)
             output.addfile(entry, io.BytesIO(data))
 
@@ -49,7 +51,7 @@ def verify(directory, sha):
             raise ValueError("unexpected managed service archive contents")
         files = {}
         for entry in archive:
-            mode = 0o755 if entry.name == DAEMON else 0o644
+            mode = 0o755 if entry.name in (DAEMON, "proctoringctl.py") else 0o644
             if not entry.isfile() or entry.mode != mode or entry.size > 128 * 1024 * 1024:
                 raise ValueError("unexpected managed service file")
             with archive.extractfile(entry) as stream:

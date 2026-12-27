@@ -31,6 +31,19 @@ struct Offer {
     token: String,
     registration: EvidenceRegistration,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    check: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Handoff {
+    Probe(Probe),
+    Upload(Offer),
+}
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 fn frame(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
@@ -135,6 +148,14 @@ fn open(root: &Path) -> Result<Connection, Error> {
     Ok(db)
 }
 
+fn backlog(db: &Connection) -> rusqlite::Result<(u64, u64)> {
+    db.query_row(
+        "SELECT coalesce(sum(size),0),count(*) FROM transfers WHERE receipt IS NULL",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 fn accept(
     stream: &mut UnixStream,
     root: &Path,
@@ -144,7 +165,22 @@ fn accept(
 ) -> Result<(), Error> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let offer: Offer = receive(stream)?;
+    let offer = match receive(stream)? {
+        Handoff::Upload(offer) => offer,
+        Handoff::Probe(probe) => {
+            if probe.check != api {
+                return Err("wrong destination".into());
+            }
+            let (used, count) = backlog(db)?;
+            if used >= quota || count >= 100_000 {
+                return Err("queue full".into());
+            }
+            return Ok(frame(
+                stream,
+                &serde_json::json!({"version":env!("CARGO_PKG_VERSION")}),
+            )?);
+        }
+    };
     let reg = &offer.registration;
     if offer.api_base != api
         || offer.version != 1
@@ -203,11 +239,7 @@ fn accept(
         }
         return Ok(());
     }
-    let (used, count): (u64, u64) = db.query_row(
-        "SELECT coalesce(sum(size),0),count(*) FROM transfers WHERE receipt IS NULL",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (used, count) = backlog(db)?;
     if used.saturating_add(reg.size_bytes) > quota || count >= 100_000 {
         return Err("queue capacity exceeded".into());
     }

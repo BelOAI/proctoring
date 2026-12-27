@@ -329,7 +329,9 @@ pub fn start_background_sync(app: AppHandle) {
     };
     let admission_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        resume_pending_admission(&admission_app).await;
+        if !crate::installation::machine_mode() {
+            resume_pending_admission(&admission_app).await;
+        }
         restore_local_admission(
             &admission_app.state::<DesktopState>(),
             &admission_app.state::<AuthorizationState>(),
@@ -1166,6 +1168,9 @@ fn begin_browser_flow(
     app: &AppHandle,
     requested_entitlement: Option<String>,
 ) -> Result<AuthorizationStatus, String> {
+    if crate::installation::machine_mode() {
+        return Err("This workstation uses machine credentials.".into());
+    }
     let auth = app.state::<AuthorizationState>();
     let (attempt, initial) = {
         let mut flow = auth
@@ -1593,7 +1598,34 @@ async fn admit_with_token(
     pending: PendingAuthorization,
     access_token: &str,
 ) -> Result<(Uuid, bool), AuthorizationFailure> {
-    let mut admission = request_admission(&pending, access_token).await?;
+    let admission = request_admission(&pending, access_token).await?;
+    let (session_id, warning) = persist_admission(app, admission)?;
+    Ok((
+        session_id,
+        warning || delete_keyring_entry(PENDING_FLOW_USER).is_err(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn admit_machine(app: &AppHandle, admission: AdmissionResponse) -> Result<Uuid, String> {
+    if !crate::installation::machine_mode() || admission.recording_deadline <= unix_time()? {
+        return Err("Machine recording unavailable.".into());
+    }
+    let (session, _) = persist_admission(app, admission)?;
+    set_status(
+        app,
+        "admitted",
+        "Machine authorized.",
+        Some(session.to_string()),
+        None,
+    );
+    Ok(session)
+}
+
+fn persist_admission(
+    app: &AppHandle,
+    mut admission: AdmissionResponse,
+) -> Result<(Uuid, bool), String> {
     let credential = Zeroizing::new(std::mem::take(&mut admission.credential));
     if credential.is_empty()
         || admission.recording_deadline <= 0
@@ -1623,8 +1655,7 @@ async fn admit_with_token(
             admission.upload_deadline,
         )
         .map_err(|_| "Could not persist the admitted session locally.".to_owned())?;
-    let cleanup_warning = policy_cache_warning || delete_keyring_entry(PENDING_FLOW_USER).is_err();
-    Ok((admission.session_id, cleanup_warning))
+    Ok((admission.session_id, policy_cache_warning))
 }
 
 fn unix_time() -> Result<i64, String> {

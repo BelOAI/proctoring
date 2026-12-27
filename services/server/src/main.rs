@@ -57,6 +57,7 @@ use live_view::{LiveLeaseGrant, LiveViewError, LiveViewService, ViewerAuthorizat
 struct AppState {
     db: PgPool,
     oidc: Arc<OidcVerifier>,
+    machine_oidc: Option<Arc<OidcVerifier>>,
     credential_key: Arc<Vec<u8>>,
     analysis_worker_secret: Arc<Vec<u8>>,
     storage: Arc<ObjectStorage>,
@@ -528,6 +529,59 @@ impl OidcVerifier {
         Ok(claims)
     }
 }
+// Machine trust is opt-in and is only consulted by the admission handler.
+// Never select a verifier from an unverified token or a client-supplied URL.
+fn machine_verifier(host: &OidcVerifier) -> Option<Arc<OidcVerifier>> {
+    let names = [
+        "MACHINE_OIDC_ISSUER",
+        "MACHINE_OIDC_AUDIENCE",
+        "MACHINE_OIDC_JWKS_URL",
+    ];
+    if names.iter().all(|name| env::var_os(name).is_none()) {
+        return None;
+    }
+    let [issuer, audience, jwks_url] = names.map(|name| {
+        env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| panic!("{name} required for machine authentication"))
+    });
+    assert!(issuer != host.issuer, "machine issuer must be separate");
+    for value in [&issuer, &jwks_url] {
+        let url = url::Url::parse(value).expect("invalid machine provider URL");
+        assert!(
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && (url.scheme() == "https"
+                    || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))),
+            "invalid machine provider URL"
+        );
+    }
+    Some(Arc::new(OidcVerifier {
+        issuer,
+        audience,
+        jwks_url,
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        keys: Arc::new(RwLock::new(None)),
+        keys_refresh: Arc::new(Mutex::new(())),
+        ..host.clone()
+    }))
+}
+
+fn machine_subject(claims: &HostClaims) -> String {
+    let mut digest = Sha256::new();
+    digest.update(claims.iss.as_bytes());
+    digest.update([0]);
+    digest.update(claims.sub.as_bytes());
+    format!("machine:{}", hex::encode(digest.finalize()))
+}
+
 fn configured_algorithms() -> Vec<Algorithm> {
     let configured = env::var("OIDC_ALLOWED_ALGORITHMS").unwrap_or_else(|_| "RS256".into());
     let algorithms: Vec<Algorithm> = configured
@@ -680,14 +734,38 @@ async fn admit(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<AdmissionRequest>,
-) -> Result<(StatusCode, Json<AdmissionResponse>), ApiError> {
-    let claims = request_claims(&state, &headers).await?;
-    let entitlements = state.oidc.proctoring_entitlements(&claims)?;
+) -> Result<Response, ApiError> {
+    let check = headers
+        .get("x-proctoring-machine")
+        .is_some_and(|v| v == "check");
+    let machine = match headers.get("x-proctoring-machine") {
+        None => false,
+        Some(value) if check || value == "1" => true,
+        _ => return Err(invalid_request()),
+    };
+    let (claims, verifier) = if machine {
+        let verifier = state.machine_oidc.as_deref().ok_or_else(forbidden)?;
+        let token = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(unauthorized)?;
+        let mut claims = verifier.validate(token).await?;
+        claims.sub = machine_subject(&claims);
+        (claims, verifier)
+    } else {
+        let claims = request_claims(&state, &headers).await?;
+        if state.machine_oidc.is_some() && claims.sub.starts_with("machine:") {
+            return Err(forbidden());
+        }
+        (claims, state.oidc.as_ref())
+    };
+    let entitlements = verifier.proctoring_entitlements(&claims)?;
     let ent = entitlements
         .iter()
         .find(|e| e.id == body.entitlement_id)
         .ok_or_else(forbidden)?;
-    if !participant_entitlement_has_valid_shape(ent) {
+    if !recording_grant_valid(ent, machine) {
         return Err(forbidden());
     }
     require_live_policy_support(
@@ -696,6 +774,16 @@ async fn admit(
             .is_some_and(|policy| policy.required),
         &headers,
     )?;
+    if check {
+        if ent.recording_deadline <= chrono::Utc::now().timestamp() {
+            return Err(forbidden());
+        }
+        sqlx::query("SELECT 1")
+            .execute(&state.db)
+            .await
+            .map_err(|_| unavailable())?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let session_id = Uuid::new_v4();
     let mut secret = Sha256::digest(
         [
@@ -738,8 +826,13 @@ async fn admit(
         SELECT inserted.id FROM inserted JOIN outboxed ON outboxed.aggregate_id=inserted.id",
     )
         .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).bind(sqlx::types::Json(ent.device_policy)).bind(sqlx::types::Json(ent.recovery_policy)).bind(transfer_hash).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    let now = chrono::Utc::now().timestamp();
     if inserted.is_some()
-        && !participant_entitlement_is_admissible(ent, chrono::Utc::now().timestamp())
+        && !(if machine {
+            ent.recording_deadline > now
+        } else {
+            participant_entitlement_is_admissible(ent, now)
+        })
     {
         // Check after the insert: the request or database may have taken long
         // enough for the recording window to close. The row is still in this
@@ -792,7 +885,8 @@ async fn admit(
                 capture_policy_version: prior.3 as u32,
                 process_risk_policy: ent.process_risk_policy.clone(),
             }),
-        ));
+        )
+            .into_response());
     }
     tx.commit().await.map_err(|_| unavailable())?;
     secret.fill(0);
@@ -806,7 +900,8 @@ async fn admit(
             capture_policy_version: ent.capture_policy_version,
             process_risk_policy: ent.process_risk_policy.clone(),
         }),
-    ))
+    )
+        .into_response())
 }
 
 fn participant_entitlement_is_admissible(ent: &Entitlement, now: i64) -> bool {
@@ -859,6 +954,10 @@ fn review_access_allowed(
 }
 
 fn participant_entitlement_has_valid_shape(ent: &Entitlement) -> bool {
+    recording_grant_valid(ent, false)
+}
+
+fn recording_grant_valid(ent: &Entitlement, machine: bool) -> bool {
     const UPLOAD_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
     const PARTICIPANT_SCOPES: [&str; 5] = [
         "session:create",
@@ -867,7 +966,9 @@ fn participant_entitlement_has_valid_shape(ent: &Entitlement) -> bool {
         "live:publish",
         "analysis:process-risk",
     ];
-    ent.kind == "participant"
+    let expected = if machine { "machine" } else { "participant" };
+    ent.kind == expected
+        && (!machine || ent.scopes.iter().any(|scope| scope == "evidence:write"))
         && !ent
             .host_reference
             .as_ref()
@@ -3519,6 +3620,7 @@ async fn main() {
     });
     let state = AppState {
         db,
+        machine_oidc: machine_verifier(&oidc),
         oidc: Arc::new(oidc),
         credential_key: Arc::new(pepper.into_bytes()),
         analysis_worker_secret: Arc::new({

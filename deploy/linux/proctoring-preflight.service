@@ -1,0 +1,15 @@
+[Unit]
+Description=Verify Proctoring for this boot before workstation login
+Wants=network-online.target
+Requires=proctoring-control.socket proctoring-transfer.service
+After=network-online.target proctoring-control.socket proctoring-transfer.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/proctoringctl check
+TimeoutStartSec=90
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX

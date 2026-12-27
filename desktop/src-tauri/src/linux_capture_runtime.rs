@@ -35,6 +35,7 @@ pub struct LinuxRecorderStatus {
     pub session_id: Option<String>,
     pub recording_id: Option<String>,
     pub finalized_segments: u64,
+    pub sampled_sources: usize,
     pub coverage_records: u64,
     pub last_error: Option<String>,
 }
@@ -47,6 +48,7 @@ impl Default for LinuxRecorderStatus {
             session_id: None,
             recording_id: None,
             finalized_segments: 0,
+            sampled_sources: 0,
             coverage_records: 0,
             last_error: None,
         }
@@ -965,7 +967,10 @@ impl LinuxEvidenceRecorder {
     fn note_source_sample(&mut self, source: &str, timestamp_ns: u64) {
         self.reset_source_liveness(source, timestamp_ns);
         if let Some(liveness) = self.source_liveness.get_mut(source) {
-            liveness.has_sample = true;
+            if !liveness.has_sample {
+                liveness.has_sample = true;
+                self.status.sampled_sources += 1;
+            }
         }
     }
 

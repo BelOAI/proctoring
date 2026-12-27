@@ -10,6 +10,8 @@ export const en = {
   workspace: "Workspace",
   captureAndSharing: "Capture and sharing status",
   idle: "Idle",
+  managedWorkstation: "Managed workstation",
+  managedWaiting: "The organizer starts recording remotely. Recording and live sharing status appear above.",
   recordingOff: "Recording off",
   checkingRecorder: "Checking recorder",
   recording: "Recording",

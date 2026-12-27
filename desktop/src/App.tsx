@@ -34,6 +34,7 @@ function App() {
   const evidence = useResource(engine.sessions);
   const platform = desktop.value?.capture.platform ?? "";
   const native = supportsCapture(platform);
+  const managed = desktop.value?.machineMode === true;
   const loadCapture = useCallback(() => readCapture(platform), [platform]);
   const loadGaze = useCallback(() => readGaze(platform), [platform]);
   const capture = useResource(platform ? loadCapture : null);
@@ -127,7 +128,7 @@ function App() {
   }, [authorizedSessionId, evidence.current, evidence.refresh]);
 
   useEffect(() => {
-    if (!native || !auth.value?.sessionId || devicesLoaded.current) return;
+    if (managed || !native || !auth.value?.sessionId || devicesLoaded.current) return;
     devicesLoaded.current = true;
     void run("devices", msg("checkingDevices"), async () => {
       try {
@@ -138,7 +139,7 @@ function App() {
         throw fail(msg("deviceListFailed"), error);
       }
     });
-  }, [auth.value?.sessionId, native, platform, run]);
+  }, [auth.value?.sessionId, managed, native, platform, run]);
 
   useEffect(() => {
     if (recording?.sessionId) {
@@ -474,7 +475,7 @@ function App() {
     ? session?.pendingSegments ? "submissionAfterUploads" : "waitingSubmitConfirmation"
     : session?.pendingSegments ? "uploadsInBackground" : "readyToSubmit";
   const evidenceLocked = actionKey !== null && pending.has(actionKey);
-  const showSession = active || pending.has("start") || (!signInView && (sessionAuthorized || submitted));
+  const showSession = managed || active || pending.has("start") || (!signInView && (sessionAuthorized || submitted));
   const previousShowSession = useRef(showSession);
   useLayoutEffect(() => {
     if (destination === "session" && showSession && !previousShowSession.current) {
@@ -490,7 +491,7 @@ function App() {
   const canResumeRecording = Boolean(session && postCapture && !submitted && !deadlinePassed(session.recordingDeadline)
     && sessionAuthorized && !currentAuthAction && !submissionQueued && !upload?.submissionLocked);
   const sharingControl = recording && canDisableSharing && (sharingActive || pending.has("unshare"));
-  const headerTitle = displayingSession ? title : destination;
+  const headerTitle = displayingSession ? managed && !recordingStep && !postCapture ? "managedWorkstation" : title : destination;
 
   return <div className="app-shell">
     <div className="app-bar">
@@ -559,7 +560,7 @@ function App() {
               {actionKey && <Feedback notice={notices[actionKey]} />}
               {evidence.error && <p className="notice error" role="alert">{t("historyRefreshFailed")}</p>}
             </Section>
-          </> : <>
+          </> : managed ? <p role="status">{t("managedWaiting")}</p> : <>
             {policySessionId && <SessionRules status={policyStatus} error={policyRead.error} deadline={session?.recordingDeadline ?? 0}
               busy={pending.has("start")} share={wantsLiveViewing}
               onShare={enabled => setLivePreference({ sessionId: policySessionId, enabled })}
@@ -670,7 +671,7 @@ function App() {
         </>}
       </div>
     </main>
-    {(displayingSession || recordingStep) && <footer className="workspace-action">
+    {((displayingSession && !managed) || recordingStep) && <footer className="workspace-action">
       <div className="action-context">
         {recordingStep ? <p className="muted">{t(recording ? "recordingLocally" : activePhase)}</p>
           : postCapture ? !submitted && <p className="muted" id="submit-reason">{t(evidenceReason || submissionHint)}</p>

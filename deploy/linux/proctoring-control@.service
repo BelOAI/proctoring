@@ -1,0 +1,21 @@
+[Unit]
+Description=Process one local Proctoring command
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/proctoringctl --serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=12min
+UMask=0077
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+LimitCORE=0
