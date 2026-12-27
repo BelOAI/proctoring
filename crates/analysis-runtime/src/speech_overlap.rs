@@ -133,6 +133,40 @@ impl NativeSpeechOverlapBackend for UnavailableSpeechOverlapBackend {
     }
 }
 
+// ort permits one environment per process. Keep only that environment alive
+// between jobs. Models, sessions and media remain local to each discovery.
+#[cfg(feature = "native-speech-onnx")]
+fn runtime_environment(path: &Path, digest: &str) -> Result<ort::environment::Environment, String> {
+    use std::sync::OnceLock;
+    struct Runtime {
+        library: PathBuf,
+        digest: String,
+        environment: ort::environment::Environment,
+    }
+    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    // Recheck the pin even on a cache hit. Changing the loaded library
+    // requires a worker restart, including after a partial native load.
+    verify_runtime_digest(path, digest)?;
+    let runtime = RUNTIME
+        .get_or_init(|| {
+            let environment = ort::init_from(path)
+                .map_err(|_| "ONNX Runtime native library could not be loaded".to_owned())?
+                .build()
+                .map_err(|_| "ONNX Runtime initialization failed".to_owned())?;
+            Ok(Runtime {
+                library: path.to_owned(),
+                digest: digest.to_owned(),
+                environment,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if runtime.library != path || !runtime.digest.eq_ignore_ascii_case(digest) {
+        return Err("ONNX Runtime library changed, restart the worker".into());
+    }
+    Ok(runtime.environment.clone())
+}
+
 #[cfg(feature = "native-speech-onnx")]
 impl OnnxSpeechOverlapBackend {
     pub fn discover() -> Result<Self, String> {
@@ -164,11 +198,7 @@ impl OnnxSpeechOverlapBackend {
             .map(PathBuf::from)
             .ok_or_else(|| "PROCTORING_ONNXRUNTIME_LIBRARY is not configured".to_owned())?;
         let ort_digest = required_env("PROCTORING_ONNXRUNTIME_LIBRARY_SHA256")?;
-        verify_runtime_digest(&ort_path, &ort_digest)?;
-        let environment = ort::init_from(ort_path)
-            .map_err(|_| "ONNX Runtime native library could not be loaded".to_owned())?
-            .build()
-            .map_err(|_| "ONNX Runtime initialization failed".to_owned())?;
+        let environment = runtime_environment(&ort_path, &ort_digest)?;
         let builder = ort::session::Session::builder(&environment)
             .map_err(|_| "ONNX Runtime session builder is unavailable")?;
         let model_session = builder
@@ -448,6 +478,8 @@ mod tests {
     #[test]
     #[ignore = "requires a pinned ONNX Runtime and a frame-mean synthetic graph"]
     fn native_onnx_contract_runs_synthetic_waveform() {
+        // A queue worker drops the previous job's session before the next discovery.
+        drop(OnnxSpeechOverlapBackend::discover().unwrap());
         let backend = OnnxSpeechOverlapBackend::discover().unwrap();
         let mut samples = [0; 8_000];
         samples[320..960].fill(24_576);
