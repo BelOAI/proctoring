@@ -32,6 +32,9 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
   let complete;
   let release;
   let held;
+  let scenario = "";
+  let waiting;
+  let resume;
   const profiles = process.env.REVIEW_BROWSER_PROFILES?.split(",") ?? ["chromium", "webkit", "iphone"];
   const server = await createServer({
     root: review, configFile: false, logLevel: "error",
@@ -69,6 +72,10 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
               { id: "submission", at: 5400, title: "Problem A submission", detail: "Accepted · 100 points" },
             ], series: [{ id: "points", label: "Score", points: [{ at: 5400, value: 100, title: "Score 100" }] }] });
           } else if (url.pathname === "/recordings") {
+            if (scenario === "denied") {
+              response.statusCode = 403;
+              return response.end();
+            }
             const item = (id, source, start, end, file) => ({
               object_id: id, source_id: source, started_at_ms: start, ended_at_ms: end, media_validation_status: "valid",
               content_type: source.startsWith("mic") ? "audio/mp4" : "video/mp4",
@@ -76,7 +83,13 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
               url: `http://${request.headers.host}/media/${file}`,
             });
             const renewed = url.searchParams.has("renewed");
-            const objects = [
+            const objects = scenario ? [
+              item("early", "screen:0", 0, 5000, "early"),
+              item("slow", "camera:0", 5000, 10000, "slow"),
+              item("fast", "screen:0", 5000, 10000, "fast"),
+              item("sound", "mic:0", 5000, 10000, "audio"),
+              item("tail", "screen:0", 10000, 12000, "tail"),
+            ] : [
                 item("camera-start", "camera:0", 0, 5000, "video"),
                 item("camera-next", "camera:0", 5000, 10000, "next"),
                 item("camera-later", "camera:0", 11000, 16000, "historical"),
@@ -84,7 +97,7 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
                 item("microphone", "mic:0", 0, 5000, "audio"),
               ];
             // This fixture stands in for the API, including its per-run HLS manifests.
-            const playlists = [[objects[0], objects[1]], [objects[2]], [objects[3]], [objects[4]]].map(run => ({
+            const playlists = (scenario ? objects.map(item => [item]) : [[objects[0], objects[1]], [objects[2]], [objects[3]], [objects[4]]]).map(run => ({
               source_id: run[0].source_id, start_ms: run[0].started_at_ms, end_ms: run.at(-1).ended_at_ms,
               object_ids: run.map(object => object.object_id),
               manifest: ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:5",
@@ -103,10 +116,11 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
             json(notes.at(-1));
           } else if (url.pathname.startsWith("/media/")) {
             const file = url.pathname.split("/").at(-1);
-            const status = file === "expired" ? 403 : 200;
+            if (file === "slow" && scenario === "delay") await waiting;
+            const status = file === "expired" ? 403 : file === "slow" && scenario === "failure" ? 503 : 200;
             requests.push({ file, status, method: request.method, headers: request.headers });
             response.statusCode = status;
-            if (status === 403) return response.end();
+            if (status !== 200) return response.end();
             const bytes = media[file] ?? media.video;
             response.setHeader("Content-Type", file === "audio" ? "audio/mp4" : "video/mp4");
             response.setHeader("Content-Length", bytes.length);
@@ -154,6 +168,27 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
         page.on("pageerror", error => console.error(error));
         await page.context().addCookies([{ url: origin, name: "browser_fixture_session", value: "synthetic" }]);
         const theme = profile === "webkit" ? "dark" : "light";
+        await page.addInitScript(() => {
+          window.framesSeen = {};
+          window.starts = {};
+          addEventListener("click", () => { window.clicked ??= performance.now(); }, true);
+          addEventListener("playing", ({ target }) => {
+            if (target instanceof HTMLMediaElement) window.starts[target.getAttribute("aria-label")] ??= performance.now();
+          }, true);
+          new MutationObserver(() => {
+            for (const video of document.querySelectorAll("video")) {
+              if (video.watching || !video.requestVideoFrameCallback) continue;
+              video.watching = true;
+              const observe = (now, frame) => {
+                const id = video.getAttribute("aria-label");
+                if (frame.mediaTime >= 0.18 && getComputedStyle(video).visibility !== "hidden") {
+                  if (video.isConnected) window.framesSeen[id] = { now, time: frame.mediaTime };
+                } else if (video.isConnected) video.requestVideoFrameCallback(observe);
+              };
+              video.requestVideoFrameCallback(observe);
+            }
+          }).observe(document, { childList: true, subtree: true });
+        });
         await page.goto(`${origin}?theme=${theme}`);
         const video = page.getByLabel("camera:0", { exact: true });
         await video.waitFor({ timeout: 12_000 });
@@ -187,6 +222,10 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
           console.error(requests.map(({ file, status }) => ({ file, status })));
           throw error;
         });
+        console.log("playback-sample", profile, JSON.stringify(await page.evaluate(() => ({
+          frames: window.framesSeen, starts: window.starts, clicked: window.clicked,
+          times: [...document.querySelectorAll("audio, video")].map(node => node.currentTime),
+        }))));
         assert(!complete, "playback started after the complete transfer");
         assert.equal(requests.filter(entry => entry.file === "video").length, 1, "init and media must use one GET");
         assert.equal(requests.filter(entry => entry.file === "expired").length, 1);
@@ -235,7 +274,74 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
           for (const header of ["range", "authorization", "cookie"]) assert.equal(request.headers[header], undefined);
         }
         console.log(`${profile} ${theme}: progressive playback, synchronized tracks, expired URL retry, historical MP4, keyboard seek, annotation and data sources passed`);
+
+        // Let the previous component release incomplete HLS requests before navigation.
+        await player.press("End");
+        await page.locator("video, audio").first().waitFor({state: "detached"});
+        scenario = "delay";
+        waiting = new Promise(resolve => { resume = resolve; });
+        requests = [];
+        await page.goto(`${origin}?delay`);
+        const screen = page.getByLabel("screen:0", { exact: true });
+        await screen.waitFor();
+        await page.evaluate(() => { window.framesSeen = {}; window.starts = {}; window.clicked = undefined; });
+        await player.press("ArrowRight");
+        await page.waitForFunction(() => document.body.dataset.position === "7200");
+        await page.getByRole("button", { name: "Play", exact: true }).click();
+        await page.waitForFunction(() => {
+          const screen = document.querySelector('video[aria-label="screen:0"]');
+          return screen && screen.readyState >= 2 && !screen.seeking && screen.currentTime >= 2.1
+            && getComputedStyle(screen).opacity === "1" && window.framesSeen["screen:0"]?.time >= 2.1;
+        });
+        await page.waitForTimeout(300);
+        assert.equal(await page.evaluate(() => document.body.dataset.position), "7200");
+        assert(await page.locator("audio, video").evaluateAll(nodes => nodes.every(node => node.paused && node.muted)));
+        resume();
+        await page.waitForFunction(() => Number(document.body.dataset.position) > 7500);
+        const times = await page.locator("video, audio").evaluateAll(nodes => nodes.map(node => node.currentTime));
+        assert.equal(times.length, 3);
+        assert(Math.max(...times) - Math.min(...times) < 0.25, JSON.stringify(times));
+        await page.getByRole("button", { name: "Pause", exact: true }).click();
+        console.log("seek-sample", profile, JSON.stringify(await page.evaluate(() => ({
+          frames: window.framesSeen, starts: window.starts, clicked: window.clicked,
+        }))), JSON.stringify(times));
+
+        scenario = "failure";
+        requests = [];
+        await player.press("Home");
+        await page.waitForFunction(() => document.body.dataset.position === "0");
+        // Back to the two-video interval with an unavailable camera.
+        await player.press("ArrowRight");
+        await page.getByRole("button", { name: "Play", exact: true }).click();
+        const retry = page.getByRole("button", { name: "Retry", exact: true });
+        await retry.waitFor();
+        assert.equal(requests.filter(row => row.file === "slow").length, 2);
+        assert.equal(await page.evaluate(() => document.body.dataset.position), "5000");
+        const otherReads = requests.filter(row => ["fast","audio"].includes(row.file)).length;
+        await retry.press("Enter");
+        await page.waitForFunction(() => !document.querySelector('[role="alert"]'));
+        await retry.waitFor();
+        assert.equal(requests.filter(row => row.file === "slow").length, 4);
+        assert.equal(requests.filter(row => ["fast","audio"].includes(row.file)).length, otherReads);
+        await page.getByRole("button", { name: "Continue without this track" }).press("Enter");
+        await page.getByText("Excluded · camera:0").waitFor();
+        await page.waitForFunction(() => Number(document.body.dataset.position) > 5250);
+        scenario = "restored";
+        await page.getByRole("button", { name: "Show", exact: true }).click();
+        await page.waitForFunction(() => document.querySelector('video[aria-label="camera:0"]')?.paused === false);
+        // The known camera gap must not hold the remaining screen.
+        await player.press("ArrowRight");
+        await page.waitForFunction(() => Number(document.body.dataset.position) > 10500);
+        assert.equal(await retry.count(), 0);
+        scenario = "denied";
+        await page.getByRole("button", { name: "Refresh", exact: true }).click();
+        await page.getByText("Recording access has ended").waitFor();
+        assert.equal(await page.locator("audio, video").count(), 0);
+        assert.equal(await retry.count(), 0);
+        console.log(profile, "held frame, synchronized seek, bounded retry, explicit exclusion, gap and revocation passed");
       } finally {
+        scenario = "";
+        resume?.();
         release();
         await browser.close();
       }

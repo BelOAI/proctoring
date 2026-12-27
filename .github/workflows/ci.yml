@@ -66,6 +66,18 @@ jobs:
         working-directory: sdks/react-review
       - run: npm test
         working-directory: sdks/react-review
+      - name: Verify progressive frames and synchronized failure recovery in Chromium
+        env:
+          REVIEW_BROWSER_ROOT: ${{ github.workspace }}/scripts/react-review-browser
+          REVIEW_BROWSER_PROFILES: chromium
+        run: |
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          npm ci --prefix scripts/react-review-browser
+          export REVIEW_CHROMIUM_PATH="$(command -v google-chrome)"
+          test -x "$REVIEW_CHROMIUM_PATH"
+          node scripts/react_review_browser_e2e.mjs --streaming
       - name: Pack React review SDK
         run: |
           mkdir -p "$RUNNER_TEMP/proctoring-packages"

@@ -29,14 +29,16 @@ const dataSources = [
 
 function App({ initial }) {
   const [data, setData] = useState(initial);
-  async function refresh() {
-    const response = await fetch("/recordings?renewed=1");
+  async function refresh(position, signal) {
+    const response = await fetch("/recordings?renewed=1", { signal });
+    if (!response.ok) throw Object.assign(new Error("Access refused"), { status: response.status });
     const next = await response.json();
+    signal?.throwIfAborted();
     setData(next);
     return next;
   }
   return <ThemeProvider theme={theme}>
-    <RecordingReviewPlayer data={data} dataSources={dataSources} initialPosition={250} onRefresh={refresh}
+    <RecordingReviewPlayer data={data} dataSources={dataSources} initialPosition={search.has("delay") ? 2200 : 250} onRefresh={refresh}
       onPosition={ms => document.body.dataset.position = String(ms)}
       onCreateNote={async note => {
         const response = await fetch("/notes", { method: "POST", body: JSON.stringify(note) });
