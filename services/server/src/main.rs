@@ -84,7 +84,7 @@ impl IntoResponse for ApiError {
             "conflict" => StatusCode::CONFLICT,
             "client_update_required" => StatusCode::UPGRADE_REQUIRED,
             "too_many_requests" => StatusCode::TOO_MANY_REQUESTS,
-            "invalid_request" => StatusCode::BAD_REQUEST,
+            "invalid_request" | "review_window_too_dense" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
             "integrity_error" => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::SERVICE_UNAVAILABLE,
@@ -2484,7 +2484,9 @@ async fn authorized_review_session(
     .map_err(|_| unavailable())?
     .ok_or_else(session_not_found)?;
     let allowed = review_access_allowed(&grants, session_id, session.0, required_scope);
-    if !allowed {
+    // A revoked recording must close an active player, not trigger the
+    // temporary "not ready" behavior used for unstarted sessions.
+    if !allowed || session.1 == "revoked" {
         return Err(forbidden());
     }
     if !review_session_status_allowed(&session.1) {
@@ -2598,6 +2600,11 @@ async fn media_page(
     .await
     .map_err(|_| unavailable())?;
     let has_more = rows.len() as i64 > limit;
+    // Review windows cannot paginate. Avoid signing hundreds of URLs that
+    // the caller will discard before retrying with a smaller time range.
+    if start.is_some() && has_more {
+        return Err(review::too_dense());
+    }
     let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
     let next_object_id = if has_more {
         rows.last().map(|row| row.0)

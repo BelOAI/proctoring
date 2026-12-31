@@ -46,4 +46,6 @@ See [Helm relay settings](../operate/deploy-with-helm.md#optional-api-upload-rel
 
 ## Resolve interrupted evidence
 
-The client preserves ambiguous staging files across restarts. It can salvage a prefix ending at a complete fragment only when the prefix validates and the persisted metadata binds it to the session, source, object, and deadline. Coverage after that interval is unavailable. The current Linux and Windows AAC recovery markers lack the metadata needed for prefix salvage.
+The client preserves ambiguous staging files across restarts. It can salvage a prefix ending at a complete fragment only when the prefix validates and the persisted metadata binds it to the session, source, object, and deadline. Coverage after that interval is unavailable.
+
+On Linux and Windows, the recorder saves an AAC checkpoint when it observes complete audio fragments. Recovery checks the saved checksum, recording metadata and accepted audio duration before using those bytes. If the checkpoint is missing, incomplete or invalid, the client preserves the original file and leaves the interrupted audio unavailable.

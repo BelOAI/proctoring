@@ -166,7 +166,9 @@ export function ReviewWorkspace({ durationMs, sources, items, transcripts = [], 
   const visibleDurationMs = Math.max(1, viewportEndMs - viewportStartMs);
   const noteId = `proctor-review-note-${useId().replace(/:/g, "")}`;
   const analysisItems = useMemo(() => analysisResultsToItems(transcripts, findings), [transcripts, findings]);
-  const technicalItems = useMemo(() => technicalEventsToItems(technicalEvents), [technicalEvents]);
+  const technicalItems = useMemo(() => technicalEventsToItems(technicalEvents, {
+    startMs: 0, endMs: duration,
+  }), [technicalEvents, duration]);
   const allItems = useMemo(() => [...items, ...analysisItems, ...technicalItems], [items, analysisItems, technicalItems]);
   const selectedItem = allItems.find(item => item.id === selected);
   const player = useMemo(() => createReviewPlayerController(() => media.current.values()), []);

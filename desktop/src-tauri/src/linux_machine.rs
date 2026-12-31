@@ -98,6 +98,15 @@ async fn read(stream: &mut UnixStream) -> Option<Command> {
     serde_json::from_slice(&line).ok()
 }
 
+// A repeated stop is harmless only while it refers to the same recording.
+// The capture adapter checks the identifier again when it takes the task.
+fn should_stop(requested: Uuid, current: Option<&str>, state: &str) -> Result<bool, &'static str> {
+    if current != Some(requested.to_string().as_str()) {
+        return Err("recording_changed");
+    }
+    Ok(state == "recording")
+}
+
 async fn execute(app: &AppHandle, command: Command, operation: &mut Option<Uuid>) -> Reply {
     match command {
         Command::Start {
@@ -158,10 +167,7 @@ async fn execute(app: &AppHandle, command: Command, operation: &mut Option<Uuid>
         }
         Command::Stop { id } => {
             let current = capture::linux_recording_status(app.state()).map_err(|_| "not_ready")?;
-            if current.recording_id.as_deref() != Some(id.to_string().as_str()) {
-                return Err("recording_changed");
-            }
-            if current.state == "recording" {
+            if should_stop(id, current.recording_id.as_deref(), &current.state)? {
                 let window = app.get_webview_window("main").ok_or("not_ready")?;
                 capture::linux_stop_recording(
                     window.as_ref().window(),
@@ -198,10 +204,13 @@ fn status(app: &AppHandle, operation: Option<Uuid>, session: Option<Uuid>) -> Re
         "finalized_segments":recorder.finalized_segments,"capture_error":recorder.last_error.is_some()
     });
     if let Some(id) = session {
-        let local = crate::local_sessions(app.state())
+        let local = app
+            .state::<crate::DesktopState>()
+            .journal
+            .lock()
             .map_err(|_| "journal_unavailable")?
-            .into_iter()
-            .find(|s| s.id == id.to_string())
+            .local_session(id)
+            .map_err(|_| "journal_unavailable")?
             .ok_or("unknown_session")?;
         response["requested_session_id"] = json!(id);
         response["session_state"] = json!(local.status);
@@ -216,6 +225,20 @@ fn status(app: &AppHandle, operation: Option<Uuid>, session: Option<Uuid>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_is_idempotent_but_never_targets_a_replacement_recording() {
+        let id = Uuid::new_v4();
+        let current = id.to_string();
+        assert_eq!(should_stop(id, Some(&current), "recording"), Ok(true));
+        assert_eq!(should_stop(id, Some(&current), "stopped"), Ok(false));
+        assert_eq!(should_stop(id, None, "idle"), Err("recording_changed"));
+        assert_eq!(
+            should_stop(Uuid::new_v4(), Some(&current), "recording"),
+            Err("recording_changed")
+        );
+    }
+
     #[tokio::test]
     async fn accepts_only_one_bounded_frame_and_known_commands() {
         for (raw, valid) in [

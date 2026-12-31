@@ -3,13 +3,32 @@
 Review happens in the organizer's host application. The Proctoring desktop app
 is for participants. It does not provide reviewer playback. A reviewer needs a
 valid token scoped to the session or its collection with `review:read`. Add
-`review:annotate` only when the reviewer may save notes. Keep reviewer tokens
-on the trusted host backend.
+`review:annotate` only when the reviewer may save notes. Keep collection and
+service tokens on the host backend. The [recording player](../integrate/embed-review.md)
+uses a short-lived browser grant for exactly one recording.
+
+## Review synchronized tracks
+
+Open **Sources**, select the tracks and press **Play**. When seeking, the
+player displays ready frames immediately. Audio and the timeline wait until
+all selected tracks can play together. A stalled track retries automatically.
+If it still fails, choose **Retry** or **Continue without this track**.
+Select **Show** to restore an excluded track.
+
+The **Review log** shows when local analysis paused or recovered in stages.
+These technical intervals describe detector availability. A camera or screen
+can continue recording during an analysis pause. Server samples, capture
+gaps, automated findings and human notes appear as separate entries.
+
+The recording player loads a time window around each seek. A dense window
+may shrink to keep all sources in sync. A final API denial closes the player.
+If a window still fails, refresh it or check access with the organizer.
 
 ## Review while capture and upload progress
 
-Review can begin after capture starts; it does not need to wait for the
-participant's **Session submitted** receipt. Request playback and coverage with
+Review can begin after capture starts, before the participant sees the
+**Session submitted** receipt. The backend example uses **ReviewWorkspace**.
+Request playback and coverage with
 `GET /v1/sessions/{session_id}/playback` and
 `GET /v1/sessions/{session_id}/coverage` using a host-side reviewer token scoped
 to the session or its collection. Only provider-verified objects with valid

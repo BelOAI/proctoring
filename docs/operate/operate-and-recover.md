@@ -124,7 +124,8 @@ qualify failover or establish a recovery-time objective.
 
 ### Retention and rollback rehearsal
 
-Run server migrations 0032 and 0033 in order. The first replaces a
+When upgrading from v0.1.7, use a matching server and chart that include
+migrations 0032 and 0033. Apply them in order. The first replaces a
 constraint left by 0002 that prevented a verified or unfinished upload from
 entering the deleted state. The second validates existing rows in a separate
 transaction. If an earlier purge removed bytes but failed to commit metadata,
@@ -149,7 +150,10 @@ To exercise the schema 31 upgrade and runtime rollback, also set
 `proctoring-server` and `proctoring-analysis-worker` binaries. A prior
 server admits the participant before the upgrade. The current server
 resumes the upload. The prior worker processes a retry and the prior server
-opens the restored database with `SKIP_MIGRATIONS=true`. Keep migrations
+opens the restored database with `SKIP_MIGRATIONS=true`. Check that each
+migration checksum matches, the same job finished on attempt two, and the
+original task credential no longer works. The restored manifest, media
+hashes, OCR result and change cursor must match the originals. Keep migrations
 under the current release's migration job during this rollback. This test
 does not establish compatibility with arbitrary earlier releases.
 

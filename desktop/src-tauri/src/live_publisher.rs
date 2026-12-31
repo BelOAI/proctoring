@@ -384,10 +384,8 @@ pub async fn live_publisher_start(
         .journal
         .lock()
         .map_err(|_| "Local session journal is unavailable.")?
-        .local_sessions()
+        .local_session(session_id)
         .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|session| session.id == session_id.to_string())
         .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
     if !matches!(session.status.as_str(), "admitted" | "recording")
         || session.recording_deadline <= now

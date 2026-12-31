@@ -1,5 +1,7 @@
 export type Translate = (key: string, values?: Record<string, string | number>) => string;
 const english: Record<string, string> = {
+  analysisPaused: "On-device analysis unavailable", cameraScreenPaused: "Camera and screen analysis unavailable",
+  screenPaused: "Screen analysis unavailable", analysisCapacity: "The recorder limited local analysis to preserve recording.",
   missedCheck: "On-device check missed", serverSample: "Server sample", partialResult: "Partial result", faceCount: "Faces detected {count}",
   recording: "Recording review", sources: "Sources", reports: "Review log", contest: "Contest",
   note: "Add note", noteSaved: "Note saved", noteError: "Could not save note", noteLabel: "Review note",
@@ -25,6 +27,8 @@ export const defaultTranslate: Translate = (key, values) =>
   (english[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name: string) => String(values?.[name] ?? placeholder));
 
 const russian: Record<string, string> = {
+  analysisPaused: "Локальный анализ недоступен", cameraScreenPaused: "Анализ камеры и экрана недоступен",
+  screenPaused: "Анализ экрана недоступен", analysisCapacity: "Клиент ограничил локальный анализ, чтобы продолжить запись.",
   retry: "Повторить", omitTrack: "Продолжить без этой дорожки", excluded: "Исключено",
   stalled: "Истекло время ожидания дорожки", temporary: "Не удалось загрузить дорожку",
   decodeError: "Не удалось декодировать дорожку", unavailable: "Запись недоступна",

@@ -11,16 +11,14 @@ collection's cursor in the same commit:
 
 <<< ../../examples/docs/integrate/projection.py{py}
 
-The sample is invoked once per run. Set the collection-scoped service token and
-database path in the backend environment:
-
-Install the matching public v0.1.4 Python wheel in the service's virtual
-environment:
+Install the published v0.1.7 Python wheel in the service’s virtual environment.
 
 ```sh
 python -m pip install \
-  https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai_proctoring_sdk-0.1.4-py3-none-any.whl
+  https://github.com/BelOAI/proctoring/releases/download/v0.1.7/beloai_proctoring_sdk-0.1.7-py3-none-any.whl#sha256=95f04f3958c09df8138e1f1ee3a65f8937042c42afb65843cf90f9da641f6d0f
 ```
+
+Set the collection-scoped service token and database path in the backend environment for each run.
 
 ```sh
 PROCTORING_API_ORIGIN=https://proctoring.example.com \

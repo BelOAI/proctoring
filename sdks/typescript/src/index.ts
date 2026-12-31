@@ -366,6 +366,27 @@ export type RecordingMediaSnapshot = ReviewWindow & {
   canComment: false;
 };
 
+// Keep the requested frame inside every retry. A run of very short segments
+// may still exceed the server limit at the smallest span. Surface that error
+// rather than truncating evidence or retrying indefinitely.
+async function loadReviewWindow(position: number, signal: AbortSignal,
+  read: (interval: ReviewInterval) => Promise<ReviewWindow>) {
+  for (let span = 300_000; ; span /= 5) {
+    signal.throwIfAborted();
+    const startMs = Math.max(0, position - span / 5);
+    const interval = { startMs, endMs: startMs + span };
+    try {
+      const media = await read(interval);
+      signal.throwIfAborted();
+      return { media, interval };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof ProctoringApiError) || error.status !== 400 ||
+          error.code !== "review_window_too_dense" || span <= 480) throw error;
+    }
+  }
+}
+
 export function createRecordingReviewClient(
   sessionId: string,
   issueAccess: (signal: AbortSignal) => Promise<RecordingReviewAccess>,
@@ -460,8 +481,6 @@ export function createRecordingReviewClient(
     } = {}) {
       const position = options.positionMs ?? 0;
       if (!Number.isSafeInteger(position) || position < 0) throw new RangeError("Invalid review position");
-      const startMs = Math.max(0, position - 60000);
-      const interval = { startMs, endMs: startMs + 300000 };
       const batch = new AbortController();
       const parents = [lifetime.signal, ...(options.signal ? [options.signal] : [])];
       const abort = () => batch.abort();
@@ -471,16 +490,21 @@ export function createRecordingReviewClient(
       }
       try {
         batch.signal.throwIfAborted();
-        const grant = await authorize(options.reauthorize);
-        const read = <T>(run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>) =>
-          request(run, batch.signal, grant);
-        const [media, recovery, annotations, transcripts, findings, technical_events] = await Promise.all([
-          read(client => client.reviewWindow(sessionId, interval)).then(window => {
-            batch.signal.throwIfAborted();
-            options.onMedia?.({ ...window, interval, metadataPending: true, annotations: [], recovery: [],
-              transcripts: [], findings: [], technical_events: [], canComment: false });
-            return window;
-          }),
+        await authorize(options.reauthorize);
+        const read = <T>(run: (client: ReturnType<typeof createProctoringClient>) => Promise<T>) => {
+          batch.signal.throwIfAborted();
+          if (!access) throw new ProctoringApiError(403, "forbidden", "Recording access has ended");
+          return request(run, batch.signal, access);
+        };
+        // Fetch metadata only for the accepted interval. All five paginated
+        // reads share the same bounds and cancellation signal as the preview.
+        const { media, interval } = await loadReviewWindow(position, batch.signal,
+          range => read(client => client.reviewWindow(sessionId, range)));
+        batch.signal.throwIfAborted();
+        if (!access) throw new ProctoringApiError(403, "forbidden", "Recording access has ended");
+        options.onMedia?.({ ...media, interval, metadataPending: true, annotations: [], recovery: [],
+          transcripts: [], findings: [], technical_events: [], canComment: false });
+        const [recovery, annotations, transcripts, findings, technical_events] = await Promise.all([
           pages(async (after: number) => {
             const page = await read(client => client.recovery(sessionId, interval, after));
             return { items: page.items, next: page.next_id };

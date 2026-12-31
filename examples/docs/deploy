@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 namespace="${NAMESPACE:-proctoring}"
 release="${RELEASE_NAME:-proctoring}"
-chart_version="${CHART_VERSION:-0.1.4}"
+chart_version="${CHART_VERSION:-0.1.7}"
 server_secret_name="${SERVER_SECRET_NAME:-proctoring-server-secrets}"
 migration_secret_name="${MIGRATION_SECRET_NAME:-proctoring-migration-secrets}"
 values_file="${VALUES_FILE:-$repo_root/examples/docs/helm-values.yaml}"

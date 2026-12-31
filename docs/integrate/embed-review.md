@@ -1,11 +1,67 @@
 # Embed review in your application
 
-Load reviewer-authorized playback, coverage, and annotations in your host
-backend. Pass the resulting data to the reviewer page through your authenticated
-host session. Keep the access token on the backend. Send the browser the
-authorized review payload and short-lived media URLs.
+Use the recording player for direct, bounded reads from the Proctoring API.
+The host authorizes one recording at a time. Keep service and collection
+tokens on the backend.
+
+## Authorize a recording in the browser
+
+1. Set `REVIEW_BROWSER_ORIGINS` on the API to the comma-separated HTTPS
+   origins of your reviewer app, without paths or trailing slashes. In Helm,
+   add that environment variable to `server.extraEnv`. Allow byte range
+   requests from those origins in the media bucket's CORS policy.
+2. Authenticate the reviewer on your host and check their current assignment
+   on every grant request. Issue a token with `iat` and `exp` at most 900
+   seconds apart. Include exactly one `reviewer` entitlement for the requested
+   session and its collection. Grant `review:read` and optionally
+   `review:annotate`. Set `can_comment` only for reviewers allowed to write.
+3. Return `session_id`, `api_origin` (HTTPS origin without `/v1`), `access_token`,
+   `expires_at` (Unix seconds), and `can_comment` from your authenticated
+   host route with `Cache-Control: no-store`. Keep this response in memory.
+   Never include the token in a URL or logs.
+
+Create one client per recording. The host supplies the authenticated grant
+route in this example.
+
+```ts
+import { createRecordingReviewClient, ProctoringApiError } from "@beloai/proctoring-sdk"
+
+const client = createRecordingReviewClient(sessionId, async signal => {
+  const path = "/api/review/" + encodeURIComponent(sessionId) + "/access"
+  const response = await fetch(path, { signal, cache: "no-store", redirect: "error" })
+  if (!response.ok) {
+    throw new ProctoringApiError(response.status, "access_failed", "Could not open recording")
+  }
+  return response.json()
+})
+
+async function refresh(positionMs: number, signal?: AbortSignal) {
+  const full = await client.load({ positionMs, signal, onMedia: setData })
+  signal?.throwIfAborted()
+  setData(full)
+  return full
+}
+```
+
+Use the host's `setData` state setter and call `refresh(0, signal)` to open
+the recording. Mount `RecordingReviewPlayer` from
+`@beloai/proctoring-review/recording-player` inside a Gravity UI theme.
+Import `@beloai/proctoring-review/recording-player.css`. Pass the current
+snapshot as `data` and `refresh` as `onRefresh`. Only attach `onCreateNote`
+when the final snapshot allows comments. Await `client.annotate(note)` in
+that handler. Abort pending loads, clear the snapshot and call
+`client.dispose()` on exit, session change, or final API denial.
+
+The client requests server HLS playlists through `/review/window`. It starts
+with five minutes and narrows around the seek point up to four times on
+`review_window_too_dense`. The server limits each window to 500 objects and
+500 coverage events. Metadata uses the same accepted interval. A persistent
+error means the window could not be loaded. Do not display it as a capture gap.
 
 ## Fetch review data on the backend
+
+The loopback example below uses the paged playback and coverage endpoints
+with the host's trusted token and the `ReviewWorkspace` component.
 
 The TypeScript helper paginates all three resources. Configure the API origin
 without `/v1` and retrieve the reviewer token from your server-side secret or

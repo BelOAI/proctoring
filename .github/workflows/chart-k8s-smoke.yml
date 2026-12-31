@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       candidate:
-        description: Install the digest-pinned chart artifact instead of the source chart
+        description: Use the staged server release package instead of the disposable OCI package
         type: boolean
         default: false
 
@@ -29,18 +29,15 @@ jobs:
           cluster_name: proctoring-chart-smoke
           wait: 120s
 
-      - name: Build the exact server source image
+      - uses: actions/download-artifact@v4
         if: ${{ !inputs.candidate }}
-        run: |
-          set -euo pipefail
-          docker build \
-            --platform linux/amd64 \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --file services/server/Dockerfile \
-            --tag proctoring-ci/server:chart-smoke \
-            .
-          kind load docker-image proctoring-ci/server:chart-smoke --name proctoring-chart-smoke
+        with:
+          name: oci-test-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/proctoring-candidates
+
+      - name: Pin the fMP4 candidates and package the chart in a disposable registry
+        if: ${{ !inputs.candidate }}
+        run: bash scripts/ci-package-chart.sh
 
       - uses: actions/download-artifact@v4
         if: inputs.candidate
@@ -56,6 +53,8 @@ jobs:
           candidate="$RUNNER_TEMP/server-release-candidate"
           test "$(jq -r .source_sha "$candidate/manifest.json")" = "$GITHUB_SHA"
           (cd "$candidate" && sha256sum --check --strict SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/chart-smoke"
+          jq -er '.images[].reference' "$candidate/manifest.json" > "$RUNNER_TEMP/chart-smoke/images.txt"
           echo "CHART_SMOKE_PACKAGE=$candidate/proctoring-$(jq -r .version "$candidate/manifest.json").tgz" >> "$GITHUB_ENV"
 
       - name: Start PostgreSQL and S3Mock in KinD
@@ -82,6 +81,14 @@ jobs:
                 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO proctoring_runtime;
               ALTER DEFAULT PRIVILEGES FOR ROLE proctoring_migrator IN SCHEMA public
                 GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO proctoring_runtime;
+              \connect platform_entitlements
+              CREATE ROLE entitlement_runtime LOGIN PASSWORD 'eligibility-read-only';
+              CREATE ROLE entitlement_migrator LOGIN PASSWORD 'eligibility-migration-only';
+              GRANT CONNECT ON DATABASE platform_entitlements TO entitlement_runtime, entitlement_migrator;
+              GRANT USAGE, CREATE ON SCHEMA public TO entitlement_migrator;
+              GRANT USAGE ON SCHEMA public TO entitlement_runtime;
+              ALTER DEFAULT PRIVILEGES FOR ROLE entitlement_migrator IN SCHEMA public
+                GRANT SELECT ON TABLES TO entitlement_runtime;
           ---
           apiVersion: apps/v1
           kind: StatefulSet
@@ -203,69 +210,51 @@ jobs:
             --namespace proctoring \
             --from-literal=DATABASE_URL="$migration_database_url"
 
-      - name: Install chart and run migration hook
+          platform_database='proctoring-postgres.proctoring-dependencies.svc.cluster.local:5432/platform_entitlements'
+          kubectl create secret generic proctoring-platform-entitlements-secrets --namespace proctoring \
+            --from-literal=DATABASE_URL="postgres://entitlement_runtime:eligibility-read-only@$platform_database" \
+            --from-literal=HYDRA_CONSENT_SERVICE_TOKEN=smoke-only-hydra-service-token-0123456789
+          kubectl create secret generic proctoring-platform-entitlements-migration-secrets --namespace proctoring \
+            --from-literal=DATABASE_URL="postgres://entitlement_migrator:eligibility-migration-only@$platform_database"
+          kubectl create secret generic proctoring-analysis-worker-secrets --namespace proctoring \
+            --from-literal=PROCTORING_API_BASE=http://127.0.0.1:18080 \
+            --from-literal=ANALYSIS_WORKER_SECRET=smoke-only-analysis-worker-secret-0123456789
+
+      - name: Install the packaged chart with both migration hooks and the queue worker
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_CANDIDATE: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
           replicaCount: 1
-          image:
-            repository: proctoring-ci/server
-            tag: chart-smoke
-            digest: ""
-            requireDigest: false
-            pullPolicy: Never
-          existingSecret: proctoring-server-secrets
-          migrations:
-            enabled: true
-            existingSecret: proctoring-migration-secrets
-          oidc:
-            issuer: http://oidc-smoke.invalid
-            audience: proctoring-chart-smoke
-            jwksUrl: http://oidc-smoke.invalid/jwks
-          metrics:
-            enabled: false
-          YAML
-          if [[ -n "${CHART_SMOKE_PACKAGE:-}" ]]; then
-            kubectl create secret docker-registry proctoring-registry --namespace proctoring \
-              --docker-server=ghcr.io --docker-username="$GITHUB_ACTOR" --docker-password="$GH_TOKEN"
-            cat > "$RUNNER_TEMP/chart-smoke-values.yaml" <<'YAML'
-          replicaCount: 1
-          imagePullSecrets:
-            - name: proctoring-registry
-          existingSecret: proctoring-server-secrets
-          migrations:
-            existingSecret: proctoring-migration-secrets
           oidc:
             issuer: http://oidc-smoke.invalid
             audience: proctoring-chart-smoke
             jwksUrl: http://oidc-smoke.invalid/jwks
           platformEntitlements:
             enabled: true
-            existingSecret: proctoring-platform-entitlements-secrets
-            migrations:
-              existingSecret: proctoring-platform-entitlements-migration-secrets
-          metrics:
-            enabled: false
+          analysisWorker:
+            enabled: true
+            state:
+              size: 256Mi
           YAML
-            platform_database='postgres://postgres:smoke-postgres-password@proctoring-postgres.proctoring-dependencies.svc.cluster.local:5432/platform_entitlements'
-            kubectl create secret generic proctoring-platform-entitlements-secrets --namespace proctoring \
-              --from-literal=DATABASE_URL="$platform_database" \
-              --from-literal=HYDRA_CONSENT_SERVICE_TOKEN=smoke-only-hydra-service-token-0123456789
-            kubectl create secret generic proctoring-platform-entitlements-migration-secrets --namespace proctoring \
-              --from-literal=DATABASE_URL="$platform_database"
+          if [[ "$RELEASE_CANDIDATE" == true ]]; then
+            kubectl create secret docker-registry proctoring-registry --namespace proctoring \
+              --docker-server=ghcr.io --docker-username="$GITHUB_ACTOR" --docker-password="$GH_TOKEN"
+            echo 'imagePullSecrets: [{name: proctoring-registry}]' >> "$RUNNER_TEMP/chart-smoke-values.yaml"
           fi
-          helm upgrade --install proctoring "${CHART_SMOKE_PACKAGE:-deploy/chart}" \
-            --namespace proctoring \
+          helm upgrade --install proctoring "$CHART_SMOKE_PACKAGE" \
+            --namespace proctoring --post-renderer ./scripts/ci-chart-loopback.sh \
             --values "$RUNNER_TEMP/chart-smoke-values.yaml" \
             --wait --timeout 5m
-          kubectl rollout status --namespace proctoring \
-            deployment/proctoring --timeout=180s
-          if [[ -n "${CHART_SMOKE_PACKAGE:-}" ]]; then
-            kubectl rollout status --namespace proctoring \
-              deployment/proctoring-platform-entitlements --timeout=180s
-          fi
+          kubectl -n proctoring rollout status deployment/proctoring --timeout=180s
+          kubectl -n proctoring rollout status deployment/proctoring-platform-entitlements --timeout=180s
+          kubectl -n proctoring rollout status statefulset/proctoring-analysis-worker --timeout=180s
+          kubectl -n proctoring get deployment,statefulset -o json |
+            jq -er '.items[].spec.template.spec.containers[] | select(.name != "api-loopback") | .image' |
+            sort > "$RUNNER_TEMP/chart-smoke/deployed.txt"
+          sort "$RUNNER_TEMP/chart-smoke/images.txt" | diff -u - "$RUNNER_TEMP/chart-smoke/deployed.txt"
 
       - name: Verify readiness, migration schema, and least privilege
         shell: bash
@@ -289,13 +278,7 @@ jobs:
             echo "Chart API did not become ready" >&2
             exit 1
           fi
-          migrations="$(kubectl exec --namespace proctoring-dependencies \
-            proctoring-postgres-0 -- psql -U postgres -d proctoring -Atqc \
-            'SELECT COUNT(*) FROM _sqlx_migrations WHERE success')"
-          if [[ ! "$migrations" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Expected successful SQLx migrations, observed: $migrations" >&2
-            exit 1
-          fi
+          bash scripts/ci-chart-database.sh
           analysis_jobs="$(kubectl exec --namespace proctoring-dependencies \
             proctoring-postgres-0 -- psql -U postgres -d proctoring -Atqc \
             "SELECT to_regclass('public.analysis_jobs') IS NOT NULL")"
@@ -330,7 +313,7 @@ jobs:
             > "$RUNNER_TEMP/chart-smoke-upgrade-port-forward.log" 2>&1 &
           port_forward_pid=$!
           trap 'kill "$port_forward_pid" >/dev/null 2>&1 || true' EXIT
-          helm upgrade proctoring "${CHART_SMOKE_PACKAGE:-deploy/chart}" \
+          helm upgrade proctoring "$CHART_SMOKE_PACKAGE" --post-renderer ./scripts/ci-chart-loopback.sh \
             --namespace proctoring \
             --reuse-values \
             --set server.apiMaxInFlight=513 \
@@ -361,6 +344,8 @@ jobs:
             sleep 2
           done
           [[ "$ready" == true ]]
+
+          bash scripts/ci-chart-database.sh --after-rollback
 
       - name: Collect and sanitize failure diagnostics
         if: failure()

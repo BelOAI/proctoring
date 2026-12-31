@@ -49,6 +49,7 @@ mod portable;
 mod recording_preview;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod reviewer_live;
+mod update;
 #[cfg(target_os = "windows")]
 mod windows_capture;
 #[cfg(target_os = "windows")]
@@ -362,23 +363,6 @@ fn recording_start_guard(
 }
 
 #[tauri::command]
-fn check_update_safety(app: tauri::AppHandle) -> Result<(), ParticipantError> {
-    if portable::enabled() {
-        return Err(ParticipantError::new(
-            FailureReason::UpdateBlocked,
-            "Use the organizer's portable package to update this copy.",
-        ));
-    }
-    if recording_active(&app)? {
-        return Err(ParticipantError::new(
-            FailureReason::UpdateBlocked,
-            "Stop recording and wait for local recovery before installing the update.",
-        ));
-    }
-    Ok(())
-}
-
-#[tauri::command]
 async fn finalize_session(
     app: tauri::AppHandle,
     session_id: String,
@@ -541,7 +525,7 @@ pub fn run() {
         reviewer_live::reviewer_live_status,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         reviewer_live::set_reviewer_live,
-        check_update_safety,
+        update::install_signed_update,
         close_participant_window,
         local_sessions,
         create_local_session,
@@ -597,7 +581,7 @@ pub fn run() {
         reviewer_live::reviewer_live_status,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         reviewer_live::set_reviewer_live,
-        check_update_safety,
+        update::install_signed_update,
         close_participant_window,
         local_sessions,
         create_local_session,
@@ -629,7 +613,7 @@ pub fn run() {
         reviewer_live::reviewer_live_status,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         reviewer_live::set_reviewer_live,
-        check_update_safety,
+        update::install_signed_update,
         close_participant_window,
         local_sessions,
         create_local_session,
@@ -688,7 +672,7 @@ pub fn run() {
         reviewer_live::reviewer_live_status,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         reviewer_live::set_reviewer_live,
-        check_update_safety,
+        update::install_signed_update,
         close_participant_window,
         local_sessions,
         create_local_session,

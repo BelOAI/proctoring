@@ -1,6 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { engine, type LocalSession, type GazeCalibrationStatus } from "./engine";
 import { CalibrationDialog, ConfirmDialog, type Confirmation } from "./desktop-dialogs";
@@ -419,14 +418,11 @@ function App() {
           || locks.current.has("share") || [...locks.current].some(key => key.startsWith("evidence:"))) {
           throw fail(msg("installBlocked"));
         }
-        await engine.checkUpdateSafety();
-        await candidate.downloadAndInstall(event => {
-          if (event.event === "Started") report("install", { message: msg("downloadingUpdate") });
-          if (event.event === "Finished") report("install", { message: msg("updateVerified") });
+        await engine.installSignedUpdate(candidate.rid, phase => {
+          report("install", { message: msg(phase === "downloading" ? "downloadingUpdate" : "updateVerified") });
         });
         updateCandidate.current = null;
         setUpdate(null);
-        if (platform !== "windows") await relaunch();
         return msg("updateInstalled");
       }, msg("updateInstallFailed")),
     });

@@ -44,3 +44,32 @@ test("capture gaps stay visible as technical timeline items", () => {
   assert.equal(item.status, "gap");
   assert.match(item.detail, /gap/);
 });
+
+const capacity = (sequence, occurred_at_ms, permitted_through) => ({
+  sequence, occurred_at_ms, kind: "analysis.capacity", summary: "Capacity changed", details: { permitted_through },
+});
+
+test("analysis intervals follow recording time and remain neutral during staged recovery", () => {
+  const items = technicalEventsToItems([
+    capacity(1, 1000, "paused"), capacity(2, 3000, "camera"),
+    capacity(3, 2000, "lightweight"), capacity(4, 4000, "screen"),
+  ], { startMs: 1500, endMs: 5000 });
+  const intervals = items.filter(item => item.status === "unavailable").sort((a, b) => a.atMs - b.atMs);
+  assert.deepEqual(intervals.map(item => [item.type, item.atMs, item.endMs, item.title]), [
+    ["technical", 1500, 2000, "On-device analysis unavailable"],
+    ["technical", 2000, 3000, "Camera and screen analysis unavailable"],
+    ["technical", 3000, 4000, "Screen analysis unavailable"],
+  ]);
+  assert.equal(items.at(-1).endMs, undefined);
+});
+
+test("open analysis pauses stop at the review boundary or interruption", () => {
+  const pause = capacity(1, 1000, "paused");
+  const bounds = { startMs: 1200, endMs: 2400 };
+  assert.equal(technicalEventsToItems([pause], bounds)[0].endMs, 2400);
+  const stopped = { sequence: 2, kind: "capture.interrupted", occurred_at_ms: 1800, summary: "Interrupted", details: {} };
+  assert.equal(technicalEventsToItems([pause, stopped], bounds)[0].endMs, 1800);
+  const simultaneous = technicalEventsToItems([pause, capacity(2, 1000, "screen")], { startMs: 0, endMs: 2400 });
+  assert.equal(simultaneous.length, 1);
+  assert.equal(simultaneous[0].status, undefined);
+});

@@ -10,7 +10,7 @@ Analysis results describe signals and their provenance. The assessment platform 
 | Transcription | The optional worker can process stored, validated audio with an operator-provided whisper.cpp model and record timed results. |
 | Speech overlap | The worker runs an approved ONNX export that implements the overlap-probability contract below. |
 
-For release v0.1.4, model files are distributed separately by the operator. The model inventory records legacy hashes as provenance. Treat model-dependent capability as unavailable until you verify the runtime, license, exact artifact digest, and target environment. See the [model inventory](../model-manifest.json) and [analysis worker setup](../operate/set-up-analysis-worker.md).
+The operator distributes model files separately. The model inventory records legacy hashes as provenance. Treat model-dependent capability as unavailable until you verify the runtime, license, exact artifact digest, and target environment. See the [model inventory](../model-manifest.json) and [analysis worker setup](../operate/set-up-analysis-worker.md).
 
 Results use explicit availability, coverage, time bounds, and provenance. Read them with the API operations documented in the [API reference](api.md). Apply the session's retention deadline to queued results and local worker state.
 

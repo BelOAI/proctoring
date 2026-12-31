@@ -249,12 +249,23 @@ def run(stack, tmp):
         return subprocess.check_output(["docker", "exec", container, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
                                         "-U", "postgres", "-c", statement], text=True).strip()
 
+    def check_migrations(through=None):
+        expected = []
+        for path in sorted((ROOT / "services/server/migrations").glob("*.sql")):
+            version = int(path.name.split("_", 1)[0])
+            if through is None or version <= through:
+                expected.append(f"{version}|t|{hashlib.sha384(path.read_bytes()).hexdigest()}")
+        applied = sql("SELECT version,success,encode(checksum,'hex') FROM _sqlx_migrations ORDER BY version")
+        if not expected or applied.splitlines() != expected:
+            raise RuntimeError("Unexpected SQLx migration history, failed migration or checksum mismatch")
+
     binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"
     prior = Path(os.environ["PROCTORING_PRIOR_BIN_DIR"]) if os.getenv("PROCTORING_PRIOR_BIN_DIR") else None
     if prior:
         assert rustfs and prior.resolve() != binaries.resolve()
         assert (prior/"proctoring-server").is_file() and (prior/"proctoring-analysis-worker").is_file()
     server = start_server(stack, prior or binaries, env, api)
+    check_migrations(31 if prior else None)
 
     def call(path, token, body=None, codes=(200, 201)):
         code, data, _ = request(api+path, "GET" if body is None else "POST", token, body)
@@ -335,10 +346,8 @@ def run(stack, tmp):
                     assert sql("SELECT state FROM evidence_objects") == "uploading"
                 resumed = time.monotonic()
                 stop(server)
-                if prior:
-                    assert sql("SELECT max(version) FROM _sqlx_migrations") == "31"
                 server = start_server(stack, binaries, env, api)
-                assert int(sql("SELECT max(version) FROM _sqlx_migrations")) >= 33
+                check_migrations()
                 # An unfinished upload may expire without ever having a receipt.
                 sql("""BEGIN;
                     DO $$ BEGIN
@@ -400,7 +409,8 @@ def run(stack, tmp):
     assert not call(prefix+"/review/window?start_ms=2000&end_ms=3000", reviewer)["objects"]
     # Isolated interval after the real media. Use a known visible session.
     bounds = prefix+"/review/window?start_ms=2000&end_ms="
-    call(bounds+"302001", scoped, codes=(400,))
+    code, body, _ = request(api+bounds+"302001", "GET", scoped)
+    assert code == 400 and json.loads(body)["code"] == "invalid_request"
     for first, last in [(1, 500), (501, 501)]:
         sql(f"""INSERT INTO evidence_objects
                 (session_id,object_id,source_id,segment_index,started_at_ms,ended_at_ms,size_bytes,
@@ -423,12 +433,23 @@ def run(stack, tmp):
             assert [len(p["object_ids"]) for p in call(bounds+"2018",scoped)["playlists"]] == [16,1]
         else:
             for source in ["display:2", "camera:2"]:
-                call(bounds+"302000&source_id="+source, scoped, codes=(400,))
+                code, body, _ = request(api+bounds+"302000&source_id="+source, "GET", scoped)
+                assert code == 400 and json.loads(body)["code"] == "review_window_too_dense"
+            smaller = call(bounds+"2480", scoped)
+            assert len(smaller["objects"]) == 479 and len(smaller["coverage"]) == 958
     sql(f"DELETE FROM evidence_objects WHERE session_id='{session}' AND source_id='display:2'; DELETE FROM session_events WHERE session_id='{session}' AND sequence>1000")
     print("PASS review window 300000/300001 ms, 500/501 objects and gaps, 16/17 playlist entries")
     filters = "?start_ms=1000&end_ms=1500"
     events = call(prefix+"/analysis/events"+filters, scoped)["items"]
     assert len(events)==1 and events[0]["details"]["permitted_through"]=="paused"
+    # Recovery has not been staged yet. A seek still retains the preceding
+    # analysis pause once, followed by the in-window return to full capacity.
+    middle = prefix+"/analysis/events?start_ms=1200&end_ms=1800&limit=1"
+    pause = call(middle, scoped)
+    assert pause["items"] == events and pause["next_sequence"] == 1
+    resumed = call(middle+"&after_sequence=1", scoped)
+    assert [item["details"]["permitted_through"] for item in resumed["items"]] == ["screen"]
+    assert not call(prefix+"/analysis/events?start_ms=1501&end_ms=1800", scoped)["items"]
     for endpoint in ["analysis/transcripts","analysis/findings","annotations","analysis/events"]:
         call(prefix+"/"+endpoint+"?start_ms=0", reviewer, codes=(400,))
         call(prefix+"/"+endpoint+filters, scoped)
@@ -477,6 +498,8 @@ def run(stack, tmp):
     call(route+"/recovery/"+str(window["id"]), task, dict(status="ocr", text="private"), (400,))
     assert call(job_path+"/fail", secret, dict(worker_id, error_code="temporary"))["state"] == "retry"
     call(route+"/recovery", task, codes=(403,))
+    assert sql("SELECT state,attempt_count FROM analysis_jobs") == "retry|1"
+    assert sql("SELECT count(*) FROM analysis_task_credentials") == "0"
     sql("UPDATE analysis_jobs SET next_attempt_at=now()")
     if prior:
         # Use the released worker with the upgraded server on a retried job.
@@ -493,6 +516,16 @@ def run(stack, tmp):
         time.sleep(0.5)
     else:
         raise RuntimeError("worker timeout")
+
+    def check_retried_job():
+        assert sql("SELECT id,state,attempt_count,worker_id IS NULL,lease_expires_at IS NULL "
+                   "FROM analysis_jobs") == f"{job['id']}|complete|2|t|t"
+        assert sql("SELECT count(*) FROM analysis_task_credentials") == "0"
+        assert sql("SELECT id,result IS NOT NULL FROM analysis_recovery_windows") == f"{window['id']}|t"
+        assert call(internal+"/jobs/claim", secret, dict(worker_id, recovery_v1=True))["job"] is None
+        call(route+"/recovery", task, codes=(403,))
+
+    check_retried_job()
     timeline = prefix+"/analysis/recovery"
     rows = call(timeline+"?start_ms=1000&end_ms=1500", reviewer)["items"]
     assert len(rows) == 1 and rows[0]["origin"] == "server"
@@ -500,7 +533,6 @@ def run(stack, tmp):
     if "PROCTORING_TEST_VIDEO" in os.environ:
         assert rows[0]["result"]["rule_ids"] == [41]
     assert not call(timeline+"?start_ms=1500&end_ms=2000", reviewer)["items"]
-    assert sql("SELECT count(*) FROM analysis_task_credentials") == "0"
     assert sql("SELECT count(*) FROM session_events WHERE event_type='analysis.capacity'") == "2"
     assert not fixture.leaked
     assert not list((tmp/"state"/"tmp").iterdir())
@@ -544,6 +576,7 @@ def run(stack, tmp):
     restored_env = dict(env, DATABASE_URL=restored_url, S3_ENDPOINT=storage)
     # An older runtime must not try to re-apply the old embedded migration list.
     server = start_server(stack, prior or binaries, dict(restored_env, SKIP_MIGRATIONS="true"), api)
+    check_migrations()
     assert call(feed+f"&after={cursor}", projection) == checkpoint
     cursor = checkpoint["next_cursor"]
     assert not call(feed+f"&after={cursor}", projection)["items"]
@@ -558,7 +591,7 @@ def run(stack, tmp):
     replay = call(prefix+"/manifest/complete", credential, manifest)
     assert replay["manifest_sha256"] == confirmed["manifest_sha256"]
     assert sql("SELECT count(*) FROM session_manifests") == "1"
-    assert sql("SELECT state FROM analysis_jobs") == "complete"
+    check_retried_job()
     assert call(timeline+"?start_ms=1000&end_ms=1500", reviewer)["items"] == rows
     assert restored is None or not restored.leaked
     print(f"PASS restored Docker database, three objects, receipts, manifest and OCR in {time.monotonic()-started:.2f}s")
@@ -569,7 +602,12 @@ def run(stack, tmp):
     print("PASS restored change cursor, terminal page and idempotent API revocation")
     if prior:
         print("PASS migration from 31, prior worker on current server and prior runtime rollback")
-    assert request(review+"playlist.m3u8"+query,"GET",scoped,headers=origin)[0] in (403,409)
+    # Prior releases returned a transient conflict for revocation. The
+    # current server must close review with a terminal denial on every path.
+    for endpoint in [review+"playlist.m3u8"+query, review+"window"+query,
+                     api+prefix+"/analysis/events"+filters, api+prefix+"/annotations"+filters]:
+        code = request(endpoint, "GET", scoped, headers=origin)[0]
+        assert code in ((403, 409) if prior else (403,)), (endpoint, code)
     if rustfs:
         assert sql("SELECT extract(epoch FROM retention_deadline)::bigint FROM sessions") == str(policy["retention_deadline"])
         assert sql("SELECT count(*) FROM evidence_objects WHERE state='verified'") == "3"

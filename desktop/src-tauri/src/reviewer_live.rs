@@ -7,8 +7,8 @@ use crate::{
 use livekit::{
     options::TrackPublishOptions,
     prelude::{
-        ConnectionQuality, LocalAudioTrack, LocalTrack, LocalVideoTrack, Room, RoomOptions,
-        TrackSource,
+        ConnectionQuality, ConnectionState, LocalAudioTrack, LocalTrack, LocalVideoTrack, Room,
+        RoomOptions, TrackSource,
     },
     webrtc::{
         audio_frame::AudioFrame,
@@ -333,6 +333,16 @@ impl ReviewerLive {
 }
 
 impl Recording {
+    // A lost viewer or publisher lease ends only this publication. The
+    // recorder and its archive stay active while demand is checked again.
+    fn clear_publication(&self, generation: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == generation {
+                state.buffers.clear();
+            }
+        }
+    }
+
     fn finish(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.finished = true;
@@ -672,12 +682,7 @@ async fn publish_requested(
         // The grant endpoint rechecks viewer demand and session permissions.
         grant_requested = true;
         let grant = live_publisher::request_publisher_grant(session, lease, false).await?;
-        if !sources.iter().all(|source| {
-            grant
-                .publish_sources
-                .iter()
-                .any(|kind| kind == source.kind.livekit_name())
-        }) {
+        if !covers_sources(&grant.publish_sources, &sources) {
             return Err(
                 "The publisher grant no longer covers the authorized recording sources.".into(),
             );
@@ -700,11 +705,7 @@ async fn publish_requested(
         result
     }
     .await;
-    if let Ok(mut state) = recording.state.lock() {
-        if state.generation == generation {
-            state.buffers.clear();
-        }
-    }
+    recording.clear_publication(generation);
     if grant_requested {
         let _ = live_publisher::release_publisher_lease(session, lease).await;
     }
@@ -717,6 +718,31 @@ async fn publish_requested(
 enum Track {
     Video(NativeVideoSource),
     Audio(NativeAudioSource),
+}
+
+fn covers_sources(granted: &[String], sources: &[&Source]) -> bool {
+    sources.iter().all(|source| {
+        granted
+            .iter()
+            .any(|kind| kind == source.kind.livekit_name())
+    })
+}
+
+fn check_transport(
+    connection: ConnectionState,
+    expires_at: i64,
+    now: SystemTime,
+) -> Result<(), String> {
+    // Never enqueue frames while the SDK reconnects under an old grant.
+    // The outer loop checks demand and policy again and obtains a fresh lease.
+    if connection != ConnectionState::Connected
+        || now
+            .duration_since(UNIX_EPOCH)
+            .map_or(true, |time| time.as_secs() as i64 >= expires_at)
+    {
+        return Err("The live room lost its connection or its lease expired.".into());
+    }
+    Ok(())
 }
 
 fn label(kind: Kind) -> (&'static str, TrackSource) {
@@ -740,6 +766,7 @@ async fn publish_tracks(
     let mut labels = Vec::new();
     let mut ordinals = HashMap::new();
     for source in sources {
+        check_transport(room.connection_state(), grant.expires_at, SystemTime::now())?;
         if !recording.allowed(generation) {
             return Ok(());
         }
@@ -818,13 +845,7 @@ async fn publish_tracks(
     let mut next_renewal = Instant::now() + LEASE_RENEWAL;
     let mut expires_at = grant.expires_at;
     while recording.allowed(generation) && capture_is_recording(app, &recording.id) == Some(true) {
-        if SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(true, |now| now.as_secs() as i64 >= expires_at)
-            || room.connection_state() == livekit::prelude::ConnectionState::Disconnected
-        {
-            return Err("The live room closed or its lease expired.".into());
-        }
+        check_transport(room.connection_state(), expires_at, SystemTime::now())?;
         if Instant::now() >= next_sample {
             let link = room.local_participant().connection_quality();
             let device = crate::analysis_budget::live_pressure();
@@ -857,12 +878,7 @@ async fn publish_tracks(
                     .await?;
             if renewed.room != grant.room
                 || renewed.livekit_url != grant.livekit_url
-                || sources.iter().any(|source| {
-                    !renewed
-                        .publish_sources
-                        .iter()
-                        .any(|kind| kind == source.kind.livekit_name())
-                })
+                || !covers_sources(&renewed.publish_sources, sources)
             {
                 return Err("The live-view authorization changed.".into());
             }
@@ -870,6 +886,8 @@ async fn publish_tracks(
             next_renewal = Instant::now() + LEASE_RENEWAL;
         }
         for (id, track) in &tracks {
+            // Lease renewal, demand and previous audio sends can all await.
+            check_transport(room.connection_state(), expires_at, SystemTime::now())?;
             if !recording.allowed(generation) {
                 return Ok(());
             }
@@ -952,6 +970,32 @@ fn convert(frame: Thumbnail) -> I420Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_requires_a_live_grant_covering_every_track() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        for connection in [ConnectionState::Disconnected, ConnectionState::Reconnecting] {
+            assert!(check_transport(connection, 101, now).is_err());
+        }
+        assert!(check_transport(ConnectionState::Connected, 100, now).is_err());
+        assert!(check_transport(ConnectionState::Connected, 101, now).is_ok());
+
+        let display = Source {
+            id: "display:1".into(),
+            kind: Kind::ScreenShare,
+        };
+        let camera = Source {
+            id: "camera:1".into(),
+            kind: Kind::Camera,
+        };
+        let sources = [&display, &camera];
+        assert!(covers_sources(
+            &["screen_share".into(), "camera".into()],
+            &sources
+        ));
+        assert!(!covers_sources(&["screen_share".into()], &sources));
+        assert!(!covers_sources(&[], &sources));
+    }
 
     #[test]
     fn pressure_reduces_live_rate_before_size_and_recovers_in_steps() {
@@ -1113,6 +1157,14 @@ mod tests {
                     if frames.len() == 1 && frames[0].samples[0] == level));
             }
         }
+        // Losing a live lease discards only ephemeral samples. A delayed
+        // cleanup from another publication cannot clear the current buffers.
+        recording.clear_publication(1);
+        assert_eq!(recording.state.lock().unwrap().buffers.len(), sources.len());
+        recording.clear_publication(0);
+        assert!(recording.state.lock().unwrap().buffers.is_empty());
+        assert!(recording.allowed(0));
+        assert_eq!(recording.state.lock().unwrap().sources.len(), sources.len());
         live.stop_capture("previous");
         assert!(recording.allowed(0));
         live.stop_capture("current");

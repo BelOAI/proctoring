@@ -140,13 +140,30 @@ async fn list_technical_events(
 ) -> Result<Json<ReviewTechnicalEventPage>, ApiError> {
     let context = review_context(&state, session_id, &headers, "review:read").await?;
     let (after, limit) = page_bounds(&query)?;
+    // A seek can land in the middle of a period of reduced analysis. Include
+    // the last applicable transition once, in normal sequence/cursor order.
+    // A capture boundary or a return to full capacity cancels that carry-in.
     let rows = sqlx::query_as::<_, (i64, String, i64, Value)>(
-        "SELECT sequence,event_type,review_start_ms,payload FROM session_events WHERE session_id=$1 AND sequence>$2 AND event_type=ANY($3) AND ($5::bigint IS NULL OR (review_start_ms<$6 AND (review_start_ms>=$5 OR review_end_ms>$5))) ORDER BY sequence LIMIT $4",
+        "SELECT sequence,event_type,review_start_ms,payload FROM session_events
+         WHERE session_id=$1 AND sequence>$2 AND event_type=ANY($3)
+           AND ($5::bigint IS NULL OR (review_start_ms<$6 AND (
+                review_start_ms>=$5 OR review_end_ms>$5 OR sequence=(
+                    SELECT CASE WHEN event_type='analysis.capacity'
+                              AND payload->>'permittedThrough' IN ('paused','lightweight','camera')
+                                THEN sequence END
+                    FROM session_events WHERE session_id=$1 AND review_start_ms<=$5
+                      AND event_type IN ('analysis.capacity','capture.started','capture.stopped',
+                                         'capture.interrupted','capture.deadline_reached')
+                    ORDER BY review_start_ms DESC,sequence DESC LIMIT 1
+                )
+           ))) ORDER BY sequence LIMIT $4",
     )
     .bind(session_id)
     .bind(after)
     .bind(REVIEW_EVENT_KINDS)
-    .bind(limit + 1).bind(query.start_ms).bind(query.end_ms)
+    .bind(limit + 1)
+    .bind(query.start_ms)
+    .bind(query.end_ms)
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable())?;
@@ -390,7 +407,7 @@ async fn review_context(
             && (grant.session_id == Some(session_id) || grant.session_id.is_none())
             && grant.scopes.iter().any(|scope| scope == effective_scope)
     });
-    if !permitted {
+    if !permitted || row.1 == "revoked" {
         return Err(forbidden());
     }
     let active_review =

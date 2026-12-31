@@ -201,10 +201,9 @@ pub(crate) async fn demo_start_recording(
     let (origin, indices, deadline) = {
         let mut journal = journal.lock().map_err(|error| error.to_string())?;
         let session = journal
-            .local_sessions()
+            .local_session(session_id)
             .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|row| row.id == session_id.to_string() && row.status == "admitted")
+            .filter(|row| row.status == "admitted")
             .ok_or("The demo recording requires an admitted session.")?;
         if crate::unix_time()? + WINDOW_MS / 1_000 >= session.recording_deadline {
             return Err("The recording window is ending.".into());

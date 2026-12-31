@@ -84,11 +84,11 @@ platformEntitlements:
     existingSecret: proctoring-platform-entitlements-migration-secrets
 ```
 
-Apply the existing pinned server/chart release and wait for the deployment:
+Use the same chart version as the API. This example uses the published evaluation release.
 
 ```sh
 helm upgrade --install proctoring oci://ghcr.io/beloai/charts/proctoring \
-  --version 0.1.4 --namespace proctoring --values /secure/path/proctoring-values.yaml \
+  --version 0.1.7 --namespace proctoring --values /secure/path/proctoring-values.yaml \
   --wait --timeout 10m
 kubectl -n proctoring rollout status deployment/proctoring-platform-entitlements --timeout=2m
 ```

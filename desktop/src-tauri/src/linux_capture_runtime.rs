@@ -128,10 +128,8 @@ impl LinuxEvidenceRecorder {
                 .lock()
                 .map_err(|_| "local journal lock unavailable")?;
             let session = journal_guard
-                .local_sessions()
+                .local_session(session_id)
                 .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|session| session.id == session_id.to_string())
                 .ok_or_else(|| {
                     "Linux capture session is not present in the local journal".to_owned()
                 })?;

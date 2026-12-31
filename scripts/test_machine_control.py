@@ -78,6 +78,40 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(api.kwargs["X-Proctoring-Machine"], "check" if check else "1")
                 self.assertEqual(json.loads(api.args[2])["idempotency_key"], OP)
 
+    def test_transfer_requires_complete_frame_and_matching_service_version(self):
+        version = "1.2.3"
+        payload = json.dumps({"version": version}).encode()
+
+        def frame(data):
+            return len(data).to_bytes(4, "big") + data
+
+        with patch.object(ctl.socket, "socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            for bad in (b"\0\0", frame(payload + b" ")[:-1], frame(b'{"version":"1.2.4"}'),
+                        frame(b'{"version":"other","version":"1.2.3"}')):
+                with self.subTest(reply=bad), self.assertRaisesRegex(ctl.Failure, "transfer_unavailable"):
+                    sock.makefile.return_value = io.BytesIO(bad)
+                    ctl.transfer(CONFIG["api_base"], version)
+            sock.makefile.return_value = io.BytesIO(frame(payload))
+            ctl.transfer(CONFIG["api_base"], version)
+
+    def test_stop_and_submission_retries_preserve_the_original_identifiers(self):
+        recording, session = str(uuid.uuid4()), str(uuid.uuid4())
+        stale = dict(ok=False, error="recording_changed")
+        pending = dict(ok=True, session_state="admitted", submission_requested=True, pending_segments=1)
+        complete = dict(ok=True, session_state="completed", pending_segments=0)
+        with (patch.object(ctl, "seat", return_value=("a", 1000)),
+              patch.object(ctl, "desktop", side_effect=[stale, pending, pending, complete]) as desktop,
+              patch.object(ctl, "admit") as admit):
+            self.assertEqual(ctl.dispatch(["stop", recording]), stale)
+            desktop.assert_called_with(1000, {"command": "stop", "id": recording})
+            for _ in range(2):
+                self.assertEqual(ctl.dispatch(["submit", session]), pending)
+                desktop.assert_called_with(1000, {"command": "submit", "id": session})
+            self.assertEqual(ctl.dispatch(["status", session]), complete)
+            desktop.assert_called_with(1000, {"command": "status", "id": session})
+            admit.assert_not_called()
+
     def test_preflight_does_not_need_a_login(self):
         profile = dict(api_base=CONFIG["api_base"], version="1.2.3", installation_id="fixture")
         with (patch.object(ctl, "load_config", return_value=CONFIG),

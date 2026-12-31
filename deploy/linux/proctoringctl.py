@@ -201,8 +201,12 @@ def transfer(api, version):
             raw = encode({"check": api})
             sock.sendall(len(raw).to_bytes(4, "big") + raw)
             with sock.makefile("rb") as stream:
-                length = int.from_bytes(stream.read(4), "big")
-                if not 0 < length <= 512 or json.loads(stream.read(length)) != {"version": version}:
+                header = stream.read(4)
+                length = int.from_bytes(header, "big")
+                if len(header) != 4 or not 0 < length <= 512:
+                    raise Failure("transfer_unavailable")
+                payload = stream.read(length)
+                if len(payload) != length or json.loads(payload, object_pairs_hook=unique) != {"version": version}:
                     raise Failure("transfer_unavailable")
     except (ValueError, OSError):
         raise Failure("transfer_unavailable") from None

@@ -6,7 +6,7 @@ if [[ $# -ne 0 && $# -ne 3 ]]; then
   echo "Usage: $0 [typescript-sdk.tgz react-review.tgz python-sdk.whl]" >&2
   exit 2
 fi
-python_package=https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai_proctoring_sdk-0.1.4-py3-none-any.whl
+python_package=https://github.com/BelOAI/proctoring/releases/download/v0.1.7/beloai_proctoring_sdk-0.1.7-py3-none-any.whl#sha256=95f04f3958c09df8138e1f1ee3a65f8937042c42afb65843cf90f9da641f6d0f
 if [[ $# -eq 3 ]]; then
   typescript_package=$(cd "$(dirname "$1")" && printf '%s/%s' "$PWD" "$(basename "$1")")
   react_package=$(cd "$(dirname "$2")" && printf '%s/%s' "$PWD" "$(basename "$2")")

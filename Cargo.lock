@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-analysis-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "image",
  "libloading 0.8.9",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-analysis-worker"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ffmpeg-next",
  "hex",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-client-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-contracts"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-entitlements"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "proctoring-contracts",
  "serde",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",

@@ -1,5 +1,5 @@
 import type { NativeReason } from "./i18n";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type CaptureAvailability = {
   state: "not_implemented" | "available" | "permission_required" | "unavailable";
@@ -118,7 +118,8 @@ export type EngineEvent = {
 // All webview-to-engine calls go through this typed command boundary.
 export const engine = {
   status: () => invoke<DesktopStatus>("desktop_status"),
-  checkUpdateSafety: () => invoke<void>("check_update_safety"),
+  installSignedUpdate: (rid: number, onProgress: (phase: "downloading" | "verified") => void) =>
+    invoke<void>("install_signed_update", { rid, progress: new Channel(onProgress) }),
   recordingPreview: (recordingId: string) =>
     invoke<RecordingPreviewFrame[]>("read_recording_preview", { recordingId }),
   closeWindow: (allowPending: boolean) => invoke<void>("close_participant_window", { allowPending }),

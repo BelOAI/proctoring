@@ -313,7 +313,9 @@ export function RecordingReviewPlayer({
     ...data.annotations.map(note => ({ id: note.annotation_id, atMs: note.at_ms,
       type: "comment" as const, title: note.text, endMs: note.ended_at_ms ?? undefined })),
     ...analysisResultsToItems(data.transcripts, data.findings),
-    ...technicalEventsToItems(data.technical_events),
+    ...technicalEventsToItems(data.technical_events, {
+      startMs: data.interval?.startMs ?? 0, endMs: Math.min(duration, data.interval?.endMs ?? duration),
+    }, t),
     ...(data.recovery ?? []).map(item => ({
       id: `recovery:${item.id}`, atMs: item.start_ms, endMs: item.end_ms, sourceId: item.source_id,
       type: "technical" as const, title: t(!item.result || item.result.status === "unavailable" ? "missedCheck" : "serverSample"),
@@ -325,7 +327,7 @@ export function RecordingReviewPlayer({
       id: `gap:${range.source_id}:${range.started_at_ms}`, atMs: range.started_at_ms, endMs: range.ended_at_ms,
       type: "gap" as const, title: t("gap"), sourceId: range.source_id,
     })),
-  ].sort((a, b) => a.atMs - b.atMs), [data, t]);
+  ].sort((a, b) => a.atMs - b.atMs), [data, duration, t]);
   const hasLegacyContest = Boolean(onContestOpen || contestPanel || contestMarkers.length || score.length);
   const external = dataSources.map(source => {
     const entry = sourceResults.get(source.id);

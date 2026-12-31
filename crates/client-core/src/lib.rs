@@ -512,9 +512,7 @@ impl Journal {
         })
     }
 
-    pub fn local_sessions(&self) -> Result<Vec<LocalSession>, JournalError> {
-        let mut query = self.db.prepare(
-            "SELECT s.id,s.status,s.created_at,s.recording_deadline,s.upload_deadline,
+    const LOCAL_SESSION_QUERY: &str = "SELECT s.id,s.status,s.created_at,s.recording_deadline,s.upload_deadline,
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('finalized','uploading')),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
                 (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
@@ -525,25 +523,44 @@ impl Journal {
              FROM sessions s LEFT JOIN local_segments e ON e.object_id=(
                 SELECT object_id FROM local_segments WHERE session_id=s.id AND last_error IS NOT NULL
                 ORDER BY updated_at DESC,object_id LIMIT 1
-             ) ORDER BY s.created_at DESC,s.id LIMIT 100",
-        )?;
-        let rows = query.query_map([], |row| {
-            Ok(LocalSession {
-                id: row.get(0)?,
-                status: row.get(1)?,
-                created_at: row.get(2)?,
-                recording_deadline: row.get(3)?,
-                upload_deadline: row.get(4)?,
-                pending_segments: row.get(5)?,
-                confirmed_segments: row.get(6)?,
-                waiting_retry_segments: row.get(7)?,
-                interrupted_segments: row.get(8)?,
-                last_upload_error: row.get(9)?,
-                last_upload_reason: read_failure_reason(row, 10)?,
-                submission_requested: row.get(11)?,
-            })
-        })?;
+             )";
+
+    fn read_local_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSession> {
+        Ok(LocalSession {
+            id: row.get(0)?,
+            status: row.get(1)?,
+            created_at: row.get(2)?,
+            recording_deadline: row.get(3)?,
+            upload_deadline: row.get(4)?,
+            pending_segments: row.get(5)?,
+            confirmed_segments: row.get(6)?,
+            waiting_retry_segments: row.get(7)?,
+            interrupted_segments: row.get(8)?,
+            last_upload_error: row.get(9)?,
+            last_upload_reason: read_failure_reason(row, 10)?,
+            submission_requested: row.get(11)?,
+        })
+    }
+
+    pub fn local_sessions(&self) -> Result<Vec<LocalSession>, JournalError> {
+        let mut query = self.db.prepare(&format!(
+            "{} ORDER BY s.created_at DESC,s.id LIMIT 100",
+            Self::LOCAL_SESSION_QUERY
+        ))?;
+        let rows = query.query_map([], Self::read_local_session)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Managed controllers may retry a submission long after it leaves UI history.
+    pub fn local_session(&self, id: Uuid) -> Result<Option<LocalSession>, JournalError> {
+        self.db
+            .query_row(
+                &format!("{} WHERE s.id=?1", Self::LOCAL_SESSION_QUERY),
+                [id.to_string()],
+                Self::read_local_session,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn evidence_queue(&self, session_id: Uuid) -> Result<EvidenceQueue, JournalError> {
@@ -669,37 +686,11 @@ impl Journal {
     /// The UI list is intentionally capped, but applying that cap to the
     /// scheduler can permanently starve older admitted recordings.
     pub fn active_sync_sessions(&self) -> Result<Vec<LocalSession>, JournalError> {
-        let mut query = self.db.prepare(
-            "SELECT s.id,s.status,s.created_at,s.recording_deadline,s.upload_deadline,
-                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('finalized','uploading')),
-                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state IN ('confirmed','deleted')),
-                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='finalized' AND e.upload_retry_at>unixepoch()),
-                (SELECT count(*) FROM local_segments e WHERE e.session_id=s.id AND e.state='interrupted'),
-                e.last_error,
-                e.last_error_reason,
-                EXISTS(SELECT 1 FROM local_submission_requests WHERE session_id=s.id AND s.status='admitted')
-             FROM sessions s LEFT JOIN local_segments e ON e.object_id=(
-                SELECT object_id FROM local_segments WHERE session_id=s.id AND last_error IS NOT NULL
-                ORDER BY updated_at DESC,object_id LIMIT 1
-             ) WHERE s.status IN ('admitted','recording','uploading')
-             ORDER BY s.created_at,s.id",
-        )?;
-        let rows = query.query_map([], |row| {
-            Ok(LocalSession {
-                id: row.get(0)?,
-                status: row.get(1)?,
-                created_at: row.get(2)?,
-                recording_deadline: row.get(3)?,
-                upload_deadline: row.get(4)?,
-                pending_segments: row.get(5)?,
-                confirmed_segments: row.get(6)?,
-                waiting_retry_segments: row.get(7)?,
-                interrupted_segments: row.get(8)?,
-                last_upload_error: row.get(9)?,
-                last_upload_reason: read_failure_reason(row, 10)?,
-                submission_requested: row.get(11)?,
-            })
-        })?;
+        let mut query = self.db.prepare(&format!(
+            "{} WHERE s.status IN ('admitted','recording','uploading') ORDER BY s.created_at,s.id",
+            Self::LOCAL_SESSION_QUERY
+        ))?;
+        let rows = query.query_map([], Self::read_local_session)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -2232,6 +2223,18 @@ mod tests {
         );
         assert_eq!(journal.upload_totals().unwrap(), (1, 0));
 
+        journal
+            .set_submission_requested(session_ids[0], true)
+            .unwrap();
+        drop(journal);
+        let journal = Journal::open_with_media_root(dir.db(), dir.media()).unwrap();
+        let old = journal.local_session(session_ids[0]).unwrap().unwrap();
+        assert!(old.submission_requested);
+        assert_eq!(old.pending_segments, 1);
+        assert_eq!(old.confirmed_segments, 0);
+        assert_eq!(journal.next_ready_submission().unwrap(), None);
+        assert!(journal.local_session(Uuid::new_v4()).unwrap().is_none());
+
         let sync_sessions = journal.active_sync_sessions().unwrap();
         assert_eq!(sync_sessions.len(), 105);
         assert!(
@@ -2258,6 +2261,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(journal.local_sessions().unwrap().len(), 100);
+        assert_eq!(
+            journal
+                .local_session(session_ids[0])
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
         assert_eq!(
             journal.completed_session_ids().unwrap(),
             vec![session_ids[0].to_string()]

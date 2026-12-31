@@ -492,10 +492,9 @@ pub async fn windows_recording_start(
         .journal
         .lock()
         .map_err(|_| "local journal lock unavailable")?
-        .local_sessions()
+        .local_session(session_uuid)
         .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|session| session.id == session_id)
+        .filter(|session| session.id == session_id)
         .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
     if local_session.status != "admitted" {
         return Err("Recording can start only for an admitted session.".into());

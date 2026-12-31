@@ -2,12 +2,16 @@
 
 Use this task to install the Proctoring API into a Kubernetes namespace with
 PostgreSQL, object storage, OIDC, and LiveKit configured. The commands pin the
-published server chart to `0.1.4`. The chart pins the API image by digest.
+published evaluation chart to `0.1.7`. The chart pins the API, analysis
+worker and entitlement service images by digest. Use the same release for
+all three services. Check the [release manifest](../reference/downloads.md)
+before changing the version.
 
-The optional API relay below is implemented in source chart `0.1.5`; it is not
-available in the pinned published `0.1.4` chart. Keep relay disabled with the
-published chart. Enable it only after building or installing a matching server
-and chart release that includes the relay routes and settings.
+The published chart includes the optional upload relay. It leaves the relay
+disabled until you configure throughput limits. Managed Linux machine
+authentication requires a newer matching server and chart. The published
+`0.1.7` package predates that feature and the retention fixes in migrations
+0032 and 0033.
 
 ## Before you start
 
@@ -143,7 +147,7 @@ examples/docs/deploy
 KUBE_CONTEXT=production API_ORIGIN=https://proctoring.example.com examples/docs/verify
 ```
 
-The deploy helper installs chart `0.1.4` from GHCR and waits for the API and
+The deploy helper installs chart `0.1.7` from GHCR and waits for the API and
 migration hook. It does not create or change the database, bucket, identity
 provider, or LiveKit resources. Authenticate Helm and configure Kubernetes
 image-pull credentials first if GHCR access is private. Review the
@@ -159,11 +163,16 @@ and [desktop setup](../record/install-desktop.md) tasks to submit and review a s
 recording. For network paths, metrics, upgrades, and recovery, see
 [Operate and recover](operate-and-recover.md).
 
-These checks verify the installation and database connection; they do not
-qualify a production rollout. Before production, complete the [release
-verification requirements](../reference/verification.md). The published
-v0.1.4 release is qualified only with virtual sources in CI; physical-device
-and production-capacity qualification remain outstanding.
+CI tests a packaged chart in a disposable KinD cluster. It checks the image
+digests, applies both migration histories with separate database roles, and
+retries an expired worker lease. After changing the API concurrency setting
+and rolling back, it checks the migration histories and completed job again.
+For a rollback across versions, follow the
+[recovery rehearsal](operate-and-recover.md#retention-and-rollback-rehearsal).
+
+Before production, complete the [release verification requirements](../reference/verification.md).
+The published v0.1.7 prerelease has virtual source coverage only. Physical
+devices and production capacity still need verification.
 
 ## BelOAI production on FRA1
 

@@ -9,8 +9,8 @@
     "smoke": "npm run typecheck && npm run build && node smoke.mjs"
   },
   "dependencies": {
-    "@beloai/proctoring-review": "https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai-proctoring-review-0.1.4.tgz",
-    "@beloai/proctoring-sdk": "https://github.com/BelOAI/proctoring/releases/download/v0.1.4/beloai-proctoring-sdk-0.1.4.tgz",
+    "@beloai/proctoring-review": "https://github.com/BelOAI/proctoring/releases/download/v0.1.7/beloai-proctoring-review-0.1.7.tgz",
+    "@beloai/proctoring-sdk": "https://github.com/BelOAI/proctoring/releases/download/v0.1.7/beloai-proctoring-sdk-0.1.7.tgz",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },

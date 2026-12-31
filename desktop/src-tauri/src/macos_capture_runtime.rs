@@ -1651,11 +1651,8 @@ fn start_capture(
             .lock()
             .map_err(|_| "local journal lock unavailable")?;
         let session = journal
-            .local_sessions()
-            .map_err(|error| error.to_string())?
-            .iter()
-            .find(|session| session.id == session_id.to_string())
-            .cloned();
+            .local_session(session_id)
+            .map_err(|error| error.to_string())?;
         let Some(session) = session else {
             return Err("capture session is not present in the local journal".into());
         };

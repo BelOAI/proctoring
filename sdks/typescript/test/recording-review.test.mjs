@@ -124,3 +124,55 @@ test("media is usable while notes wait and stale responses cannot publish a prev
   assert.equal(emitted, 0);
   stale.dispose();
 });
+
+const dense = () => Response.json({ code: "review_window_too_dense" }, { status: 400 });
+
+test("dense review windows shrink around the seek and all metadata uses the accepted bounds", async () => {
+  for (const positionMs of [0, 600_000]) {
+    const media = { objects: [], playlists: [], coverage: [], duration_ms: 910_000 };
+    const windows = [], metadata = [], previews = [];
+    const client = createRecordingReviewClient(session, async () => access("reader"), async input => {
+      const url = new URL(input);
+      const interval = { startMs: Number(url.searchParams.get("start_ms")), endMs: Number(url.searchParams.get("end_ms")) };
+      if (url.pathname.endsWith("/window")) {
+        windows.push(interval);
+        return windows.length < 3 ? dense() : Response.json(media);
+      }
+      metadata.push(interval);
+      return Response.json({ items: [] });
+    });
+    const result = await client.load({ positionMs, onMedia: preview => previews.push(preview) });
+    assert.deepEqual(windows.map(({ startMs, endMs }) => endMs - startMs), [300_000, 60_000, 12_000]);
+    assert(windows.every(({ startMs, endMs }) => startMs >= 0 && startMs <= positionMs && positionMs < endMs));
+    assert.deepEqual(previews.map(item => item.interval), [windows[2]]);
+    assert.deepEqual(metadata, Array(5).fill(windows[2]));
+    assert.deepEqual(result.interval, windows[2]);
+    client.dispose();
+  }
+});
+
+test("dense retries are bounded and never retry a generic error or revoked grant", async () => {
+  for (const [status, code, expected] of [[400, "review_window_too_dense", 5], [400, "invalid_request", 1], [403, "forbidden", 1]]) {
+    let calls = 0;
+    const client = createRecordingReviewClient(session, async () => access("reader"), async () => {
+      calls++;
+      return Response.json({ code }, { status });
+    });
+    await assert.rejects(client.load({ onMedia: () => assert.fail("unexpected preview") }), { code, status });
+    assert.equal(calls, expected);
+    client.dispose();
+  }
+});
+
+test("aborting a dense seek stops retries even when the transport ignores the signal", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const client = createRecordingReviewClient(session, async () => access("reader"), async () => {
+    if (++calls === 2) controller.abort();
+    return dense();
+  });
+  await assert.rejects(client.load({ signal: controller.signal, onMedia: () => assert.fail("unexpected preview") }),
+    { name: "AbortError" });
+  assert.equal(calls, 2);
+  client.dispose();
+});

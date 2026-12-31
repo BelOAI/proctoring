@@ -4,6 +4,10 @@ The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7
 
 The ordinary CI run checks the two provisioned profiles inside the final packages. It exercises the Windows installer and portable ZIP, mounts each macOS DMG, extracts DEB and RPM payloads and launches the portable Linux archive containing the matching AppImage. Each client must accept its own configuration digest and reject the other. The startup probe exits before sign-in and device capture.
 
+The candidate CI workflow also runs native Windows Media Foundation encoding tests and macOS Swift capture tests with synthetic media. The macOS job requires actual video, audio and interrupted display output. These checks do not exercise physical devices or OS permission prompts.
+
+The upgrade job builds the v0.1.7 server and worker from commit `08f371d`. It interrupts an upload, upgrades the API, retries analysis with the prior worker and reopens the restored database with the prior runtime. Check the job result for the exact candidate commit before relying on that rollback path.
+
 The fMP4 report checks that captured ranges match the union of recorded objects and that gaps are explicit. Include the original manifest request's `final_event_sequence` to compare the canonical digest with the receipt. Older exports without that field only compare the two reported hashes. The Linux API integration checks the digest independently from the request on every ordinary run.
 
 The physical-device, production-capacity, and final-deployer-pilot checks below

@@ -285,11 +285,9 @@ async function openApp(t, options = {}) {
           if (session.status !== "completed") throw "A completed session receipt is required before removing local files.";
           return { manifest: { object_count: session.confirmedSegments }, cleanedSegments: 1 };
         case "plugin:updater|check": return { rid: 1, version: "0.2.0", currentVersion: "0.1.0", body: "Update notes" };
-        case "check_update_safety":
+        case "install_signed_update":
           if (state.engineBusy) throw { code: "update_blocked", detail: "Native capture is still active." };
           return null;
-        case "plugin:updater|download_and_install":
-        case "plugin:process|restart":
         case "plugin:resources|close": return null;
         default: throw new Error(`Unexpected Tauri command: ${command}`);
       }
@@ -978,7 +976,7 @@ test("Windows offers all recorded sources and still blocks updates during captur
   await install.click();
   const confirm = dialog(page, "Install version 0.2.0?");
   await page.keyboard.press("Escape");
-  assert.equal((await calls(page, "check_update_safety")).length, 0);
+  assert.equal((await calls(page, "install_signed_update")).length, 0);
   await install.click();
   await page.evaluate(() => { window.testDesktop.engineBusy = true; });
   await button(confirm, "Install update").click();
@@ -988,7 +986,9 @@ test("Windows offers all recorded sources and still blocks updates during captur
   await install.click();
   await button(confirm, "Install update").click();
   await page.getByRole("status").filter({ hasText: "Update installed." }).waitFor();
-  assert.equal((await calls(page, "plugin:updater|download_and_install")).length, 1);
+  const installs = await calls(page, "install_signed_update");
+  assert.deepEqual(installs.map(call => call.args.rid), [1, 1]);
+  assert.equal((await calls(page, "plugin:updater|download_and_install")).length, 0);
 });
 
 test("system language uses the first supported preference and falls back to English", async t => {
@@ -1139,11 +1139,12 @@ for (const [width, height, colorScheme] of [[1000, 720, "light"], [740, 560, "da
     await installDialog.waitFor();
     await screenshot(page, `ru-update-confirmation-${suffix}`);
     await page.keyboard.press("Escape");
-    assert.equal((await calls(page, "check_update_safety")).length, 0);
+    assert.equal((await calls(page, "install_signed_update")).length, 0);
     await install.click();
     await button(installDialog, "Установить обновление").click();
     await page.getByText("Обновление установлено.", { exact: true }).waitFor();
-    assert.equal((await calls(page, "plugin:process|restart")).length, 1);
+    assert.equal((await calls(page, "install_signed_update")).length, 1);
+    assert.equal((await calls(page, "plugin:process|restart")).length, 0);
   });
 }
 

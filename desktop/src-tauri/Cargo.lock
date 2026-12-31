@@ -4450,7 +4450,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-analysis-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "image",
  "libloading 0.8.9",
@@ -4460,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-client-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -4477,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-contracts"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -4486,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "ffmpeg-next",
@@ -4526,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-linux-capture"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ashpd",
  "cpal",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "proctoring-windows-capture"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "proctoring-analysis-runtime",
  "proctoring-contracts",

@@ -179,6 +179,22 @@ jobs:
           # to select that hybrid mode instead of excluding ucrt.lib.
           export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib"
           npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis --config "$CONFIG_PATH"
+      - name: Exercise native macOS recording with synthetic displays, camera and audio
+        if: runner.os == 'macOS' && inputs.identity == 'test'
+        timeout-minutes: 10
+        env:
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+          PROCTORING_FMP4_EXPORT_DIR: ${{ runner.temp }}/encoded
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/virtual-media
+          PROCTORING_VIRTUAL_DURATION_SECONDS: "10"
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "5"
+        run: |
+          set -euo pipefail
+          swift test --package-path desktop/native/macos --scratch-path "$RUNNER_TEMP/swift-tests"
+          # A missing audio fixture or a skipped encoder test must fail qualification.
+          test -s "$PROCTORING_FMP4_EXPORT_DIR/audio.mp4"
+          test -s "$PROCTORING_FMP4_EXPORT_DIR/video-1.mp4"
+          test -s "$PROCTORING_VIRTUAL_MEDIA_DIR/display-synthetic-3-1.mp4"
       - name: Build unsigned macOS DMG
         if: runner.os == 'macOS'
         shell: bash

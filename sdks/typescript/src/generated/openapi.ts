@@ -348,7 +348,7 @@ export interface paths {
         };
         /**
          * Read time-anchored technical evidence
-         * @description Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings.
+         * @description Requires reviewer entitlement with review:read for the exact session or its collection, an active or completed session, and unexpired retention. Returns allowlisted, privacy-filtered capture and analysis telemetry in per-session sequence order. If local analysis was suspended at the start of a window, the preceding capacity event is included with its original time. OCR text, arbitrary client payload fields, and participant identity are never returned. Technical evidence remains separate from human annotations and automated findings.
          */
         get: operations["listReviewTechnicalEvents"];
         put?: never;
@@ -2500,7 +2500,7 @@ export interface operations {
                     "application/json": components["schemas"]["ReviewWindow"];
                 };
             };
-            /** @description Invalid window or too many objects. Narrow the interval. */
+            /** @description Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2561,7 +2561,7 @@ export interface operations {
                     "application/vnd.apple.mpegurl": string;
                 };
             };
-            /** @description Invalid window or too many objects. Narrow the interval. */
+            /** @description Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events. */
             400: {
                 headers: {
                     [name: string]: unknown;

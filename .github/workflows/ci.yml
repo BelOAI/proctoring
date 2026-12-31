@@ -20,8 +20,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   native-capture:
-    name: Native capture source compile (${{ matrix.target }})
+    name: Native capture tests (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -29,10 +30,12 @@ jobs:
           - target: Linux x64
             runner: ubuntu-22.04
             manifest: desktop/native/linux/Cargo.toml
+          - target: Windows x64
+            runner: windows-latest
+            manifest: desktop/native/windows/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.manifest != ''
       - name: Install Linux capture development dependencies
         if: matrix.target == 'Linux x64'
         run: |
@@ -334,6 +337,43 @@ jobs:
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --manifest-path "$bundle_dir/proctoring-rust-libraries/Cargo.toml"
       - name: Verify PostgreSQL migrations and operational schema
         run: cargo test --locked -p proctoring-server --test migration_acceptance -- --exact migrations_apply_and_preserve_operational_invariants
+  previous-release-recovery:
+    name: Upgrade from v0.1.7 and restore receipts with the previous runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      WHISPER_DONT_GENERATE_BINDINGS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          # Pin the published v0.1.7 source, including its schema 31 migrations.
+          ref: 08f371d3f77aab3d710dad1f9575e6afeaebd923
+          path: previous-release
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: prior-runtime-0.1.7
+      - name: Build both revisions with their locked dependencies
+        run: |
+          set -euo pipefail
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config libtesseract5 tesseract-ocr-eng
+          cargo build --locked --manifest-path previous-release/Cargo.toml --target-dir "$PWD/target" -p proctoring-server -p proctoring-analysis-worker
+          mkdir "$RUNNER_TEMP/prior-bin"
+          cp target/debug/proctoring-{server,analysis-worker} "$RUNNER_TEMP/prior-bin/"
+          cargo build --locked --workspace
+      - name: Resume an interrupted upload, retry analysis and restore on the previous runtime
+        env:
+          PROCTORING_TEST_RUSTFS: "1"
+          PROCTORING_PRIOR_BIN_DIR: ${{ runner.temp }}/prior-bin
+          TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
+          TESSERACT_LIBRARY: /usr/lib/x86_64-linux-gnu/libtesseract.so.5
+        run: python3 scripts/recovery_e2e.py
   platform-entitlements:
     runs-on: ubuntu-latest
     services:
@@ -379,11 +419,11 @@ jobs:
           grep -Fq 'maxUnavailable: 0' "$RUNNER_TEMP/proctoring.yaml"
           grep -Fq 'terminationGracePeriodSeconds: 45' "$RUNNER_TEMP/proctoring.yaml"
   chart-k8s-smoke:
+    needs: [fmp4-linux-e2e]
     uses: ./.github/workflows/chart-k8s-smoke.yml
     permissions:
       contents: read
   desktop-installers:
-    needs: [desktop]
     uses: ./.github/workflows/desktop-installers.yml
     with:
       identity: test
@@ -519,6 +559,7 @@ jobs:
       - desktop
       - desktop-toolkit-bundle
       - rust
+      - previous-release-recovery
       - platform-entitlements
       - chart
       - chart-k8s-smoke

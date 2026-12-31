@@ -1816,10 +1816,8 @@ pub(crate) async fn start_durable(
             .lock()
             .map_err(|_| "local journal lock unavailable")?;
         let local = journal
-            .local_sessions()
+            .local_session(session_id)
             .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|session| session.id == session_id.to_string())
             .ok_or_else(|| "Session is not present in the local journal.".to_owned())?;
         if local.status != "admitted" {
             return Err("Recording can start only for an admitted session.".into());

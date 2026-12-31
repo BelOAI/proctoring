@@ -241,6 +241,13 @@ fn playlists(items: &[PlaybackItem], init: &HashMap<Uuid, i64>) -> Result<Vec<Pl
     Ok(result)
 }
 
+pub(super) fn too_dense() -> ApiError {
+    ApiError {
+        code: "review_window_too_dense",
+        message: "More than 500 objects or coverage events. Request a shorter interval.",
+    }
+}
+
 async fn read(
     state: &AppState,
     session: Uuid,
@@ -259,6 +266,13 @@ async fn read(
     }
     let (actor, _, duration_ms, expiry, retention) =
         authorized_review_session(state, session, headers, "review:annotation:read").await?;
+    let gaps=sqlx::query_as::<_,(String,serde_json::Value)>(
+        "SELECT event_type,payload FROM session_events WHERE session_id=$1 AND review_start_ms<$3 AND review_end_ms>$2 AND ($4::text IS NULL OR payload->>'sourceId'=$4) LIMIT 501")
+        .bind(session).bind(window.start_ms).bind(window.end_ms).bind(&window.source_id)
+        .fetch_all(&state.db).await.map_err(|_|unavailable())?;
+    if gaps.len() > 500 {
+        return Err(too_dense());
+    }
     let (page, init) = media_page(
         state,
         session,
@@ -269,12 +283,9 @@ async fn read(
         &actor,
         expiry,
         retention,
-        MediaScope::Window(window.start_ms, window.end_ms, window.source_id.clone()),
+        MediaScope::Window(window.start_ms, window.end_ms, window.source_id),
     )
     .await?;
-    if page.next_object_id.is_some() {
-        return Err(invalid_request());
-    }
     let mut coverage = page
         .items
         .iter()
@@ -287,13 +298,6 @@ async fn read(
             })
         })
         .collect::<Vec<_>>();
-    let gaps=sqlx::query_as::<_,(String,serde_json::Value)>(
-        "SELECT event_type,payload FROM session_events WHERE session_id=$1 AND review_start_ms<$3 AND review_end_ms>$2 AND ($4::text IS NULL OR payload->>'sourceId'=$4) LIMIT 501")
-        .bind(session).bind(window.start_ms).bind(window.end_ms).bind(window.source_id)
-        .fetch_all(&state.db).await.map_err(|_|unavailable())?;
-    if gaps.len() > 500 {
-        return Err(invalid_request());
-    }
     coverage.extend(
         gaps.into_iter()
             .filter_map(|(kind, value)| coverage_range_from_event(&kind, &value).ok().flatten()),
