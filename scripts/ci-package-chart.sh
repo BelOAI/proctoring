@@ -25,21 +25,20 @@ for component in server analysis-worker platform-entitlements; do
   tag="proctoring-ci/$component:candidate"
   echo "Verifying $tag from the checked archive"
   # A containerd index ID can become a single-platform config ID on load.
-  # Compare the runtime configuration and ordered filesystem layer hashes.
-  docker image inspect "$tag" | jq -e --slurpfile saved "$source_dir/inspect.json" \
-    --arg tag "$tag" --arg sha "$GITHUB_SHA" '
-    def runtime: [.Os, .Architecture, .RootFS.Layers, .Config.Env, .Config.Cmd,
-                  .Config.Entrypoint, .Config.User, .Config.WorkingDir, .Config.Labels];
-    .[0] as $loaded |
-    [$saved[0][] | select(any(.RepoTags[]; ltrimstr("docker.io/") == $tag))] as $expected |
-    ($expected | length) == 1 and $loaded.Architecture == "amd64" and $loaded.Os == "linux"
-    and $loaded.Config.Labels["org.opencontainers.image.revision"] == $sha
-    and ($expected[0] | runtime) == ($loaded | runtime)' || {
-      echo "::error::Loaded $tag does not match the fMP4 job's image"; exit 1;
-    }
+  # The archive checksum covers the complete config. Compare its execution
+  # fields and layer digests independently of Docker's optional empty fields.
+  runtime='[.Os, .Architecture, .RootFS.Layers, (.Config.Env // []),
+    (.Config.Cmd // []), (.Config.Entrypoint // []), (.Config.User // ""),
+    (.Config.WorkingDir // ""), .Config.Labels["org.opencontainers.image.revision"]]'
+  jq -ce --arg tag "$tag" ".[] | select(.RepoTags | index(\$tag)) | $runtime" \
+    "$source_dir/inspect.json" > "$stage/$component.expected"
+  docker image inspect "$tag" | jq -ce ".[0] | $runtime" > "$stage/$component.loaded"
+  diff -u "$stage/$component.expected" "$stage/$component.loaded"
+  docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}} {{ index .Config.Labels "org.opencontainers.image.revision" }}' |
+    grep -Fx "linux/amd64 $GITHUB_SHA"
   repo="$registry/proctoring-ci/proctoring-$component"
   docker tag "$tag" "$repo:candidate"
-  docker push "$repo:candidate"
+  docker push --platform linux/amd64 "$repo:candidate"
   digest="$(curl -fsSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
     "http://127.0.0.1:5000/v2/${repo#*/}/manifests/candidate" |
     awk 'tolower($1) == "docker-content-digest:" { sub(/\r$/, "", $2); print $2 }')"
