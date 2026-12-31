@@ -418,11 +418,6 @@ jobs:
           grep -Fq 'maxSurge: 1' "$RUNNER_TEMP/proctoring.yaml"
           grep -Fq 'maxUnavailable: 0' "$RUNNER_TEMP/proctoring.yaml"
           grep -Fq 'terminationGracePeriodSeconds: 45' "$RUNNER_TEMP/proctoring.yaml"
-  chart-k8s-smoke:
-    needs: [fmp4-linux-e2e]
-    uses: ./.github/workflows/chart-k8s-smoke.yml
-    permissions:
-      contents: read
   desktop-installers:
     uses: ./.github/workflows/desktop-installers.yml
     with:
@@ -431,6 +426,8 @@ jobs:
       contents: read
   fmp4-linux-e2e:
     uses: ./.github/workflows/fmp4-linux-e2e.yml
+    with:
+      check_chart: true
     permissions:
       contents: read
   virtual-source-client:
@@ -562,7 +559,6 @@ jobs:
       - previous-release-recovery
       - platform-entitlements
       - chart
-      - chart-k8s-smoke
       - desktop-installers
       - installer-artifact-check
       - installed-tauri-e2e

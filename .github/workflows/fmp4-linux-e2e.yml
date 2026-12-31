@@ -2,6 +2,10 @@ name: fMP4 Linux E2E
 
 on:
   workflow_call:
+    inputs:
+      check_chart:
+        type: boolean
+        default: false
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
@@ -10,7 +14,7 @@ permissions:
   contents: read
 
 jobs:
-  fmp4-linux-e2e:
+  candidate-images:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -41,6 +45,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/proctoring-candidates"
           docker save proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate proctoring-ci/platform-entitlements:candidate -o "$RUNNER_TEMP/proctoring-candidates/images.tar"
+          (cd "$RUNNER_TEMP/proctoring-candidates" && sha256sum images.tar > images.tar.sha256)
           docker image inspect proctoring-ci/server:candidate proctoring-ci/analysis-worker:candidate proctoring-ci/platform-entitlements:candidate > "$RUNNER_TEMP/proctoring-candidates/inspect.json"
           printf '%s\n' "${SOURCE_SHA}" "${RUN_ID}" > "$RUNNER_TEMP/proctoring-candidates/source.txt"
       - name: Retain OCI candidates for publication
@@ -51,6 +56,28 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
+  # Both consumers use the very same archive and can run concurrently.
+  chart-k8s-smoke:
+    if: inputs.check_chart
+    needs: candidate-images
+    uses: ./.github/workflows/chart-k8s-smoke.yml
+  fmp4-linux-e2e:
+    needs: candidate-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: oci-test-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/proctoring-candidates
+      - name: Load the checked server, worker and entitlement images
+        working-directory: ${{ runner.temp }}/proctoring-candidates
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" | cmp - source.txt
+          sha256sum --check --strict images.tar.sha256
+          docker load -i images.tar
       - name: Run isolated Linux E2E
         run: python3 scripts/fmp4_linux_e2e.py --output-dir artifacts/fmp4-linux-e2e
       - name: Retain E2E and qualification reports

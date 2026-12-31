@@ -7,6 +7,7 @@ source_dir="$RUNNER_TEMP/proctoring-candidates"
 stage="$RUNNER_TEMP/chart-smoke"
 mkdir -p "$stage"
 printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" | cmp - "$source_dir/source.txt"
+(cd "$source_dir" && sha256sum --check --strict images.tar.sha256)
 docker load -i "$source_dir/images.tar"
 
 registry=localhost:5000
@@ -22,14 +23,27 @@ done
 pins=()
 for component in server analysis-worker platform-entitlements; do
   tag="proctoring-ci/$component:candidate"
-  expected="$(jq -er --arg tag "$tag" '.[] | select(.RepoTags | index($tag)) | .Id' "$source_dir/inspect.json")"
-  [[ "$(docker image inspect "$tag" --format '{{.Id}}')" == "$expected" ]]
-  [[ "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
+  echo "Verifying $tag from the checked archive"
+  # A containerd index ID can become a single-platform config ID on load.
+  # Compare the runtime configuration and ordered filesystem layer hashes.
+  docker image inspect "$tag" | jq -e --slurpfile saved "$source_dir/inspect.json" \
+    --arg tag "$tag" --arg sha "$GITHUB_SHA" '
+    def runtime: [.Os, .Architecture, .RootFS.Layers, .Config.Env, .Config.Cmd,
+                  .Config.Entrypoint, .Config.User, .Config.WorkingDir, .Config.Labels];
+    .[0] as $loaded |
+    [$saved[0][] | select(any(.RepoTags[]; ltrimstr("docker.io/") == $tag))] as $expected |
+    ($expected | length) == 1 and $loaded.Architecture == "amd64" and $loaded.Os == "linux"
+    and $loaded.Config.Labels["org.opencontainers.image.revision"] == $sha
+    and ($expected[0] | runtime) == ($loaded | runtime)' || {
+      echo "::error::Loaded $tag does not match the fMP4 job's image"; exit 1;
+    }
   repo="$registry/proctoring-ci/proctoring-$component"
   docker tag "$tag" "$repo:candidate"
   docker push "$repo:candidate"
-  digest="$(docker image inspect "$repo:candidate" --format '{{json .RepoDigests}}' |
-    jq -er --arg prefix "$repo@" 'map(select(startswith($prefix))) | unique | select(length == 1) | .[0] | split("@")[1]')"
+  digest="$(curl -fsSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+    "http://127.0.0.1:5000/v2/${repo#*/}/manifests/candidate" |
+    awk 'tolower($1) == "docker-content-digest:" { sub(/\r$/, "", $2); print $2 }')"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing registry digest for $repo"; exit 1; }
   pins+=("$digest")
   printf '%s@%s\n' "$repo" "$digest" >> "$stage/images.txt"
 done
