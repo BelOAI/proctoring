@@ -682,7 +682,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReviewWindow' }
-        '400': { description: Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events. }
+        '400': { description: "Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events." }
         '401': { description: Invalid or expired grant }
         '403': { description: Review forbidden }
         '404': { description: Session or playable interval unavailable }
@@ -704,7 +704,7 @@ paths:
           content:
             application/vnd.apple.mpegurl:
               schema: { type: string }
-        '400': { description: Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events. }
+        '400': { description: "Invalid window. For review_window_too_dense, narrow the interval to at most 500 objects and 500 coverage events." }
         '401': { description: Invalid or expired grant }
         '403': { description: Review forbidden }
         '404': { description: Session or playable interval unavailable }
