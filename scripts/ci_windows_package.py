@@ -67,8 +67,8 @@ def smoke(sha, sid):
     subprocess.run([installer, "/S", f"/D={directory}"], check=True, timeout=120)
     try:
         # Tauri stamps the installer bundle type and restores the raw binary after bundling.
-        nsis = base.replace(b"__TAURI_BUNDLE_TYPE_VAR_UNK", b"__TAURI_BUNDLE_TYPE_VAR_NSS")
-        if (directory / EXE).read_bytes() != nsis or (directory / MARKER).exists():
+        nsis = base.replace(b"__TAURI_BUNDLE_TYPE_VAR_UNK", b"__TAURI_BUNDLE_TYPE_VAR_NSS", 1)
+        if nsis == base or (directory / EXE).read_bytes() != nsis or (directory / MARKER).exists():
             raise ValueError("NSIS binary or installed mode mismatch")
         check(directory / EXE, "unconfigured", configs)
     finally:

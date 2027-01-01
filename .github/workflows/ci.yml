@@ -23,6 +23,14 @@ jobs:
     uses: ./.github/workflows/native-model-fixtures.yml
   updater-qualification:
     uses: ./.github/workflows/updater-qualification.yml
+  desktop-smoke:
+    needs: desktop-installers
+    uses: ./.github/workflows/desktop-smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      same_run: true
   windows-package-smoke:
     needs: desktop-installers
     uses: ./.github/workflows/windows-package-smoke.yml
@@ -137,9 +145,22 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Install pinned RustSec auditor
-        # The 0.23.0 tool lockfile includes withdrawn Serde and pin-project-lite.
-        # Resolve compatible tool dependencies while checking committed project locks.
-        run: cargo install cargo-audit --version '=0.23.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/rustsec.XXXXXXXX")"
+          cd "$work"
+          curl --fail --silent --show-error --retry 3 --output auditor.crate \
+            https://static.crates.io/crates/cargo-audit/cargo-audit-0.23.0.crate
+          echo '956f85aedfb64db887ec38466f982fc2b1ae55de726d4a12f2fddd5b812c6446  auditor.crate' | sha256sum --check --strict
+          tar -xzf auditor.crate
+          cd cargo-audit-0.23.0
+          # Cargo uses the published tool lock by default. Replace only its four
+          # withdrawn pins and verify the entire resulting lock before compiling.
+          cargo update -p pin-project-lite --precise 0.2.19
+          cargo update -p serde --precise 1.0.230
+          echo '4fda341240750495be6d191c2c8068b58eaf4e6a563b11992eac8e976a819348  Cargo.lock' | sha256sum --check --strict
+          cargo install --locked --path .
       - name: Audit committed lockfiles
         shell: bash
         run: |
@@ -608,6 +629,7 @@ jobs:
     needs:
       - native-model-fixtures
       - updater-qualification
+      - desktop-smoke
       - windows-package-smoke
       - managed-reboot
       - native-capture

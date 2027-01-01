@@ -113,6 +113,7 @@ jobs:
     needs: [release-evidence]
     uses: ./.github/workflows/ci.yml
     permissions:
+      actions: read
       contents: read
       # GitHub validates the nested main-only publish job when loading this workflow.
       packages: write
