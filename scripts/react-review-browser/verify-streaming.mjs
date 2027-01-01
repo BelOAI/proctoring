@@ -323,9 +323,31 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
         await retry.waitFor();
         assert.equal(requests.filter(row => row.file === "slow").length, 4);
         assert.equal(requests.filter(row => ["fast","audio"].includes(row.file)).length, otherReads);
-        await page.getByRole("button", { name: "Continue without this track" }).press("Enter");
+        const exclude = page.getByRole("button", { name: "Continue without this track" });
+        const earlyReads = requests.filter(row => row.file === "early").length;
+        // The first rAF timestamp can predate the effect that resumed playback.
+        // Reproduce that ordering at the exact start of the next screen run.
+        await exclude.evaluate(button => {
+          button.addEventListener("click", () => {
+            const original = window.requestAnimationFrame;
+            const first = performance.now() - 16;
+            window.requestAnimationFrame = callback => original.call(window, () => callback(first));
+            original.call(window, () => { window.requestAnimationFrame = original; });
+            window.resumePositions = [];
+            const observer = new MutationObserver(() => {
+              const position = Number(document.body.dataset.position);
+              window.resumePositions.push(position);
+              if (position > 5250) observer.disconnect();
+            });
+            observer.observe(document.body, { attributes: true, attributeFilter: ["data-position"] });
+          }, { once: true, capture: true });
+        });
+        await exclude.press("Enter");
         await page.getByText("Excluded · camera:0").waitFor();
-        await page.waitForFunction(() => Number(document.body.dataset.position) > 5250);
+        await page.waitForFunction(() => window.resumePositions.some(t => t < 5000 || t > 5250));
+        const resumed = await page.evaluate(() => window.resumePositions);
+        assert(resumed.every(t => t >= 5000), `Playback rewound after exclusion: ${JSON.stringify(resumed)}`);
+        assert.equal(requests.filter(row => row.file === "early").length, earlyReads);
         scenario = "restored";
         await page.getByRole("button", { name: "Show", exact: true }).click();
         await page.waitForFunction(() => document.querySelector('video[aria-label="camera:0"]')?.paused === false);

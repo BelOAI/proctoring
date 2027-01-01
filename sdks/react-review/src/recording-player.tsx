@@ -223,7 +223,9 @@ export function RecordingReviewPlayer({
     }
     if (!advancing) return;
     let frame = 0;
-    let last = performance.now();
+    // A frame can be timestamped before this effect starts. Mixing the two
+    // clocks can rewind into the previous run when playback resumes at a cut.
+    let last: number | undefined;
     const tick = (now: number) => {
       const remaining = duration - positionRef.current;
       if (remaining <= 0) {
@@ -231,7 +233,7 @@ export function RecordingReviewPlayer({
         return;
       }
       const blocked = elements.some(element => !element.ended && (element.paused || element.seeking || element.readyState < 3));
-      if (!blocked) {
+      if (!blocked && last !== undefined && now > last) {
         positionRef.current = Math.min(duration, positionRef.current + Math.min(100, now - last) * rate);
         setPosition(positionRef.current);
       }
