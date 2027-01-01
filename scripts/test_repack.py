@@ -1,5 +1,6 @@
 import gzip
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -34,6 +35,39 @@ class RepackTests(unittest.TestCase):
                     path.write_text(json.dumps({**report, key: "wrong"}))
                     repack.write_sums(root)
                     repack.verified_input(target, root, sha)
+
+    def test_retry_only_busy_dmg_and_discard_partial_files(self):
+        for error, failures, expected in [(b"hdiutil: create failed - Resource busy", 1, 2),
+                                          (b"hdiutil: create failed - Resource busy", 3, 3),
+                                          (b"invalid bundle", 1, 1)]:
+            attempts = []
+
+            def bundle(target, data, payload, out, report):
+                if attempts:
+                    self.assertFalse(attempts[-1].exists())
+                attempts.append(out)
+                out.mkdir()
+                if len(attempts) <= failures:
+                    (out/"partial").touch()
+                    raise subprocess.CalledProcessError(1, ["node"], output=error)
+                (out/"verified").touch()
+
+            with self.subTest(error=error, failures=failures), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(repack, "source_commit"), patch.object(repack, "bundle", bundle), \
+                    patch.object(repack, "verified_input", return_value=(BLANK, {})), \
+                    patch.object(repack.platform, "machine", return_value="arm64"), \
+                    patch.object(repack.sys, "platform", "darwin"), patch.object(repack.time, "sleep") as sleep:
+                out = Path(temp)/"dist"
+                args = ("macos-dmg-arm64", Path(temp), EXAMPLES/"alpha.json", out)
+                if failures >= expected:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        repack.package(*args)
+                    self.assertFalse(out.exists())
+                else:
+                    repack.package(*args)
+                    self.assertEqual(list(out.iterdir()), [out/"verified"])
+                self.assertEqual(len(attempts), expected)
+                self.assertEqual(sleep.call_count, expected - 1)
 
     def test_failed_bundle_does_not_publish_partial_output(self):
         def fail(target, data, payload, out, report):
