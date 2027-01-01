@@ -36,21 +36,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
+        os: [macos-15-intel, windows-2025, macos-15, ubuntu-22.04]
     env:
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "60"
       VITE_TAURI_WDIO: "1"
       RUST_BACKTRACE: "1"
       PROCTORING_E2E_DURATION_SECONDS: ${{ inputs.profile == 'extended' && '300' || '30' }}
       PROCTORING_E2E_INTERVAL_SECONDS: ${{ inputs.profile == 'extended' && '30' || '5' }}
       PROCTORING_KEYRING_SERVICE: com.beloai.proctoring.installed-e2e
     steps:
-      - name: Set qualification paths on the runner
-        shell: bash
-        run: |
-          echo "PROCTORING_E2E_PANIC_LOG=$RUNNER_TEMP/installed-tauri-panic.log" >> "$GITHUB_ENV"
-          echo "PROCTORING_E2E_REPORT=$RUNNER_TEMP/installed-tauri-e2e.json" >> "$GITHUB_ENV"
-          echo "PROCTORING_VIRTUAL_MEDIA_DIR=$RUNNER_TEMP/proctoring-virtual-media" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set qualification paths on the runner
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected desktop source revision' }
+          "PROCTORING_E2E_PANIC_LOG=$env:RUNNER_TEMP/installed-tauri-panic.log" >> $env:GITHUB_ENV
+          "PROCTORING_E2E_REPORT=$env:RUNNER_TEMP/installed-tauri-e2e.json" >> $env:GITHUB_ENV
+          "PROCTORING_VIRTUAL_MEDIA_DIR=$env:RUNNER_TEMP/proctoring-virtual-media" >> $env:GITHUB_ENV
+      - uses: actions/setup-python@v6
+        if: runner.os != 'Linux'
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -111,7 +120,7 @@ jobs:
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             bash scripts/tauri-dmg-build-retry.sh --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
           else
-            npx tauri build --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
+            npx tauri build --bundles nsis --features ci-installed-qualification --config src-tauri/tauri.installed-e2e.conf.json
           fi
       - name: Admit installed Linux client through the isolated API
         if: runner.os == 'Linux'
@@ -178,7 +187,8 @@ jobs:
           if (-not $installer) { throw 'NSIS installer not found' }
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs/ProctoringInstalledE2E'
           New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-          Start-Process $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait
+          $process = Start-Process $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS exited $($process.ExitCode)" }
           $app = Get-ChildItem $installDir -Filter '*.exe' -Recurse | Where-Object { $_.Name -match 'Proctoring' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $app) { Get-ChildItem $installDir -Recurse; throw 'Installed app executable not found' }
           $env:PROCTORING_WDIO_APPLICATION = $app
@@ -260,16 +270,18 @@ jobs:
             kubectl --context kind-proctoring-ci -n proctoring-bench get events --sort-by=.lastTimestamp > "$RUNNER_TEMP/proctoring-demo-bench/events.txt" || true
             kind delete cluster --name proctoring-ci
           fi
+      - name: Check the installed recording and bind it to this run
+        run: python scripts/fixtures/installed_report.py "${{ matrix.os }}" "${{ inputs.profile || 'short' }}"
       - name: Retain installed qualification report
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: installed-tauri-e2e-${{ matrix.os }}-${{ inputs.profile || 'short' }}-${{ github.run_id }}
+          name: installed-tauri-e2e-${{ matrix.os }}-${{ inputs.profile || 'short' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/installed-tauri-e2e.json
             ${{ runner.temp }}/installed-tauri-panic.log
             ${{ runner.temp }}/installed-tauri-reconciliation.json
             ${{ runner.temp }}/installed-tauri-compose-reports/installed-demo-*.json
             ${{ runner.temp }}/proctoring-demo-bench/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30

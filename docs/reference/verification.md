@@ -1,8 +1,21 @@
 # Release verification
 
-The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. Hosted CI checks packages on Windows, Linux and macOS. The installed application recording scenario uses virtual sources on Ubuntu. Evaluate each physical capture device and the permissions on its intended operating system before a rollout.
+**Evaluation.** Passing the required hosted checks allows publication of an unsigned evaluation prerelease. The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. Check the reports for each new candidate separately.
 
-The ordinary CI run checks the two provisioned profiles inside the final packages. It exercises the Windows installer and portable ZIP, mounts each macOS DMG, extracts DEB and RPM payloads and launches the portable Linux archive containing the matching AppImage. Each client must accept its own configuration digest and reject the other. The startup probe exits before sign-in and device capture.
+**Production.** Follow the [protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md) for physical workstations, shared staging, enabled models and the final signed installer pilot. An accepted request leaves the checks pending. Collect the completed reports for the same candidate and obtain a signed, time-limited approval before [FRA1 migration or deployment](../operate/deploy-with-helm.md#beloai-production-on-fra1). Missing lab access or incomplete evidence leaves production unverified.
+
+## What runs on hosted desktops
+
+The installed recording tests use instrumented Tauri builds with virtual sources and an embedded WebDriver. The matrix covers Windows x64, Apple Silicon and Intel Macs, and Ubuntu 22.04 x64. Each app records four displays, a camera, a microphone and system audio. Check the manifest, playback and nine injected failure scenarios on every platform.
+
+| Run | Recording duration | Segment duration | Expected receipts per platform |
+| --- | --- | --- | --- |
+| Pull request or ordinary push | 30 seconds | 5 seconds | 42 |
+| Nightly or extended CI | 5 minutes | 30 seconds | 70 |
+
+Ubuntu uses an isolated API, PostgreSQL and S3Mock. Windows and macOS use an in-process API fixture. The extended Ubuntu scenario also interrupts an upload, reopens the installed app and checks playback and review after recovery.
+
+Separate checks use the candidate test packages. They exercise the Windows installer and portable ZIP, mount both macOS DMGs, extract DEB and RPM payloads and launch the portable Linux archive containing the matching AppImage. Each provisioned client must accept its own configuration digest and reject the other profile. The startup probe exits before sign-in and device capture. Ubuntu 22.04 and 24.04 also cold-start their matching test DEBs on clean runners.
 
 The candidate CI workflow also runs native Windows Media Foundation encoding tests and macOS Swift capture tests with synthetic media. The macOS job requires actual video, audio and interrupted display output. These checks do not exercise physical devices or OS permission prompts.
 
@@ -12,20 +25,16 @@ The fMP4 report checks that captured ranges match the union of recorded objects 
 
 ## Read the candidate evidence
 
-Use the push and extended CI runs for the same commit on `main`. Check the job results before relying on the corresponding reports. An earlier run, a skipped job or a failed fixture cannot qualify a later package.
+For desktop releases and changes affecting clients, use the push and manually dispatched extended CI runs for the same commit on `main`. Match each installed app report to the repository, commit, run, attempt, runner, architecture and profile. Missing reports, skipped required jobs and stale attempts block publication. A limited set of isolated server or deployment changes can use the narrower [server evidence policy](https://github.com/BelOAI/proctoring/blob/main/scripts/release_ci_evidence.py).
 
 | Check | Evidence and limits |
 | --- | --- |
-| Progressive upload | The `progressive-upload` artifact contains ten 30-second FFmpeg windows per synthetic source, the request, storage receipts and reconciled manifest. The job compares measured serial transfer throughput to the aggregate media bitrate. This measures a disposable container network. The separate short fMP4 fixture deliberately omits these timing conditions. |
-| Offline transfer | A disposable VM queues a finalized file with no network adapter. On a second kernel boot the packaged systemd service must recover the file, return the same verified receipt on retry and clear its stored credential and media. The host submits the manifest and checks PostgreSQL and S3Mock independently. The VM does not exercise a graphical session or a participant login. |
-| Installation and update | Windows tests use a standard account to exercise NSIS and a relocated portable ZIP. The updater job uses disposable keys and the Tauri verifier. Test the final installer, signed feed, OS trust prompts and rollback on the deployment machines. |
+| Progressive upload | The `progressive-upload` artifact includes `progressive-report.json` and `disrupted-report.json` with matching run files. Each five-minute session produces ten 30-second FFmpeg segments for each of three sources. Verify 30 receipts covering the display, camera and microphone. Check the manifest, hashes and decoding of downloaded media, and that the queue drained. The clean run requires serial throughput at least twice the aggregate media bitrate. |
+| Network interruption | The second client limits PUTs to 2 MiB/s. Docker disconnects its adapter while the first client stays online. Check three failed registration attempts and six segments captured offline during two windows. All six must receive confirmation before capture stops. These are synthetic streams on a disposable container network. |
+| Offline transfer | Two unprivileged accounts queue separate recordings in a VM without a network adapter. The control service must deny recording before graphical login. After a cold boot the packaged systemd service returns stable verified receipts and clears its stored credentials and media. The test checks account isolation, rejection of expired logins and recovery with renewed synthetic credentials. The host submits both manifests and checks PostgreSQL and S3Mock independently. Graphical login still needs a workstation. |
+| Installation and update | Windows tests use a standard account to exercise NSIS and a relocated portable ZIP. The Linux updater test uses disposable keys and checks relaunch and pending recording recovery. Test the final installer, signed feed, OS trust prompts and rollback on the deployment machines. |
 | Native analysis | Separate jobs supply a C gaze adapter, a synthetic ONNX graph and a Tesseract frame. Each Rust test must execute exactly once. Production models still require their own quality and resource checks. |
-| Extended capture | The Linux, Windows and macOS clients use generated media. The installed Linux scenario also interrupts a storage upload and checks review after reopening. A physical source or permission prompt still requires a workstation. |
-
-The physical-device, production-capacity, and final-deployer-pilot checks below
-are required before production rollout; they are not completed results in the
-published manifest. A successful Helm install, `/readyz` response, or virtual
-source run does not satisfy these checks.
+| Fault recovery | The disposable recovery job replaces an API replica and promotes a PostgreSQL standby during uploads, checks change cursor continuity, interrupts a worker and restores multiple sessions. A missing object must invalidate the restore. Measure production failover separately in the approved staging environment. |
 
 ## Repeatable readiness checks
 
@@ -72,18 +81,22 @@ consent receipts.
 
 The desktop and live viewer LiveKit dependencies still require `chrono`, which RustSec flags as
 [unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
-Review the GTK 3 and D-Bus dependency warnings when updating Tauri. The
+Track the D-Bus maintenance advisories for `zbus_names`, `zvariant` and
+`zvariant_derive` alongside the desktop runtime updates. The
 Linux Secret Service compatibility test uses an isolated session to check
 legacy credential lookup, renewal, account separation and deletion.
+
+## Rollout checklist
 
 | Check | What to inspect |
 | --- | --- |
 | Published installer | OS and architecture, SHA-256, source commit, and build workflow from the [release manifest](downloads.md). |
 | Recording and upload | Virtual-source report with source coverage, server-confirmed receipts, and a matching manifest. |
 | Deployment | Helm install and migrations with a least-privilege runtime DB login, readiness, and a rehearsed upgrade and restore. |
-| Unsigned package qualification | Physical capture on Windows x64, Intel and Apple Silicon macOS, and Linux X11 and Wayland. Record sign-in, permissions, device changes, sleep, disk pressure, upload recovery, and manifest and receipt reconciliation. |
+| Physical workstations | Test the approved signed packages on Windows x64, Intel and Apple Silicon macOS, and Linux X11 and Wayland. Record sign-in, operator confirmation of permission prompts, device changes, sleep, disk pressure, upload recovery and manifest and receipt reconciliation. Exercise managed logout and reboot on Linux. |
 | Production capacity | Sustain 5,000 concurrent recordings for two hours using one display, camera, and microphone per session, with 50 of those sessions viewed live. Retain control API latency and error rates, provider upload and checksum evidence, manifest and receipt reconciliation, reconnect results, and validation and analysis queue drain times. |
 | Final deployer pilot | Record final installer hashes alongside the unsigned package provenance. Verify clean install, signed update acceptance and rejection, and a schema-compatible rollback using the exact artifacts intended for rollout. |
+| Enabled models | Match model hashes and approved profiles to labelled quality and resource measurements on the target hardware. |
 
 The five screenshots show one synthetic session from the Ubuntu 22.04 desktop
 and Chromium in [installed-app run 47550544298](https://github.com/BelOAI/proctoring/actions/runs/47550544298).

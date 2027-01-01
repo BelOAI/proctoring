@@ -2,7 +2,24 @@
     all(not(debug_assertions), not(feature = "ci-installed-qualification")),
     windows_subsystem = "windows"
 )]
+#[cfg(all(
+    target_os = "linux",
+    feature = "ci-updater-qualification",
+    debug_assertions
+))]
+mod updater_probe;
+
 fn main() {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ci-updater-qualification",
+        debug_assertions
+    ))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ci-updater-lifecycle"))
+    {
+        updater_probe::run();
+        return;
+    }
     #[cfg(feature = "ci-installed-qualification")]
     {
         if let Some(path) = std::env::var_os("PROCTORING_E2E_PANIC_LOG") {

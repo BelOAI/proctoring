@@ -56,7 +56,15 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           overwrite: true
-  # Both consumers use the very same archive and can run concurrently.
+  # All consumers run in parallel on the same archive.
+  recovery-qualification:
+    needs: candidate-images
+    if: inputs.check_chart
+    uses: ./.github/workflows/recovery-qualification.yml
+  dependency-qualification:
+    needs: candidate-images
+    if: inputs.check_chart
+    uses: ./.github/workflows/dependency-qualification.yml
   chart-k8s-smoke:
     if: inputs.check_chart
     needs: candidate-images
@@ -111,7 +119,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: progressive-upload-${{ github.run_id }}
+          name: progressive-upload-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/progressive/*.json
           if-no-files-found: error
           retention-days: 30

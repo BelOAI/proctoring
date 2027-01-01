@@ -1,0 +1,66 @@
+name: Dependency qualification
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-qualification:
+    name: Audit packages, models and candidate images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: oci-test-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/proctoring-candidates
+      - name: Verify candidate identity and scan by immutable image ID
+        run: |
+          set -euo pipefail
+          bash scripts/qualification_images.sh
+          result=0
+          for component in server analysis-worker platform-entitlements; do
+            id=$(docker image inspect --format '{{.Id}}' "proctoring-ci/$component:candidate")
+            bash scripts/scan-image.sh "$id" "$RUNNER_TEMP/dependency/$component.json" || result=1
+          done
+          exit "$result"
+      - name: Audit the integration example and pinned Python packages
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dependency"
+          status=0
+          npm audit --prefix examples/docs/integrate --ignore-scripts --audit-level=moderate --json > "$RUNNER_TEMP/dependency/npm.json" || status=1
+          jq -r '.vulnerabilities | keys[]' "$RUNNER_TEMP/dependency/npm.json"
+          python3 -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/pip" install pip-audit==2.10.0
+          python3 - <<'PY' > "$RUNNER_TEMP/dependency/requirements.txt"
+          import tomllib
+          from pathlib import Path
+          for p in tomllib.loads(Path("sdks/python/uv.lock").read_text())["package"]:
+              if "registry" in p["source"]:
+                  print(p["name"] + "==" + p["version"])
+          PY
+          cut -d' ' -f1 scripts/fixtures/requirements-linux-x64.txt | grep '==' > "$RUNNER_TEMP/dependency/fixture.txt"
+          for source in requirements fixture; do
+            "$RUNNER_TEMP/pip-audit/bin/pip-audit" --disable-pip --no-deps --strict --progress-spinner off \
+              -r "$RUNNER_TEMP/dependency/$source.txt" -f json -o "$RUNNER_TEMP/dependency/$source.json" || status=1
+            jq -r '.dependencies[] | select(.vulns|length>0) | [.name,.version,.vulns] | @json' "$RUNNER_TEMP/dependency/$source.json"
+          done
+          exit "$status"
+      - name: Reject missing, mismatched or unapproved model measurements
+        if: always()
+        run: PYTHONPATH=scripts python3 -m unittest production.test_models -v
+      - name: Require all package and image inventories
+        run: python3 scripts/dependency_report.py "$RUNNER_TEMP/dependency"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dependency-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency
+          if-no-files-found: error
+          retention-days: 30

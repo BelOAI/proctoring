@@ -10,7 +10,7 @@ on:
 
 permissions:
   contents: read
-  checks: read
+  actions: read
   packages: write
 
 concurrency:
@@ -23,35 +23,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
       - uses: docker/setup-buildx-action@v3
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
         with:
           version: v3.17.3
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
 
-      - name: Require the same SHA to pass proctoring-ci
+      - name: Require full qualification before writing visibility candidates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
-            --jq '[.check_runs[] | select(.name == "proctoring-ci" and .status == "completed")][-1].conclusion // empty')"
-          [[ "$conclusion" == success ]] || {
-            echo "proctoring-ci has not passed for ${GITHUB_SHA}" >&2
-            exit 1
-          }
+          python3 -I scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
           owner="${GITHUB_REPOSITORY%%/*}"
           echo "OWNER=${owner,,}" >> "$GITHUB_ENV"
           echo "IMAGE_TAG=visibility-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           echo "CHART_VERSION=0.1.0-bootstrap.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -194,7 +189,7 @@ jobs:
           (root / "SHA256SUMS").write_text(f"{hashlib.sha256(report.read_bytes()).hexdigest()}  bootstrap.json\n")
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: proctoring-oci-bootstrap-${{ github.sha }}-${{ github.run_attempt }}

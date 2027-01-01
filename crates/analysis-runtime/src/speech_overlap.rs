@@ -504,6 +504,31 @@ mod tests {
 
     #[cfg(feature = "native-speech-onnx")]
     #[test]
+    #[ignore = "requires deliberately missing, damaged or incompatible native model fixtures"]
+    fn native_onnx_rejects_invalid_inputs_without_a_detection() {
+        let expected = match std::env::var("PROCTORING_FIXTURE_CASE").unwrap().as_str() {
+            "disabled" => "PROCTORING_SPEECH_OVERLAP_MODEL_PATH is not configured",
+            "missing" => "configured speech-overlap model is unavailable",
+            "corrupt" => "speech-overlap model digest does not match its configured pin",
+            "incompatible" => "speech-overlap ONNX graph does not match the selected contract",
+            _ => panic!("unknown fixture"),
+        };
+        let reason = OnnxSpeechOverlapBackend::discover().err().unwrap();
+        assert_eq!(reason, expected);
+        let unavailable = UnavailableSpeechOverlapBackend::new(&reason);
+        let result = unavailable.analyze(SpeechOverlapRequest {
+            source_id: "microphone",
+            started_at_ns: 1_000_000_000,
+            ended_at_ns: 2_000_000_000,
+            sample_rate: SAMPLE_RATE,
+            samples: &vec![i16::MAX; SAMPLE_RATE as usize],
+        });
+        assert_eq!(result.status, SpeechOverlapStatus::Unavailable);
+        assert!(result.overlaps.is_empty());
+    }
+
+    #[cfg(feature = "native-speech-onnx")]
+    #[test]
     fn runtime_pin_checks_exact_file_bytes_before_loading() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let digest = format!("{:x}", Sha256::digest(include_bytes!("../Cargo.toml")));

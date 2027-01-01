@@ -180,8 +180,10 @@ def unavailable(container):
         subprocess.run(["docker", "unpause", container], check=True, stdout=subprocess.DEVNULL)
 
 
-def restore_objects(stack, snapshot, session, objects):
-    assert set(snapshot) == {f"/test/sessions/{session}/{oid}" for oid in objects}
+def restore_objects(stack, snapshot, inventory):
+    expected = {f"/test/sessions/{session}/{oid}" for session, objects in inventory.items() for oid in objects}
+    if not expected or set(snapshot) != expected:
+        raise ValueError("Backup is missing expected media or includes unrelated objects")
     endpoint, service = docker_storage(stack)
     for key, (data, mime) in snapshot.items():
         subprocess.run([
@@ -190,7 +192,7 @@ def restore_objects(stack, snapshot, session, objects):
             "-X", "PUT", "-H", "Content-Type: " + mime, "--data-binary", "@-",
             "http://127.0.0.1:9000" + key,
         ], input=data, check=True)
-    return endpoint
+    return endpoint, service
 
 
 def start_server(stack, binaries, env, api):
@@ -563,7 +565,7 @@ def run(stack, tmp):
                     "--single-transaction", "-U", "postgres", "-d", "postgres"], input=backup, check=True)
     restored = None
     if rustfs:
-        storage = restore_objects(stack, media_snapshot, session, objects)
+        storage, _ = restore_objects(stack, media_snapshot, {session: objects})
         assert storage != original_store
     else:
         restored = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)

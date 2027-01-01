@@ -13,10 +13,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: server-release-${{ inputs.version }}
+  group: publish-version-v${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
+  evidence:
+    if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select required checks from the last published server revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_ci_evidence.py --server > "$RUNNER_TEMP/server-policy.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: server-policy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/server-policy.json
+          if-no-files-found: error
   test:
     name: Server, queue and entitlement tests
     if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
@@ -36,14 +56,14 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/proctoring_test
       PLATFORM_ENTITLEMENTS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/platform_entitlements_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           key: server-release-tests
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
         with:
           version: v3.17.3
       - name: Prepare separate entitlement database and native dependencies
@@ -63,6 +83,7 @@ jobs:
           python3 -m unittest scripts.test_chart_templates scripts.test_pin_release_chart -v
 
   build:
+    needs: [test, evidence]
     name: Build ${{ matrix.component }} (linux/${{ matrix.arch }})
     if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -81,12 +102,12 @@ jobs:
       GHCR_TOKEN: ${{ github.token }}
       RELEASE_VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v3
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -94,7 +115,13 @@ jobs:
       - name: Build, start and publish architecture candidates
         shell: bash
         run: bash scripts/server-release.sh build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: server-scan-${{ matrix.component }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scans/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
         with:
           name: server-image-digests-${{ matrix.component }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/server-image-digests-${{ matrix.component }}-${{ matrix.arch }}.tsv
@@ -112,27 +139,27 @@ jobs:
       GHCR_TOKEN: ${{ github.token }}
       RELEASE_VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           pattern: server-image-digests-*
           merge-multiple: true
           path: ${{ runner.temp }}/server-image-digests
       - uses: docker/setup-buildx-action@v3
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
         with:
           version: v3.17.3
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Assemble exact images and verify the OCI chart round trip
         run: bash scripts/server-release.sh candidate
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: server-release-candidate
           path: ${{ runner.temp }}/server-release-candidate/
@@ -149,12 +176,12 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: server-release-candidate
           path: ${{ runner.temp }}/server-release-candidate
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -169,7 +196,7 @@ jobs:
           test "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
           docker tag "$image" proctoring-ci/server:candidate
           python3 scripts/fmp4_linux_e2e.py --output-dir "$RUNNER_TEMP/server-release-e2e"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: server-release-e2e
@@ -189,7 +216,7 @@ jobs:
 
   publish:
     name: Publish and verify the tested OCI release
-    needs: [candidate, server-e2e, helm]
+    needs: [candidate, server-e2e, helm, evidence]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -198,25 +225,34 @@ jobs:
       GHCR_TOKEN: ${{ github.token }}
       RELEASE_VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: server-release-candidate
           path: ${{ runner.temp }}/server-release-candidate
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
         with:
           version: v3.17.3
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Promote exact digests and verify versioned downloads
         run: bash scripts/server-release.sh publish
-      - uses: actions/upload-artifact@v4
+      - name: Record chart and image identities for protected qualification
+        run: python3 scripts/production/publication.py "$RUNNER_TEMP/server-release-evidence" server > "$RUNNER_TEMP/publication.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publication.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - uses: actions/upload-artifact@v6
         with:
           name: server-release-${{ inputs.version }}
           path: ${{ runner.temp }}/server-release-evidence/

@@ -1048,6 +1048,28 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the synthetic C adapter and intentionally invalid model files"]
+    fn native_gaze_rejects_bad_models_without_features() {
+        let expected = match std::env::var("PROCTORING_FIXTURE_CASE").unwrap().as_str() {
+            "disabled" => "approved MediaPipe native binding needs PROCTORING_GAZE_MODEL_PATH",
+            "missing" => "PROCTORING_GAZE_MODEL_PATH is unavailable",
+            "corrupt" => "PROCTORING_GAZE_MODEL_PATH does not match its SHA-256 pin",
+            "incompatible" => "approved MediaPipe gaze model could not initialize",
+            _ => panic!("unknown fixture"),
+        };
+        let backend = MediaPipeGazeBackend;
+        assert_eq!(
+            MediaPipeGazeBackend::discover_from_env().unwrap_err(),
+            expected
+        );
+        assert!(matches!(
+            backend.estimate(&vec![0; FRAME_BYTES]),
+            Err(GazeBackendError::Unavailable(_))
+        ));
+        assert!(backend.provenance().model_sha256.is_none());
+    }
+
+    #[test]
     #[ignore = "requires the compiled synthetic C landmark adapter and pinned fixture bytes"]
     fn native_gaze_adapter_delivers_transient_features() {
         let backend = MediaPipeGazeBackend::discover_from_env().unwrap();

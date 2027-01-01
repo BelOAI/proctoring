@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.version && format('refs/tags/v{0}', inputs.version) || github.ref }}
+  group: publish-version-${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.artifact_run_id && format('v{0}', inputs.version) || github.ref }}
       - name: Resolve immutable source and checked recovery artifacts
@@ -65,7 +65,11 @@ jobs:
               assert original['head_sha'] == sha and original['event'] == 'push'
               assert original['status'] == 'completed' and original['head_branch'] == tag
               assert original['path'] == '.github/workflows/release.yml'
-              jobs = api(f'{root}/actions/runs/{artifact_run}/jobs?filter=latest&per_page=100')['jobs']
+              jobs = json.loads(subprocess.check_output([
+                  'gh', 'api', '--paginate', '--slurp',
+                  f'{root}/actions/runs/{artifact_run}/jobs?filter=latest&per_page=100'
+              ], text=True))
+              jobs = [j for page in jobs for j in page['jobs']]
               successful = {job['name'] for job in jobs if job['conclusion'] == 'success'}
               assert {'verify-release-installers', 'release-images / Verify amd64 image indexes',
                       'validate / proctoring-ci'} <= successful
@@ -97,11 +101,17 @@ jobs:
               if actual != version:
                   raise SystemExit(f"Desktop {name} version {actual} does not match tag {version}")
           PY
+      - name: Use the current release policy even on a resumed tag
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          path: trusted-policy
+          persist-credentials: false
       - name: Verify successful workflows for this source SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: GITHUB_SHA="${{ steps.source.outputs.sha }}" GITHUB_REF_NAME="${{ steps.source.outputs.tag }}" python3 scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
-      - uses: actions/upload-artifact@v4
+        run: GITHUB_SHA="${{ steps.source.outputs.sha }}" GITHUB_REF_NAME="${{ steps.source.outputs.tag }}" python3 -I trusted-policy/scripts/release_ci_evidence.py > "$RUNNER_TEMP/release-ci-evidence.json"
+      - uses: actions/upload-artifact@v6
         with:
           name: release-ci-evidence
           path: ${{ runner.temp }}/release-ci-evidence.json
@@ -140,8 +150,8 @@ jobs:
     needs: [release-installers]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           pattern: desktop-release-*
           path: ${{ runner.temp }}/proctoring-desktop-installers
@@ -174,20 +184,20 @@ jobs:
       artifact-metadata: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.release-evidence.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           registry-url: https://npm.pkg.github.com
           scope: '@beloai'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -195,7 +205,7 @@ jobs:
         with:
           version: "0.8.17"
 
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
         with:
           version: v3.17.3
 
@@ -203,7 +213,7 @@ jobs:
         with:
           version: 1.4.0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
@@ -339,38 +349,8 @@ jobs:
             "dist/beloai-proctoring-review-$VERSION.tgz" \
             "dist/beloai_proctoring_sdk-$VERSION-py3-none-any.whl"
 
-      - name: Publish TypeScript SDKs to GitHub Packages
-        working-directory: ${{ github.workspace }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ steps.version.outputs.owner }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          for package in proctoring-sdk proctoring-review; do
-            archive="$GITHUB_WORKSPACE/dist/beloai-${package}-${VERSION}.tgz"
-            name="@beloai/${package}"
-            if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
-              npm publish "$archive" --tag evaluation --registry=https://npm.pkg.github.com
-            fi
-            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-            actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
-            [[ "$actual" == "$expected" ]] || { echo "Published ${name}@${VERSION} differs from the checked release tarball" >&2; exit 1; }
-          done
-          for package in proctoring-sdk proctoring-review; do
-            name="@beloai/${package}"
-            if ! visibility="$(gh api "orgs/${OWNER}/packages/npm/${package}" --jq '.visibility' 2>/dev/null)"; then
-              visibility="$(gh api "orgs/${OWNER}/packages/npm/%40${OWNER}%2F${package}" --jq '.visibility')"
-            fi
-            [[ "$visibility" == public ]] || {
-              echo "${name} is ${visibility}. An organization package admin must make both SDK packages public, then rerun this tag; the workflow will reuse the identical published versions." >&2
-              exit 1
-            }
-          done
-
       - name: Download checked desktop installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
@@ -378,7 +358,7 @@ jobs:
           path: ${{ runner.temp }}/proctoring-desktop-installers
 
       - name: Download portable workstation client
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
@@ -386,7 +366,7 @@ jobs:
           path: ${{ runner.temp }}/proctoring-workstation-client
 
       - name: Download the managed Linux transfer service
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
@@ -397,7 +377,7 @@ jobs:
           python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$RELEASE_SOURCE_SHA"
           cp "$RUNNER_TEMP/service/proctoring-transfer-${{ steps.version.outputs.version }}-linux-x64.tar.gz" dist/
       - name: Download universal repack inputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
@@ -499,6 +479,36 @@ jobs:
               cat "$RUNNER_TEMP/oci-version-lookup.log" >&2
               exit 1
             fi
+          done
+
+      - name: Publish TypeScript SDKs to GitHub Packages
+        working-directory: ${{ github.workspace }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ steps.version.outputs.owner }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for package in proctoring-sdk proctoring-review; do
+            archive="$GITHUB_WORKSPACE/dist/beloai-${package}-${VERSION}.tgz"
+            name="@beloai/${package}"
+            if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+              npm publish "$archive" --tag evaluation --registry=https://npm.pkg.github.com
+            fi
+            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
+            [[ "$actual" == "$expected" ]] || { echo "Published ${name}@${VERSION} differs from the checked release tarball" >&2; exit 1; }
+          done
+          for package in proctoring-sdk proctoring-review; do
+            name="@beloai/${package}"
+            if ! visibility="$(gh api "orgs/${OWNER}/packages/npm/${package}" --jq '.visibility' 2>/dev/null)"; then
+              visibility="$(gh api "orgs/${OWNER}/packages/npm/%40${OWNER}%2F${package}" --jq '.visibility')"
+            fi
+            [[ "$visibility" == public ]] || {
+              echo "${name} is ${visibility}. An organization package admin must make both SDK packages public, then rerun this tag; the workflow will reuse the identical published versions." >&2
+              exit 1
+            }
           done
 
       - name: Publish the verified native image indexes
@@ -629,10 +639,10 @@ jobs:
           cmp "dist/proctoring-$VERSION.tgz" "$chart_archive"
           helm show chart "$chart_archive" >/dev/null
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ env.RELEASE_ARTIFACT_RUN_ID }}
+          run-id: ${{ github.run_id }}
           name: release-ci-evidence
           path: dist
 
@@ -776,6 +786,15 @@ jobs:
           PY
           (cd dist && find . -maxdepth 1 -type f ! -name '.*' ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
+      - name: Record chart and image identities for protected qualification
+        run: python3 scripts/production/publication.py dist desktop > "$RUNNER_TEMP/publication.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publication.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Attest release files
         uses: actions/attest@v4
         with:
@@ -790,7 +809,7 @@ jobs:
 
       - name: Retain incomplete release bundle for recovery
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: incomplete-release-bundle-${{ github.run_attempt }}
           path: dist

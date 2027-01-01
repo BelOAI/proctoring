@@ -38,6 +38,8 @@ case "${1:-}" in
       docker run --rm "$tag" --self-test | tee "$RUNNER_TEMP/analysis-worker-self-test.json"
       jq -e '.result == "pass" and .audio_decode == "pass" and .model_status == "model_unavailable"' "$RUNNER_TEMP/analysis-worker-self-test.json"
     fi
+    id="$(docker image inspect --format '{{.Id}}' "$tag")"
+    bash scripts/scan-image.sh "$id" "$RUNNER_TEMP/scans/$COMPONENT.json"
     docker push "$tag"
     digest="$(oras resolve "$tag")"
     require_digest "$digest"

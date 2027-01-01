@@ -135,7 +135,7 @@ jobs:
       - run: python -m unittest discover -s scripts/models -p 'test_*.py'
       - name: Test signed desktop updater configuration
         run: python -m unittest discover -s desktop/scripts -p 'test_*.py'
-      - name: Test load harness target and credential safeguards
+      - name: Test release policy, protected qualification, recovery and load safeguards
         run: python -W error::ResourceWarning -m unittest discover -s scripts -p 'test_*.py'
       - run: ruby -ryaml -e 'YAML.load_file("docs/openapi.yaml")'
   rust-dependency-audit:
@@ -162,16 +162,13 @@ jobs:
           echo '4fda341240750495be6d191c2c8068b58eaf4e6a563b11992eac8e976a819348  Cargo.lock' | sha256sum --check --strict
           cargo install --locked --path .
       - name: Audit committed lockfiles
-        shell: bash
-        run: |
-          set -euo pipefail
-          result=0
-          for lockfile in Cargo.lock services/platform-entitlements/Cargo.lock desktop/native/{linux,windows}/Cargo.lock desktop/src-tauri/Cargo.lock tools/live-view-qualifier/Cargo.lock; do
-            echo "::group::$lockfile"
-            cargo audit --file "$lockfile" || result=1
-            echo "::endgroup::"
-          done
-          exit "$result"
+        run: python3 scripts/rustsec_report.py "$RUNNER_TEMP/rustsec"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: rustsec-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustsec
+          if-no-files-found: error
   desktop:
     name: Desktop compile + recovery tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -546,6 +543,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
   installed-tauri-e2e:
+    # The full matrix replaces the short matrix on extended dispatches.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.extended) }}
     uses: ./.github/workflows/installed-tauri-e2e.yml
     with:
       profile: short
@@ -618,7 +617,7 @@ jobs:
           bash scripts/ci-managed-reboot.sh
       - uses: actions/upload-artifact@v6
         with:
-          name: managed-reboot-${{ github.run_id }}
+          name: managed-reboot-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reboot/report.json
           if-no-files-found: error
           retention-days: 30
@@ -660,14 +659,27 @@ jobs:
           import sys
 
           results = json.loads(os.environ["JOB_RESULTS"])
-          if os.environ["EXTENDED_REQUIRED"] != "true" and results["extended-qualification"]["result"] == "skipped":
-              del results["extended-qualification"]
+          extended = os.environ["EXTENDED_REQUIRED"] == "true"
+          unused = "installed-tauri-e2e" if extended else "extended-qualification"
+          if results[unused]["result"] == "skipped":
+              del results[unused]
           failures = [name for name, result in results.items() if result["result"] != "success"]
           if failures:
               print("Required proctoring checks did not pass: " + ", ".join(failures), file=sys.stderr)
               raise SystemExit(1)
           print(f"All {len(results)} required proctoring checks passed.")
           PY
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: installed-tauri-e2e-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-results
+      - name: Validate the installed reports for this workflow attempt
+        env:
+          PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.extended && 'extended' || 'short' }}
+        run: python3 scripts/release_ci_evidence.py --installed "$RUNNER_TEMP/installed-results" --profile "$PROFILE"
   publish-test-images:
     name: Publish checked test images
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.proctoring-ci.result == 'success' }}

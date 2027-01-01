@@ -4,9 +4,11 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 work="$RUNNER_TEMP/reboot"
 mkdir -p "$work"/{image,root,reports}
-tar -xzf "$RUNNER_TEMP"/service/*.tar.gz -C "$work/image" proctoring-transferd proctoring-transfer.service
+tar -xzf "$RUNNER_TEMP"/service/*.tar.gz -C "$work/image" proctoring-transferd proctoring-transfer.service \
+  proctoringctl.py proctoring-control.socket proctoring-control@.service
 cp scripts/fixtures/{boot-guest.sh,transfer_guest.py} "$work/image"
-cp crates/contracts/tests/fixtures/fmp4-video.mp4 "$work/image/source.mp4"
+cp crates/contracts/tests/fixtures/fmp4-video.mp4 "$work/image/alice.mp4"
+cp crates/contracts/tests/fixtures/fmp4-audio.mp4 "$work/image/bob.mp4"
 docker build -f scripts/fixtures/reboot.Dockerfile -t proctoring-guest "$work/image"
 guest=$(docker create proctoring-guest)
 docker export "$guest" | sudo tar -xpf - -C "$work/root"
@@ -17,8 +19,13 @@ PYTHONPATH=scripts python3 -c 'import os, pathlib, synthetic_control_load as s; 
 stack=(docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml)
 trap '"${stack[@]}" down --volumes --remove-orphans' EXIT
 "${stack[@]}" up -d server
+curl --retry 60 --retry-delay 2 --retry-all-errors --max-time 5 -fsS http://127.0.0.1:8080/readyz
 python3 scripts/ci_managed_reboot.py prepare
-sudo install -m 0600 "$work/offer.json" "$work/root/fixture/"
+for account in alice bob; do
+  uid=$(awk -F: -v name="$account" '$1 == name { print $3 }' "$work/root/etc/passwd")
+  [[ "$uid" =~ ^[1-9][0-9]+$ ]]
+  sudo install -m 0600 -o "$uid" "$work/$account.json" "$work/root/fixture/"
+done
 sudo cp "$work"/root/boot/vmlinuz-* "$work/kernel"
 sudo cp "$work"/root/boot/initrd.img-* "$work/initrd"
 sudo chmod 644 "$work/kernel" "$work/initrd"

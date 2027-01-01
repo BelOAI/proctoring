@@ -1,21 +1,21 @@
-name: Bootstrap first public npm SDKs
+name: Verify historical npm bootstrap
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Toolkit SDK version to publish
+        description: Historical SDK version (0.1.0)
         required: true
         type: string
       source_sha:
-        description: Qualified source commit on main (defaults to the dispatched main revision)
-        required: false
+        description: Original v0.1.0 commit on main
+        required: true
         type: string
 
 permissions:
   actions: read
   contents: read
-  packages: write
+  packages: read
 
 concurrency:
   group: npm-bootstrap-${{ inputs.version }}
@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    # Only the historical first publication may be verified by this workflow.
+    if: github.ref == 'refs/heads/main' && inputs.version == '0.1.0' && inputs.source_sha == '8f59d86ef7330acf1dadbc1af5a8ae3f20a12ce4'
     runs-on: ubuntu-latest
     env:
       SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
@@ -51,10 +52,10 @@ jobs:
             exit 1
           }
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ env.SOURCE_SHA }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           registry-url: https://npm.pkg.github.com
@@ -69,7 +70,7 @@ jobs:
             exit 1
           }
 
-      - name: Build and publish exact SDK tarballs
+      - name: Compare historical SDK tarballs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -89,9 +90,6 @@ jobs:
           for package in proctoring-sdk proctoring-review; do
             archive="$RUNNER_TEMP/proctoring-npm-bootstrap/beloai-${package}-${VERSION}.tgz"
             name="@beloai/${package}"
-            if ! npm view "${name}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
-              npm publish "$archive" --registry=https://npm.pkg.github.com
-            fi
             expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
             actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
             [[ "$actual" == "$expected" ]] || {
@@ -163,7 +161,7 @@ jobs:
           data["visibility"] = "public"
           report.write_text(json.dumps(data, indent=2) + "\n")
           PYCODE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: proctoring-npm-bootstrap-${{ env.SOURCE_SHA }}

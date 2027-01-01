@@ -176,10 +176,12 @@ devices and production capacity still need verification.
 
 ## BelOAI production on FRA1
 
-Build and publish the chart and images in CI. Install and upgrade the standalone
-Helm release from FRA1. Download the published chart package, compare its digest
-and checksum with the release evidence, and keep production values outside the
-checkout. Set the dedicated Gateway values in that file:
+Run production migrations and deployments manually on FRA1 from a trusted
+repository checkout. The helper uses the verifier in `scripts/production/gate.py`.
+Install Python 3, OpenSSL, `jq`, `sha256sum` and `curl` alongside Helm and
+`kubectl`. Download the published chart package and compare its SHA-256 with
+the release record. Keep the private production values outside the checkout.
+Include the following Gateway and identity settings in the values file.
 
 ```yaml
 gateway:
@@ -194,18 +196,46 @@ oidc:
   jwksUrl: https://auth.beloai.by/ory/hydra/public/.well-known/jwks.json
 ```
 
-Create the proctoring namespace and the separate runtime and migration Secrets
-before running the helper. Confirm that the public Gateway accepts a ListenerSet
-from that namespace. The direct Helm upgrade uses `--no-hooks`; the migration
-subcommand runs the chart's migration jobs as ordinary Kubernetes jobs. Keep
-their templates enabled so the helper can render them.
+Create the proctoring namespace and separate runtime and migration Secrets.
+Confirm that the public Gateway accepts a ListenerSet from that namespace.
+Keep the chart's migration templates enabled.
+
+Before requesting [protected production qualification](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md),
+compute the SHA-256 of the exact private values file locally. Supply only its
+digest as `values_sha256`. The chart digest, values digest, Kubernetes context,
+namespace and Helm release name must match the approved candidate. Editing
+the file, even to change whitespace, requires new approval.
+
+After collection and approval, copy `approval.json` and its detached signature
+`approval.json.sig` into the same directory on FRA1. Set `APPROVAL_FILE` to
+the absolute path to the JSON. Set `APPROVAL_PUBLIC_KEY` to the local path
+of the trusted operator public key, provisioned independently of the approval
+download. Keep the private signing key in the protected approval environment.
+An evaluation prerelease or pending lab request cannot authorize either command.
+
+From the trusted checkout root, replace the example paths, target and digest
+with the approved values. Run the migration first and review its logs before
+deploying.
 
 ```sh
 export KUBE_CONTEXT=production
+export NAMESPACE=proctoring
+export RELEASE_NAME=proctoring
 export VALUES_FILE=/secure/path/proctoring-values.yaml
 export CHART_PACKAGE=/secure/path/proctoring-verified.tgz
-export CHART_SHA256=<published-chart-package-sha256>
+export CHART_SHA256='REPLACE_WITH_PUBLISHED_CHART_SHA256'
+export APPROVAL_FILE=/secure/path/approval.json
+export APPROVAL_PUBLIC_KEY=/etc/proctoring/approval-public.pem
+sha256sum "$CHART_PACKAGE" "$VALUES_FILE"
 examples/docs/fra1-release migrate
+```
+
+The helper verifies the signature, expiry, target, files and rendered image
+references before creating migration jobs. The deploy command waits for those
+jobs, checks approval again and runs Helm with `--no-hooks`. If verification
+fails, stop and resolve the mismatch or obtain a fresh approval.
+
+```sh
 examples/docs/fra1-release deploy
 ```
 

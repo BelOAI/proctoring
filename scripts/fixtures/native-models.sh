@@ -61,5 +61,38 @@ run_fixture() {
 runtime_tests=(-p proctoring-analysis-runtime --features native-speech-onnx --lib)
 run_fixture gaze::tests::native_gaze_adapter_delivers_transient_features "${runtime_tests[@]}"
 run_fixture speech_overlap::tests::native_onnx_contract_runs_synthetic_waveform "${runtime_tests[@]}"
+# A valid graph with a different input name must fail even with its matching hash.
+"$python_bin" - "$work" <<'PY'
+from pathlib import Path
+import sys
+import onnx
+root = Path(sys.argv[1])
+original = (root / "overlap.onnx").read_bytes()
+(root / "corrupt.onnx").write_bytes(original + b"damage")
+changed = original.replace(b"waveform", b"metadata")
+onnx.checker.check_model(onnx.load_from_string(changed))
+(root / "incompatible.onnx").write_bytes(changed)
+PY
+printf 'bad' > "$work/corrupt.model"
+printf 'wrong format' > "$work/incompatible.model"
+for scenario in disabled missing corrupt incompatible; do
+  (
+    export PROCTORING_FIXTURE_CASE="$scenario"
+    export PROCTORING_SPEECH_OVERLAP_MODEL_PATH="$work/$scenario.onnx"
+    export PROCTORING_GAZE_MODEL_PATH="$work/$scenario.model"
+    case "$scenario" in
+      disabled) unset PROCTORING_SPEECH_OVERLAP_MODEL_PATH PROCTORING_GAZE_MODEL_PATH ;;
+      incompatible)
+        export PROCTORING_SPEECH_OVERLAP_MODEL_SHA256="$(digest "$work/incompatible.onnx")"
+        export PROCTORING_GAZE_MODEL_SHA256="$(digest "$work/incompatible.model")"
+        ;;
+    esac
+    run_fixture gaze::tests::native_gaze_rejects_bad_models_without_features "${runtime_tests[@]}"
+    run_fixture speech_overlap::tests::native_onnx_rejects_invalid_inputs_without_a_detection "${runtime_tests[@]}"
+    echo "Checked model failure: $scenario" >> "$GITHUB_STEP_SUMMARY"
+  )
+done
 run_fixture recovery::tests::native_ocr_returns_only_approved_ids \
+  -p proctoring-analysis-worker --bin proctoring-analysis-worker
+PROCTORING_RECOVERY_OCR_LANGUAGES=zzz run_fixture recovery::tests::missing_recovery_models_emit_no_observations \
   -p proctoring-analysis-worker --bin proctoring-analysis-worker

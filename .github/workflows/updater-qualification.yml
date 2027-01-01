@@ -16,6 +16,7 @@ jobs:
       CARGO_NET_RETRY: "10"
       CARGO_HTTP_TIMEOUT: "60"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,6 +31,7 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
           key: updater-qualification-linux-x64
+          cache-on-failure: true
       - name: Install desktop build dependencies and the fixture signer
         run: |
           set -euo pipefail
@@ -55,6 +57,14 @@ jobs:
           npm run build
       - name: Reject tampering, foreign signatures, version substitution and downgrades
         run: bash scripts/fixtures/updater.sh
+      - name: Install and recover signed test clients with pending media
+        run: python3 scripts/fixtures/updater_lifecycle.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: updater-lifecycle-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/updater-lifecycle.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Verify existing Linux credentials on an isolated Secret Service
         run: |
           sudo apt-get install -y dbus-x11 gnome-keyring libsecret-tools

@@ -1,6 +1,6 @@
 # Synthetic contract tests only. CPython 3.12, Ubuntu x86_64 CPU wheels.
 # Regenerate the complete set when upgrading the Rust ort API or Python ABI.
-onnx==1.19.1 --hash=sha256:485d3674d50d789e0ee72fa6f6e174ab81cb14c772d594f992141bd744729d8a
+onnx==1.24.0 --hash=sha256:da67a0d13099bcaf833890bc173e1a5b69687259188e8f56f7e497e2a2156c78
 onnxruntime==1.24.4 --hash=sha256:0d640eb9f3782689b55cfa715094474cd5662f2f137be6a6f847a594b6e9705c
 flatbuffers==25.12.19 --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
 ml-dtypes==0.5.4 --hash=sha256:9ad459e99793fa6e13bd5b7e6792c8f9190b4e5a1b45c63aba14a4d0a7f1d5ff

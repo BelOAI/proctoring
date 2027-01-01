@@ -298,6 +298,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a synthetic test frame and a deliberately absent language pack"]
+    fn missing_recovery_models_emit_no_observations() {
+        let ppm = std::fs::read(env::var("PROCTORING_TEST_PPM").unwrap()).unwrap();
+        let mut backends = Backends::default();
+        assert!(matches!(
+            backends.run(Detector::ScreenOcr, "display:1", 100, &ppm),
+            Err(Reason::Model)
+        ));
+        assert!(matches!(
+            backends.run(
+                Detector::FacePresence,
+                "camera:1",
+                100,
+                &vec![0; 320 * 320 * 3]
+            ),
+            Err(Reason::Model)
+        ));
+    }
+
+    #[test]
     #[ignore = "requires native Tesseract and a synthetic test frame"]
     fn native_ocr_returns_only_approved_ids() {
         let ppm = std::fs::read(env::var("PROCTORING_TEST_PPM").unwrap()).unwrap();
