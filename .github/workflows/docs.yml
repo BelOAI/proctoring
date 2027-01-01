@@ -23,26 +23,27 @@ jobs:
     env:
       ALLOW_UNRELEASED_API_CONTRACT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - run: npm ci --prefix docs
+      - run: npm audit --prefix docs --ignore-scripts --audit-level=moderate
       - run: npm run check:release --prefix docs
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: azure/setup-helm@v4.3.0
+      - uses: azure/setup-helm@v5
       - name: Validate deployment examples
         run: |
           bash -n examples/docs/deploy
           bash -n examples/docs/verify
           helm lint deploy/chart -f examples/docs/helm-values.yaml
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: "0.8.17"
       - name: Pack SDKs from this source revision
@@ -68,13 +69,13 @@ jobs:
             "$PACKAGES_DIR/beloai-proctoring-review-$review_version.tgz" \
             "$PACKAGES_DIR/beloai_proctoring_sdk-$python_version-py3-none-any.whl"
       - run: npm run build --prefix docs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: github.event_name == 'pull_request'
         with:
           name: documentation-preview
           path: docs/.vitepress/dist
           retention-days: 7
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main'
         with:
           path: docs/.vitepress/dist
@@ -98,13 +99,13 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" | jq -e '
             any(.jobs[]; .name == "Publish docs" and .conclusion == "success")
           '
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: github-pages
           path: site
           github-token: ${{ github.token }}
           run-id: ${{ inputs.restore_run_id }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: github-pages
           path: site/artifact.tar
@@ -130,7 +131,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       - name: Verify published routes
         env:
           SITE_URL: ${{ steps.deployment.outputs.page_url }}

@@ -10,8 +10,8 @@
     "check:release": "node .vitepress/release.mjs --remote"
   },
   "devDependencies": {
-    "@redocly/cli": "2.87.0",
-    "cheerio": "1.2.0",
+    "@redocly/cli": "2.99.0",
+    "parse5": "8.1.1",
     "vitepress": "1.6.4"
   },
   "overrides": {

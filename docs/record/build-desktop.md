@@ -1,6 +1,6 @@
 # Build an installer for your deployment
 
-Build from the source revision paired with your API release on the target operating system. Start with [the versioned desktop source bundle](../reference/downloads.md) or check out its source tag. Install Node.js 22, Rust 1.90 or later, and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/).
+Build from the source revision paired with your API release on the target operating system. Start with [the versioned desktop source bundle](../reference/downloads.md) or check out its source tag. Install Node.js 22.23.4 or a later 22.x release, Rust 1.92 or later, and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/).
 
 ## Configure the build
 

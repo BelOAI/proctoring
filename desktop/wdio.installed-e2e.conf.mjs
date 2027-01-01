@@ -7,11 +7,13 @@ const qualificationTimeout = Number(process.env.PROCTORING_E2E_DURATION_SECONDS 
 
 export const config = {
   runner: "local",
+  injectGlobals: true,
   specs: ["./test/installed-e2e/**/*.spec.mjs"],
   maxInstances: 1,
   services: [["@wdio/tauri-service", { driverProvider: "embedded" }]],
   capabilities: [{
     browserName: "tauri",
+    "wdio:enforceWebDriverClassic": true,
     "tauri:options": { application },
     "wdio:tauriServiceOptions": { captureBackendLogs: true },
   }],

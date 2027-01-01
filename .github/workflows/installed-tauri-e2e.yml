@@ -3,6 +3,10 @@ name: Installed Tauri E2E qualification
 on:
   workflow_call:
     inputs:
+      demo:
+        description: Replay interrupted storage and review the recovered session
+        type: boolean
+        default: false
       profile:
         description: "Qualification duration: short or extended"
         required: false
@@ -46,14 +50,14 @@ jobs:
           echo "PROCTORING_E2E_PANIC_LOG=$RUNNER_TEMP/installed-tauri-panic.log" >> "$GITHUB_ENV"
           echo "PROCTORING_E2E_REPORT=$RUNNER_TEMP/installed-tauri-e2e.json" >> "$GITHUB_ENV"
           echo "PROCTORING_VIRTUAL_MEDIA_DIR=$RUNNER_TEMP/proctoring-virtual-media" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
           key: installed-tauri-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -219,7 +223,7 @@ jobs:
       - name: Tear down installed Linux client services
         if: always() && runner.os == 'Linux' && env.FMP4_E2E_REPO != ''
         run: docker compose -p installed-tauri-e2e -f scripts/fmp4_linux_e2e_compose.yml -f scripts/installed_tauri_linux_compose.yml --profile analysis --profile demo down --volumes --remove-orphans
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         if: runner.os == 'Linux'
         with:
           go-version: '1.25'
@@ -258,7 +262,7 @@ jobs:
           fi
       - name: Retain installed qualification report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: installed-tauri-e2e-${{ matrix.os }}-${{ inputs.profile || 'short' }}-${{ github.run_id }}
           path: |

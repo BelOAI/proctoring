@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
@@ -365,9 +366,9 @@ struct Entitlement {
 struct PersistedAdmissionBinding {
     entitlement_id: String,
     capture_policy_version: i32,
-    recording_deadline: chrono::DateTime<chrono::Utc>,
-    upload_deadline: chrono::DateTime<chrono::Utc>,
-    retention_deadline: chrono::DateTime<chrono::Utc>,
+    recording_deadline: OffsetDateTime,
+    upload_deadline: OffsetDateTime,
+    retention_deadline: OffsetDateTime,
     subject: String,
     host_reference: Option<String>,
     collection_id: Uuid,
@@ -386,9 +387,9 @@ fn admission_binding_matches(
         && persisted.device_policy == entitlement.device_policy
         && persisted.recovery_policy == entitlement.recovery_policy
         && persisted.capture_policy_version == entitlement.capture_policy_version as i32
-        && persisted.recording_deadline.timestamp() == entitlement.recording_deadline
-        && persisted.upload_deadline.timestamp() == entitlement.upload_deadline
-        && persisted.retention_deadline.timestamp() == entitlement.retention_deadline
+        && persisted.recording_deadline.unix_timestamp() == entitlement.recording_deadline
+        && persisted.upload_deadline.unix_timestamp() == entitlement.upload_deadline
+        && persisted.retention_deadline.unix_timestamp() == entitlement.retention_deadline
         && persisted.host_reference == entitlement.host_reference
         && persisted.collection_id == entitlement.collection_id
         && persisted
@@ -517,7 +518,7 @@ impl OidcVerifier {
         let claims = decode::<HostClaims>(token, &decoding, &validation)
             .map_err(|_| unauthorized())?
             .claims;
-        let now = chrono::Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         if claims.iss != self.issuer
             || !claims.aud.has(&self.audience)
             || claims.sub.trim().is_empty()
@@ -775,7 +776,7 @@ async fn admit(
         &headers,
     )?;
     if check {
-        if ent.recording_deadline <= chrono::Utc::now().timestamp() {
+        if ent.recording_deadline <= OffsetDateTime::now_utc().unix_timestamp() {
             return Err(forbidden());
         }
         sqlx::query("SELECT 1")
@@ -826,7 +827,7 @@ async fn admit(
         SELECT inserted.id FROM inserted JOIN outboxed ON outboxed.aggregate_id=inserted.id",
     )
         .bind(session_id).bind(&claims.sub).bind(&ent.id).bind(ent.collection_id).bind(&ent.scopes).bind(ent.capture_policy_version as i32).bind(ent.recording_deadline as f64).bind(ent.upload_deadline as f64).bind(ent.retention_deadline as f64).bind(hex::encode(digest)).bind(body.idempotency_key).bind(&ent.host_reference).bind(&process_risk_policy).bind(&live_media_policy_json).bind(sqlx::types::Json(ent.device_policy)).bind(sqlx::types::Json(ent.recovery_policy)).bind(transfer_hash).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let now = chrono::Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     if inserted.is_some()
         && !(if machine {
             ent.recording_deadline > now
@@ -840,9 +841,9 @@ async fn admit(
         return Err(forbidden());
     }
     if inserted.is_none() {
-        let prior = sqlx::query_as::<_, (Uuid,String,String,i32,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,chrono::DateTime<chrono::Utc>,String,Option<String>,Uuid,Vec<String>,Option<serde_json::Value>,String,serde_json::Value,serde_json::Value,serde_json::Value)>("SELECT id,entitlement_id,credential_hash,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,subject,host_reference,collection_id,scopes,process_risk_policy,status,live_media_policy,device_policy,recovery_policy FROM sessions WHERE subject=$1 AND admission_idempotency_key=$2")
+        let prior = sqlx::query_as::<_, (Uuid,String,String,i32,OffsetDateTime,OffsetDateTime,OffsetDateTime,String,Option<String>,Uuid,Vec<String>,Option<serde_json::Value>,String,serde_json::Value,serde_json::Value,serde_json::Value)>("SELECT id,entitlement_id,credential_hash,capture_policy_version,recording_deadline,upload_deadline,retention_deadline,subject,host_reference,collection_id,scopes,process_risk_policy,status,live_media_policy,device_policy,recovery_policy FROM sessions WHERE subject=$1 AND admission_idempotency_key=$2")
             .bind(&claims.sub).bind(body.idempotency_key).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?.ok_or_else(unavailable)?;
-        let now = chrono::Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let persisted = PersistedAdmissionBinding {
             entitlement_id: prior.1.clone(),
             capture_policy_version: prior.3,
@@ -868,7 +869,7 @@ async fn admit(
             // An idempotency replay only recovers the existing credential;
             // allow that recovery through the upload deadline after recording
             // has ended, but never after the credential's upload window.
-            || prior.5.timestamp() <= now
+            || prior.5.unix_timestamp() <= now
             || prior.12 == "revoked"
         {
             return Err(conflict());
@@ -880,8 +881,8 @@ async fn admit(
             Json(AdmissionResponse {
                 session_id: prior.0,
                 credential,
-                recording_deadline: prior.4.timestamp(),
-                upload_deadline: prior.5.timestamp(),
+                recording_deadline: prior.4.unix_timestamp(),
+                upload_deadline: prior.5.unix_timestamp(),
                 capture_policy_version: prior.3 as u32,
                 process_risk_policy: ent.process_risk_policy.clone(),
             }),
@@ -1004,8 +1005,15 @@ fn recording_grant_valid(ent: &Entitlement, machine: bool) -> bool {
             ent.retention_deadline,
         ]
         .into_iter()
-        .all(|timestamp| chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0).is_some())
+        .all(deadline_in_range)
         && (1..=i32::MAX as u32).contains(&ent.capture_policy_version)
+}
+
+// Preserve the previously accepted upper year even with time's large-dates
+// feature enabled for existing PostgreSQL rows beyond year 9999.
+fn deadline_in_range(seconds: i64) -> bool {
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .is_ok_and(|date| (-4_712..=262_142).contains(&date.year()))
 }
 
 fn live_media_policy_is_valid(policy: Option<&LiveMediaPolicy>) -> bool {
@@ -1172,7 +1180,7 @@ async fn consent_live_media_source(
         .to_owned();
     let prior = sqlx::query_as::<
         _,
-        (chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>),
+        (OffsetDateTime, Option<OffsetDateTime>),
     >("SELECT accepted_at,revoked_at FROM live_media_consents WHERE session_id=$1 AND source=$2 AND policy_version=$3 FOR UPDATE")
     .bind(session_id)
     .bind(&source)
@@ -1183,7 +1191,7 @@ async fn consent_live_media_source(
     let accepted_at = match prior {
         Some((accepted_at, None)) => accepted_at,
         Some((_, Some(_))) => {
-            let accepted_at = chrono::Utc::now();
+            let accepted_at = OffsetDateTime::now_utc();
             sqlx::query("UPDATE live_media_consents SET accepted_at=$4,revoked_at=NULL WHERE session_id=$1 AND source=$2 AND policy_version=$3")
                 .bind(session_id)
                 .bind(&source)
@@ -1202,7 +1210,7 @@ async fn consent_live_media_source(
             accepted_at
         }
         None => {
-            let accepted_at = chrono::Utc::now();
+            let accepted_at = OffsetDateTime::now_utc();
             sqlx::query("INSERT INTO live_media_consents(session_id,source,policy_version,accepted_at) VALUES($1,$2,$3,$4)")
                 .bind(session_id)
                 .bind(&source)
@@ -1226,7 +1234,7 @@ async fn consent_live_media_source(
         session_id,
         source: body.source,
         policy_version: body.policy_version,
-        accepted_at_ms: accepted_at.timestamp_millis(),
+        accepted_at_ms: accepted_at.unix_timestamp() * 1_000 + i64::from(accepted_at.millisecond()),
     }))
 }
 
@@ -1380,14 +1388,14 @@ const PLAYBACK_URL_TTL_SECS: u64 = 300;
 /// Reserve one full second for signing and clock skew; flooring the remaining
 /// duration avoids rounding a URL beyond the authoritative deadline.
 pub(crate) fn safe_upload_url_lifetime(
-    deadline: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
+    deadline: OffsetDateTime,
+    now: OffsetDateTime,
     max_ttl_secs: u64,
 ) -> Option<(u64, i64)> {
-    let whole_seconds = deadline.signed_duration_since(now).num_seconds();
+    let whole_seconds = (deadline - now).whole_seconds();
     let ttl = whole_seconds.saturating_sub(1).max(0) as u64;
     let ttl = ttl.min(max_ttl_secs).min(i64::MAX as u64);
-    (ttl > 0).then(|| (ttl, now.timestamp().saturating_add(ttl as i64)))
+    (ttl > 0).then(|| (ttl, now.unix_timestamp().saturating_add(ttl as i64)))
 }
 
 async fn register_evidence(
@@ -1403,7 +1411,7 @@ async fn register_evidence(
         tracing::error!(error = %error, "evidence registration database operation failed");
         unavailable()
     })?;
-    let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>, String)>(
+    let session = sqlx::query_as::<_, (String, OffsetDateTime, String)>(
         "SELECT status,upload_deadline,storage_status FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
@@ -1417,7 +1425,7 @@ async fn register_evidence(
     if !matches!(
         session.0.as_str(),
         "admitted" | "recording" | "uploading" | "completed"
-    ) || session.1 <= chrono::Utc::now()
+    ) || session.1 <= OffsetDateTime::now_utc()
         || session.2 == "complete"
     {
         return Err(forbidden());
@@ -1457,7 +1465,7 @@ async fn register_evidence(
         _,
         (
             String,
-            Option<chrono::DateTime<chrono::Utc>>,
+            Option<OffsetDateTime>,
             Option<String>,
             String,
         ),
@@ -1566,7 +1574,7 @@ async fn register_evidence(
     let sha = hex::decode(&body.sha256).map_err(|_| invalid_request())?;
     let sha_b64 = STANDARD.encode(sha);
     let (ttl, expiry) =
-        safe_upload_url_lifetime(session.1, chrono::Utc::now(), UPLOAD_URL_TTL_SECS)
+        safe_upload_url_lifetime(session.1, OffsetDateTime::now_utc(), UPLOAD_URL_TTL_SECS)
             .ok_or_else(forbidden)?;
     let signed = state
         .storage
@@ -1622,7 +1630,7 @@ async fn complete_evidence(
     }
     // Read the immutable upload expectations without holding a database
     // transaction while waiting for the object store.
-    let row = sqlx::query_as::<_, (String,String,String,i64,Option<String>,Option<chrono::DateTime<chrono::Utc>>,String)>("SELECT object_key,sha256,content_md5,size_bytes,storage_etag,verified_at,state FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+    let row = sqlx::query_as::<_, (String,String,String,i64,Option<String>,Option<OffsetDateTime>,String)>("SELECT object_key,sha256,content_md5,size_bytes,storage_etag,verified_at,state FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
         .bind(session_id).bind(object_id).fetch_optional(&state.db).await.map_err(|_| unavailable())?.ok_or_else(not_found)?;
     if row.1 != body.sha256 {
         return Err(conflict());
@@ -1649,7 +1657,7 @@ async fn complete_evidence(
             size_bytes: row.3 as u64,
             integrity_verification,
             sha256: row.1,
-            verified_at: Some(verified_at.timestamp()),
+            verified_at: Some(verified_at.unix_timestamp()),
             media_validation_status: "pending".into(),
             review_status: "pending".into(),
         }));
@@ -1698,7 +1706,7 @@ async fn complete_evidence(
     // Reacquire the row lock after provider verification and fence against
     // retries or a multipart upload replacing the direct-upload object key.
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let current: (String, String, Option<chrono::DateTime<chrono::Utc>>, Option<String>) = sqlx::query_as(
+    let current: (String, String, Option<OffsetDateTime>, Option<String>) = sqlx::query_as(
         "SELECT state,object_key,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2 FOR UPDATE",
     )
     .bind(session_id)
@@ -1729,7 +1737,7 @@ async fn complete_evidence(
             size_bytes: row.3 as u64,
             integrity_verification,
             sha256: row.1,
-            verified_at: current.2.map(|at| at.timestamp()),
+            verified_at: current.2.map(|at| at.unix_timestamp()),
             media_validation_status: "pending".into(),
             review_status: "pending".into(),
         }));
@@ -1748,7 +1756,7 @@ async fn complete_evidence(
     if multipart_in_progress {
         return Err(conflict());
     }
-    let session = sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>)>(
+    let session = sqlx::query_as::<_, (String, OffsetDateTime)>(
         "SELECT status,upload_deadline FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
@@ -1756,10 +1764,10 @@ async fn complete_evidence(
     .await
     .map_err(|_| unavailable())?
     .ok_or_else(unauthorized)?;
-    if session.0 == "revoked" || session.1 <= chrono::Utc::now() {
+    if session.0 == "revoked" || session.1 <= OffsetDateTime::now_utc() {
         return Err(forbidden());
     }
-    let updated: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' AND object_key=$5 RETURNING verified_at")
+    let updated: Option<OffsetDateTime> = sqlx::query_scalar("UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' AND object_key=$5 RETURNING verified_at")
         .bind(session_id).bind(object_id).bind(actual_size).bind(&etag).bind(&row.0).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
     if let Some(at) = updated {
         let revision: i64 = sqlx::query_scalar("UPDATE sessions SET revision=revision+1,status=CASE WHEN status='admitted' OR status='recording' THEN 'uploading' ELSE status END,updated_at=now() WHERE id=$1 RETURNING revision")
@@ -1775,13 +1783,13 @@ async fn complete_evidence(
                 row.1.clone(),
             ),
             sha256: row.1,
-            verified_at: Some(at.timestamp()),
+            verified_at: Some(at.unix_timestamp()),
             media_validation_status: "pending".into(),
             review_status: "pending".into(),
         }));
     }
     tx.rollback().await.map_err(|_| unavailable())?;
-    let (verified, storage_etag): (chrono::DateTime<chrono::Utc>, Option<String>) = sqlx::query_as("SELECT verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2 AND state='verified'").bind(session_id).bind(object_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
+    let (verified, storage_etag): (OffsetDateTime, Option<String>) = sqlx::query_as("SELECT verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2 AND state='verified'").bind(session_id).bind(object_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
     let multipart = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
     )
@@ -1803,7 +1811,7 @@ async fn complete_evidence(
         size_bytes: row.3 as u64,
         integrity_verification,
         sha256: row.1,
-        verified_at: Some(verified.timestamp()),
+        verified_at: Some(verified.unix_timestamp()),
         media_validation_status: "pending".into(),
         review_status: "pending".into(),
     }))
@@ -2021,7 +2029,7 @@ async fn complete_manifest(
             storage_status: "complete".into(),
             media_validation_status: validation_status,
             review_status: session.5,
-            completed_at: chrono::Utc::now().timestamp(),
+            completed_at: OffsetDateTime::now_utc().unix_timestamp(),
         }),
     ))
 }
@@ -2492,7 +2500,7 @@ async fn authorized_review_session(
     if !review_session_status_allowed(&session.1) {
         return Err(conflict());
     }
-    if session.4 <= chrono::Utc::now().timestamp() {
+    if session.4 <= OffsetDateTime::now_utc().unix_timestamp() {
         return Err(forbidden());
     }
     Ok((
@@ -2611,7 +2619,7 @@ async fn media_page(
     } else {
         None
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let mut items = Vec::with_capacity(rows.len());
     let mut init = std::collections::HashMap::new();
     for (
@@ -3391,7 +3399,7 @@ async fn serve_change_notifications(
     loop {
         tokio::select! {
             _ = poll.tick() => {
-                if chrono::Utc::now().timestamp() >= token_expiry { break; }
+                if OffsetDateTime::now_utc().unix_timestamp() >= token_expiry { break; }
                 match fetch_changes(&state.db, collection_id, after, limit).await {
                     Ok(page) if !page.items.is_empty() => {
                         after = page.next_cursor;
@@ -4237,20 +4245,33 @@ mod playback_tests {
     }
 
     #[test]
-    fn upload_url_expiry_stays_before_parent_deadline() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00.900Z")
+    fn deadline_validation_preserves_extended_postgres_years_and_rejects_overflow() {
+        let last = time::Date::from_calendar_date(262_142, time::Month::December, 31)
             .unwrap()
-            .with_timezone(&chrono::Utc);
-        let nearly_expired = now + chrono::Duration::milliseconds(1_900);
+            .with_hms(23, 59, 59)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        assert!(deadline_in_range(last));
+        assert!(!deadline_in_range(last + 1));
+        assert!(!deadline_in_range(i64::MAX));
+        assert!(!deadline_in_range(i64::MIN));
+    }
+
+    #[test]
+    fn upload_url_expiry_stays_before_parent_deadline() {
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap()
+            + time::SignedDuration::milliseconds(900);
+        let nearly_expired = now + time::SignedDuration::milliseconds(1_900);
         assert_eq!(safe_upload_url_lifetime(nearly_expired, now, 900), None);
 
-        let short_grant = now + chrono::Duration::milliseconds(2_900);
+        let short_grant = now + time::SignedDuration::milliseconds(2_900);
         let (ttl, expiry) = safe_upload_url_lifetime(short_grant, now, 900).unwrap();
         assert_eq!(ttl, 1);
-        assert_eq!(expiry, now.timestamp() + 1);
-        assert!(expiry < short_grant.timestamp());
+        assert_eq!(expiry, now.unix_timestamp() + 1);
+        assert!(expiry < short_grant.unix_timestamp());
 
-        let long_grant = now + chrono::Duration::hours(2);
+        let long_grant = now + time::SignedDuration::hours(2);
         assert_eq!(
             safe_upload_url_lifetime(long_grant, now, 900).unwrap().0,
             900
@@ -4519,7 +4540,7 @@ mod playback_tests {
             axum::serve(listener, app).await.unwrap();
         });
         let verifier = test_oidc_verifier(format!("http://{address}/jwks"));
-        let now = chrono::Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
 
         let valid = sign_test_claims(&signed_claims(
             "https://issuer.example",
@@ -5162,11 +5183,11 @@ mod playback_tests {
         let mut persisted = PersistedAdmissionBinding {
             entitlement_id: entitlement.id.clone(),
             capture_policy_version: entitlement.capture_policy_version as i32,
-            recording_deadline: chrono::DateTime::from_timestamp(entitlement.recording_deadline, 0)
+            recording_deadline: OffsetDateTime::from_unix_timestamp(entitlement.recording_deadline)
                 .unwrap(),
-            upload_deadline: chrono::DateTime::from_timestamp(entitlement.upload_deadline, 0)
+            upload_deadline: OffsetDateTime::from_unix_timestamp(entitlement.upload_deadline)
                 .unwrap(),
-            retention_deadline: chrono::DateTime::from_timestamp(entitlement.retention_deadline, 0)
+            retention_deadline: OffsetDateTime::from_unix_timestamp(entitlement.retention_deadline)
                 .unwrap(),
             subject: "participant-subject".into(),
             host_reference: entitlement.host_reference.clone(),

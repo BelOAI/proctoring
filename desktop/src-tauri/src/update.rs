@@ -66,6 +66,75 @@ pub(crate) async fn install_signed_update(
 mod tests {
     use super::*;
 
+    // The hosted fixture supplies a generated staging policy and signatures.
+    // Exercise the same verifier used by Update::download without installing
+    // anything or connecting to an updater endpoint.
+    #[cfg(feature = "ci-updater-qualification")]
+    #[test]
+    fn signed_update_accepts_only_the_trusted_payload_and_version() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde_json::{json, Value};
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauri_plugin_updater::{Error, UpdaterExt};
+
+        let root = std::path::PathBuf::from(std::env::var_os("UPDATER_FIXTURES").unwrap());
+        let read = |name: &str| std::fs::read(root.join(name)).unwrap();
+        let config: Value =
+            serde_json::from_slice(&read("src-tauri/tauri.updater.generated.json")).unwrap();
+        let policy = &config["plugins"]["updater"];
+        assert_eq!(policy["requireSignedVersion"], true);
+        assert_eq!(policy["allowDowngrades"], false);
+        assert_eq!(policy["pubkey"], STANDARD.encode(read("trusted.pub")));
+
+        let mut context = mock_context(noop_assets());
+        context.package_info_mut().version = "1.0.0".parse().unwrap();
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), policy.clone());
+        let app = mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let updater = app
+            .updater_builder()
+            .configure_client(|_| panic!("offline updater fixture attempted a network request"))
+            .build()
+            .unwrap();
+        let restore = |version: &str, signature: &str| {
+            updater
+                .restore_update(json!({
+                    "version": version,
+                    "url": "https://updates.invalid/fixture",
+                    "signature": STANDARD.encode(read(signature)),
+                }))
+                .unwrap()
+        };
+        let payload = read("payload");
+        let valid = restore("2.0.0", "valid.sig").unwrap();
+        valid.verify(&payload).unwrap();
+        let mut tampered = payload.clone();
+        tampered[0] ^= 1;
+        assert!(matches!(valid.verify(&tampered), Err(Error::Minisign(_))));
+        assert!(matches!(
+            restore("2.0.0", "foreign.sig").unwrap().verify(&payload),
+            Err(Error::Minisign(_))
+        ));
+        assert!(matches!(
+            restore("2.0.0", "unversioned.sig")
+                .unwrap()
+                .verify(&payload),
+            Err(Error::MissingSignedVersion)
+        ));
+        assert!(matches!(
+            restore("3.0.0", "valid.sig").unwrap().verify(&payload),
+            Err(Error::SignedVersionMismatch { .. })
+        ));
+        assert!(restore("1.0.0", "valid.sig").is_none());
+        assert!(restore("0.9.0", "valid.sig").is_none());
+    }
+
     #[test]
     fn update_checks_capture_under_the_start_lock_and_releases_it_on_failure() {
         let transition = Arc::new(Mutex::new(()));

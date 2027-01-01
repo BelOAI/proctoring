@@ -53,14 +53,14 @@ jobs:
             bundle: dmg
             suffix: macos-dmg-arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
           cache-on-failure: true
           key: desktop-installer-${{ matrix.runner }}-${{ matrix.format }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -398,7 +398,7 @@ jobs:
               --config desktop/src-tauri/installation/beta.json --out "$RUNNER_TEMP/beta"
             python3 scripts/verify_repacked.py "${{ matrix.suffix }}" "$RUNNER_TEMP"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: repack-${{ inputs.identity }}-${{ matrix.suffix }}
           path: ${{ runner.temp }}/repack
@@ -406,7 +406,7 @@ jobs:
           retention-days: 5
       - name: Upload Windows portable candidate
         if: matrix.format == 'nsis'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: desktop-${{ inputs.identity }}-windows-portable-x64
           path: ${{ runner.temp }}/windows-portable
@@ -420,7 +420,7 @@ jobs:
           cargo build --locked --release -p proctoring-client-core --bin proctoring-transferd --target-dir "$RUNNER_TEMP/transfer-target"
           python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$GITHUB_SHA" --build "$RUNNER_TEMP/transfer-target/release/proctoring-transferd"
           bash scripts/ci-systemd-transfer.sh "$RUNNER_TEMP"/service/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: matrix.suffix == 'linux-deb-ubuntu-22.04'
         with:
           name: managed-transfer-${{ inputs.identity }}-linux-x64
@@ -429,7 +429,7 @@ jobs:
           retention-days: 14
           overwrite: true
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: desktop-${{ inputs.identity }}-${{ matrix.suffix }}
           path: ${{ runner.temp }}/proctoring-installer
@@ -437,7 +437,7 @@ jobs:
           retention-days: ${{ inputs.identity == 'test' && github.ref == 'refs/heads/main' && 30 || 5 }}
       - name: Upload portable workstation client
         if: inputs.identity == 'release' && runner.os == 'Linux' && matrix.format == 'appimage'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: workstation-client-linux
           path: |
@@ -447,7 +447,7 @@ jobs:
           retention-days: 5
       - name: Retain installer smoke diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: desktop-${{ inputs.identity }}-failure-${{ matrix.suffix }}
           path: |
@@ -461,11 +461,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: repack-${{ inputs.identity }}-windows-nsis-x64
           path: inputs

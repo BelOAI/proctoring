@@ -13,7 +13,7 @@ identity provider, and [install the desktop app](../record/install-desktop.md).
 ## Prerequisites
 
 Use a disposable Linux workstation with Docker, KinD, kubectl, Google Chrome,
-FFmpeg, Python 3, Node.js 22, and the [desktop native build
+FFmpeg, Python 3, Node.js 22.23.4 or a later 22.x release, and the [desktop native build
 prerequisites](../record/build-desktop.md#configure-the-build). You need permission
 to create a KinD cluster and bind the local loopback ports used by the bench.
 The bench uses the explicit context name `kind-proctoring-bench`. Make sure it

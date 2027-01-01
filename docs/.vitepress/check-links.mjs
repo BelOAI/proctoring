@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { load } from 'cheerio'
+import { parse } from 'parse5'
 
 const dist = fileURLToPath(new URL('./dist/', import.meta.url))
 const site = new URL('https://beloai.github.io/proctoring/')
@@ -12,15 +12,27 @@ const ids = new Map()
 const failures = new Set()
 
 function loadPage(file) {
-  const page = load(readFileSync(file, 'utf8'))
-  ids.set(file, new Set(page('[id]').map((_, node) => node.attribs.id).get()))
-  return page
+  const anchors = new Set()
+  const links = []
+  const visit = node => {
+    const attrs = new Map(node.attrs?.map(({ name, value }) => [name, value]))
+    if (attrs.has('id')) anchors.add(attrs.get('id'))
+    if (node.tagName === 'a' || (node.tagName === 'link' &&
+        /(?:^|\s)(?:stylesheet|icon)(?:\s|$)/i.test(attrs.get('rel')))) {
+      if (attrs.has('href')) links.push(attrs.get('href'))
+    } else if (['img', 'script'].includes(node.tagName) && attrs.has('src')) {
+      links.push(attrs.get('src'))
+    }
+    node.childNodes?.forEach(visit)
+    if (node.content) visit(node.content)
+  }
+  visit(parse(readFileSync(file, 'utf8')))
+  ids.set(file, anchors)
+  return links
 }
 
 for (const file of pages) {
-  const page = loadPage(join(dist, file))
-  for (const node of page('a[href], img[src], script[src], link[rel="stylesheet"][href], link[rel="icon"][href]').get()) {
-    const raw = node.attribs.href ?? node.attribs.src
+  for (const raw of loadPage(join(dist, file))) {
     const location = new URL(raw, new URL(file, site))
     if (location.origin !== site.origin) continue
     if (!location.pathname.startsWith(site.pathname)) {

@@ -1,0 +1,180 @@
+"""Timed synthetic fMP4 stream through an isolated Compose API and S3Mock."""
+
+import concurrent.futures
+import json
+import math
+import os
+import subprocess
+import tempfile
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+from fmp4_linux_e2e import (
+    expect, get_session_snapshot, participant_deadlines, qualification,
+    request, synthetic, validate_compose_storage_url,
+)
+
+API = "http://127.0.0.1:8080"
+SOURCES = {"camera:0": "video/mp4", "microphone:0": "audio/mp4"}
+WINDOWS = 10
+SECONDS = 30
+REPORTS = Path("/reports")
+
+
+def token(entitlement):
+    keys = Path("/keys")
+    kid = json.loads((keys / "synthetic-jwks.json").read_text())["keys"][0]["kid"]
+    return synthetic.jwt_for_session(
+        keys / "synthetic-oidc-private.pem", kid, "http://oidc:8765", "proctoring-synthetic",
+        entitlement["host_reference"] or "synthetic:reviewer", entitlement, int(time.time()) + 3600,
+    )
+
+
+def call(url, credential, payload=None):
+    status, body, _ = request(url, "GET" if payload is None else "POST", credential, payload)
+    return expect(status, (200, 201), body, "progressive upload")
+
+
+def admit(run_id):
+    entitlement = {
+        "id": f"progressive-{run_id}", "kind": "participant", "host_reference": f"synthetic:{run_id}",
+        "collection_id": str(uuid.uuid4()), "session_id": None, "capture_policy_version": 1,
+        "scopes": ["session:create", "session:write", "evidence:write"], **participant_deadlines(int(time.time())),
+    }
+    session = call(f"{API}/v1/sessions/admit", token(entitlement),
+                   {"entitlement_id": entitlement["id"], "idempotency_key": run_id})
+    reviewer = token(dict(entitlement, id=f"review-{run_id}", kind="reviewer",
+                          host_reference=None, session_id=session["session_id"], scopes=["review:read"]))
+    return session["session_id"], session["credential"], reviewer
+
+
+def capture(directory, index):
+    # Pace the encoder from a synthetic clock. Each file is independently decodable.
+    video = directory / f"camera-{index}.mp4"
+    audio = directory / f"microphone-{index}.mp4"
+    flags = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i",
+        f"testsrc2=size=320x180:rate=8:duration={SECONDS}",
+        "-re", "-f", "lavfi", "-i", f"sine=frequency={440 + index}:sample_rate=48000:duration={SECONDS}",
+        "-map", "0:v", "-c:v", "libx264", "-profile:v", "baseline", "-bf", "0",
+        "-g", "240", "-threads", "1", *flags, str(video),
+        "-map", "1:a", "-c:a", "aac", "-b:a", "64k", *flags, str(audio),
+    ], timeout=SECONDS + 20, check=True)
+    return {"camera:0": video, "microphone:0": audio}
+
+
+def publish(base, credential, source, path, index, finalized, stamp):
+    fixture = synthetic.read_media_fixture(path, SOURCES[source])
+    start = 1 + index * SECONDS * 1000
+    registration = {
+        "object_id": str(uuid.uuid4()), "source_id": source, "segment_index": index,
+        "started_at_ms": start, "ended_at_ms": start + SECONDS * 1000,
+        "media_profile": "fmp4-v1", "size_bytes": fixture["size"], "content_type": SOURCES[source],
+        "sha256": fixture["sha256"], "content_md5": fixture["content_md5"],
+    }
+    started = stamp()
+    upload = call(base + "/evidence", credential, registration)
+    acknowledged = stamp()
+    if upload["object_id"] != registration["object_id"] or upload["state"] != "uploading":
+        raise RuntimeError("unexpected upload registration")
+    validate_compose_storage_url(upload["upload_url"])
+    put = urllib.request.Request(upload["upload_url"], data=fixture["bytes"],
+                                           headers=upload["required_headers"], method="PUT")
+    with synthetic.HTTP_OPENER.open(put, timeout=30) as response:
+        if response.status not in (200, 201, 204):
+            raise RuntimeError("storage upload failed")
+    uploaded = stamp()
+    receipt = call(base + "/evidence/" + registration["object_id"] + "/complete",
+                   credential, {"sha256": fixture["sha256"]})
+    confirmed = stamp()
+    return dict(registration, finalized_at_ms=finalized, transfer_started_at_ms=started,
+                acknowledged_at_ms=acknowledged, uploaded_at_ms=uploaded,
+                receipt={**{k: receipt[k] for k in ("object_id", "state", "size_bytes", "sha256")},
+                         "confirmed_at_ms": confirmed})
+
+
+def finish(base, session_id, credential, reviewer, windows):
+    coverage = [dict(source_id=w["source_id"], started_at_ms=w["started_at_ms"],
+                     ended_at_ms=w["ended_at_ms"], state="captured") for w in windows]
+    submission = {"manifest_id": str(uuid.uuid4()), "expected_object_ids": [w["object_id"] for w in windows],
+                  "final_event_sequence": 0, "coverage": coverage}
+    receipt = call(base + "/manifest/complete", credential, submission)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        session = get_session_snapshot(API, session_id, credential)
+        if session["media_validation_status"] == "complete":
+            break
+        if session["media_validation_status"] == "failed":
+            raise RuntimeError("progressive media validation failed")
+        time.sleep(1)
+    playback = call(base + "/playback?limit=100", reviewer)
+    items = {item["object_id"]: item for item in playback["items"]}
+    if playback.get("next_object_id") or set(items) != set(submission["expected_object_ids"]):
+        raise RuntimeError("playback object set and capture differ")
+    for window in windows:
+        item = items[window["object_id"]]
+        if item["sha256"] != window["sha256"] or item["source_id"] != window["source_id"]:
+            raise RuntimeError("playback digest or source differs from capture")
+        window["media_validation_status"] = item["media_validation_status"]
+    return {**submission, "receipt": receipt, "manifest_sha256": qualification.manifest_digest(submission),
+            "session_media_validation_status": session["media_validation_status"]}
+
+
+def main():
+    run_id = str(uuid.uuid4())
+    session_id, credential, reviewer = admit(run_id)
+    base = f"{API}/v1/sessions/{session_id}"
+    pending = []
+    initial = get_session_snapshot(API, session_id, credential)
+    empty = not pending and initial["revision"] == 1 and initial["status"] == "admitted"
+    with tempfile.TemporaryDirectory() as root, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        epoch = time.time_ns() // 1_000_000
+        start = time.monotonic_ns()
+
+        def stamp():
+            return epoch + (time.monotonic_ns() - start) // 1_000_000
+
+        for index in range(WINDOWS):
+            files = capture(Path(root), index)
+            # FFmpeg can return one frame early. Publish only closed windows.
+            deadline = epoch + 1 + (index + 1) * SECONDS * 1000
+            while stamp() < deadline:
+                time.sleep(max(0, deadline - stamp()) / 1000)
+            finalized = stamp()
+            for source, path in files.items():
+                pending.append(pool.submit(publish, base, credential, source, path, index, finalized, stamp))
+            for task in pending:
+                if task.done():
+                    task.result()
+            print(f"Finalized window {index + 1}/{WINDOWS}", flush=True)
+        stop = stamp()
+        windows = [task.result() for task in pending]
+    manifest = finish(base, session_id, credential, reviewer, windows)
+    # Serial registration-through-receipt time understates PUT capacity. Use
+    # encoded media duration, excluding encoder overhead, for the required rate.
+    bits = 8 * sum(w["size_bytes"] for w in windows)
+    active_ms = sum(max(1, w["receipt"]["confirmed_at_ms"] - w["transfer_started_at_ms"]) for w in windows)
+    run = {
+        "schema_version": 1, "run_id": run_id, "artifact_version": os.environ["GITHUB_SHA"],
+        "environment": "Real-time FFmpeg synthetic sources, disposable API, PostgreSQL and S3Mock",
+        "capture_started_at_ms": epoch, "capture_stopped_at_ms": stop, "queue_initially_empty": empty,
+        "aggregate_media_bits_per_sec": math.ceil(bits / (SECONDS * WINDOWS)),
+        "available_upload_bits_per_sec": bits * 1000 // active_ms,
+        "sources": [{"source_id": s, "windows": [w for w in windows if w["source_id"] == s]} for s in SOURCES],
+        "manifest": manifest,
+    }
+    (REPORTS / "progressive-run.json").write_text(json.dumps(run, indent=2))
+    report = qualification.qualify(run)
+    report["limitations"].append("Synthetic encoder and serial test uploader on a local container network. "
+                                  "Physical capture, desktop performance and provider capacity remain unverified.")
+    (REPORTS / "progressive-report.json").write_text(json.dumps(report, indent=2))
+    if report["result"] != "pass" or report["object_count"] != WINDOWS * len(SOURCES):
+        raise RuntimeError(f"progressive reconciliation failed: {report['failures']}")
+    print(f"PASS {len(windows)} verified windows in {stop - epoch} ms")
+
+
+if __name__ == "__main__":
+    main()

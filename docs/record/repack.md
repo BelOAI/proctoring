@@ -4,7 +4,7 @@ Starting with 0.1.7 the ordinary client ships without a trusted server. The orga
 
 ## Obtain the exact release
 
-Use the release desktop toolkit archive or a trusted checkout of the release tag. Python 3.11+, Node 22, npm, Cargo on PATH for metadata and the native Tauri packaging dependencies are needed. The tool calls only the installed Tauri CLI's bundle command. It loads icons, package metadata, platform settings and the JSON schema from that checkout. No Rust, frontend or capture build runs. The input is the executable in the matching repack archive, not a modified installer. Keep the original installation packages for auditing.
+Use the release desktop toolkit archive or a trusted checkout of the release tag. Python 3.11+, Node.js 22.23.4 or a later 22.x release, npm, Cargo on PATH for metadata and the native Tauri packaging dependencies are needed. The tool calls only the installed Tauri CLI's bundle command. It loads icons, package metadata, platform settings and the JSON schema from that checkout. No Rust, frontend or capture build runs. The input is the executable in the matching repack archive, not a modified installer. Keep the original installation packages for auditing.
 
 Run from a clean directory with no local configuration overrides. On Windows use Git Bash with native Windows Python, Node, Cargo and the WebView2 runtime. Install Xcode command line tools on macOS. On Linux use x64 Ubuntu matching the target, with WebKitGTK 4.1, GTK 3, librsvg, patchelf, file, curl, rpm, libfuse2 and the runtime libraries used by the client. AppImage packaging also downloads the pinned Tauri runtime. Use Ubuntu 22.04 for AppImage and RPM.
 

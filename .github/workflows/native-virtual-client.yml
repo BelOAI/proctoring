@@ -1,0 +1,114 @@
+name: Native virtual-source clients
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-virtual-client:
+    name: Five-minute virtual capture (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-2025
+            binary: proctoring-virtual-capture.exe
+          - platform: macOS ARM64
+            runner: macos-15
+            binary: proctoring-virtual-capture
+    env:
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "60"
+      # Strip symbols but preserve the debug assertions required by the CI-only client.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: virtual-client-${{ runner.os }}-${{ runner.arch }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build the desktop frontend
+        working-directory: desktop
+        shell: bash
+        run: npm ci && npm run build
+      - name: Build the native Rust client before timing capture
+        run: >-
+          cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+          --features ci-virtual-capture --bin proctoring-virtual-capture
+      - name: Encode and decode seven synthetic sources with the Swift recorder
+        if: runner.os == 'macOS'
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/virtual-media
+          PROCTORING_VIRTUAL_DURATION_SECONDS: "300"
+          PROCTORING_VIRTUAL_SEGMENT_SECONDS: "30"
+          PROCTORING_FMP4_AUDIO_INPUT: ${{ github.workspace }}/crates/contracts/tests/fixtures/fmp4-audio-source.wav
+        run: |
+          set -euo pipefail
+          swift test -c release --package-path desktop/native/macos \
+            --scratch-path "$RUNNER_TEMP/swift-tests" \
+            --filter SegmentRecorderTests/testCIVirtualCaptureFixtureWritesStableFMP4Manifest \
+            2>&1 | tee "$RUNNER_TEMP/swift-virtual-fixture.log"
+          # A skipped XCTest or an empty filter must block qualification.
+          test -s "$PROCTORING_VIRTUAL_MEDIA_DIR/manifest.json"
+          test -s "$PROCTORING_VIRTUAL_MEDIA_DIR/display-synthetic-3-9.mp4"
+      - name: Verify capture, journal, receipts, playback and injected failures
+        timeout-minutes: 12
+        env:
+          PROCTORING_VIRTUAL_MEDIA_DIR: ${{ runner.temp }}/virtual-media
+          PROCTORING_VIRTUAL_SOURCE_CLIENT_COMMAND: desktop/src-tauri/target/debug/${{ matrix.binary }}
+        run: >-
+          python scripts/tests/virtual_source_qualification.py
+          --profile nightly --source-sha "${{ github.sha }}"
+          --report-dir "${{ runner.temp }}/virtual-source-qualification"
+      - name: Check all ten windows per source and summarize receipts
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          report = json.loads((root / "virtual-source-qualification/virtual-source-qualification.json").read_text())
+          sources = {source["source_id"] for source in report["source_records"]}
+          expected = {(source, index) for source in sources for index in range(10)}
+          observed = [(segment["source_id"], segment["segment_index"]) for segment in report["segments"]]
+          if len(observed) != 70 or set(observed) != expected:
+              raise SystemExit("Expected one confirmed segment per source for each 30-second window")
+          latest_first = max(report["first_storage_confirmation_seconds_by_source"].values())
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print("### Five-minute synthetic capture with the local API fixture", file=summary)
+              print(f'- {len(report["receipts"])} receipts across {len(sources)} virtual sources', file=summary)
+              print(f'- {report["confirmed_before_stop"]} confirmed before capture stopped', file=summary)
+              print(f'- First receipt for every source within {latest_first:.2f} seconds', file=summary)
+              print(f'- {len(report["failure_scenarios"])} injected failure scenarios exercised', file=summary)
+          PY
+      - name: Retain qualification reports and Swift fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-virtual-client-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/virtual-source-qualification/*.json
+            ${{ runner.temp }}/virtual-source-qualification/*.xml
+            ${{ runner.temp }}/swift-virtual-fixture.log
+            ${{ runner.temp }}/virtual-media/manifest.json
+          if-no-files-found: error
+          retention-days: 30

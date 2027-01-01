@@ -10,10 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  native-virtual-client:
+    uses: ./.github/workflows/native-virtual-client.yml
+  desktop-smoke:
+    uses: ./.github/workflows/desktop-smoke.yml
   installed-tauri-e2e:
     uses: ./.github/workflows/installed-tauri-e2e.yml
     with:
       profile: extended
+      demo: true
 
   live-view-e2e:
     uses: ./.github/workflows/live-view-linux-e2e.yml
@@ -29,12 +34,12 @@ jobs:
           - target: Linux x64
             runner: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -131,7 +136,7 @@ jobs:
           --report-dir "$RUNNER_TEMP/virtual-source-qualification"
       - name: Upload failed Swift virtual-capture fixture outputs
         if: failure() && matrix.target == 'macOS ARM'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: virtual-source-swift-nightly-${{ github.run_id }}
           path: |
@@ -141,7 +146,7 @@ jobs:
           retention-days: 30
       - name: Retain virtual-source JSON and JUnit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: virtual-source-nightly-${{ matrix.runner }}-${{ github.run_id }}
           path: |
@@ -161,8 +166,8 @@ jobs:
       FMP4_E2E_METRICS_ENABLED: "true"
       FMP4_E2E_API_PORT: "18080"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build disposable server image
@@ -238,7 +243,7 @@ jobs:
           cp target/qualification/live-archive-bench/run-*/result.json "$FMP4_E2E_REPORT_DIR/live-smoke.json"
       - name: Retain nightly companion reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-companion-${{ github.run_id }}
           path: |

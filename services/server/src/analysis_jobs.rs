@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const LEASE_SECONDS: i64 = 120;
@@ -239,7 +240,7 @@ async fn claim(
     .await
     .map_err(|_| unavailable())?;
     let (task_credential, _) = issue_task_credential(&state, &mut tx, job_id).await?;
-    let lease_expires_at = chrono::Utc::now().timestamp() + LEASE_SECONDS;
+    let lease_expires_at = OffsetDateTime::now_utc().unix_timestamp() + LEASE_SECONDS;
     tx.commit().await.map_err(|_| unavailable())?;
     tracing::info!(%job_id, %session_id, attempt_count, "analysis job claimed");
     Ok(Json(ClaimResponse {
@@ -519,7 +520,7 @@ mod tests {
             String,
             Option<String>,
             Option<Uuid>,
-            Option<chrono::DateTime<chrono::Utc>>,
+            Option<OffsetDateTime>,
         ) = sqlx::query_as(
             "SELECT state,last_error_code,worker_id,lease_expires_at
              FROM analysis_jobs WHERE id=$1",

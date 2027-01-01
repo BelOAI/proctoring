@@ -6,13 +6,13 @@
 //! module checks the immutable database binding and session state again. The
 //! module intentionally does not call BeloAI.
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use proctoring_contracts::LiveMediaPolicy;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
+use time::{OffsetDateTime, SignedDuration};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -98,8 +98,8 @@ struct SessionBinding {
     subject: String,
     collection_id: Uuid,
     status: String,
-    recording_deadline: DateTime<Utc>,
-    retention_deadline: DateTime<Utc>,
+    recording_deadline: OffsetDateTime,
+    retention_deadline: OffsetDateTime,
 }
 
 #[derive(Clone, Debug)]
@@ -108,8 +108,8 @@ struct StoredLease {
     session_id: Uuid,
     role: String,
     participant_identity: String,
-    expires_at: DateTime<Utc>,
-    revoked_at: Option<DateTime<Utc>>,
+    expires_at: OffsetDateTime,
+    revoked_at: Option<OffsetDateTime>,
 }
 
 #[derive(Serialize)]
@@ -186,7 +186,7 @@ impl LiveViewService {
                 .authorized_session_id
                 .is_some_and(|id| id != session_id)
             || authorization.subject.trim().is_empty()
-            || authorization.token_expires_at <= Utc::now().timestamp()
+            || authorization.token_expires_at <= OffsetDateTime::now_utc().unix_timestamp()
         {
             return Err(LiveViewError::Forbidden);
         }
@@ -203,7 +203,7 @@ impl LiveViewService {
             binding.recording_deadline,
         )
         .await?;
-        if stored.revoked_at.is_some() || stored.expires_at <= Utc::now() {
+        if stored.revoked_at.is_some() || stored.expires_at <= OffsetDateTime::now_utc() {
             return Err(LiveViewError::LeaseInactive);
         }
         let active_viewers: i64 = sqlx::query_scalar(
@@ -241,7 +241,7 @@ impl LiveViewService {
                 .authorized_session_id
                 .is_some_and(|id| id != session_id)
             || authorization.subject.trim().is_empty()
-            || authorization.token_expires_at <= Utc::now().timestamp()
+            || authorization.token_expires_at <= OffsetDateTime::now_utc().unix_timestamp()
         {
             return Err(LiveViewError::Forbidden);
         }
@@ -253,7 +253,7 @@ impl LiveViewService {
             || lease.role != "viewer"
             || lease.participant_identity != format!("viewer-{}", lease_id.simple())
             || lease.revoked_at.is_some()
-            || lease.expires_at <= Utc::now()
+            || lease.expires_at <= OffsetDateTime::now_utc()
         {
             return Err(LiveViewError::LeaseInactive);
         }
@@ -300,7 +300,7 @@ impl LiveViewService {
             return Err(LiveViewError::Forbidden);
         }
         validate_live_session(&binding)?;
-        let (active_viewers, latest_viewer_expiry): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        let (active_viewers, latest_viewer_expiry): (i64, Option<OffsetDateTime>) = sqlx::query_as(
             "SELECT count(*),max(expires_at) FROM live_view_leases WHERE session_id=$1 AND role='viewer' AND revoked_at IS NULL AND expires_at>now()",
         )
         .bind(session_id)
@@ -336,7 +336,7 @@ impl LiveViewService {
             row
         } else {
             let expiry = bounded_expiry(
-                viewer_deadline.timestamp(),
+                viewer_deadline.unix_timestamp(),
                 PUBLISHER_LEASE_TTL_SECS,
                 binding.recording_deadline,
             )?;
@@ -350,7 +350,7 @@ impl LiveViewService {
             )
             .await?
         };
-        if stored.revoked_at.is_some() || stored.expires_at <= Utc::now() {
+        if stored.revoked_at.is_some() || stored.expires_at <= OffsetDateTime::now_utc() {
             return Err(LiveViewError::LeaseInactive);
         }
         tx.commit().await.map_err(|_| LiveViewError::Database)?;
@@ -359,8 +359,8 @@ impl LiveViewService {
             LiveLeaseRole::Publisher,
             false,
             viewer_deadline
-                .timestamp()
-                .min(binding.recording_deadline.timestamp()),
+                .unix_timestamp()
+                .min(binding.recording_deadline.unix_timestamp()),
         )
         .await
     }
@@ -387,11 +387,11 @@ impl LiveViewService {
             || lease.role != "publisher"
             || lease.participant_identity != format!("publisher-{}", session_id.simple())
             || lease.revoked_at.is_some()
-            || lease.expires_at <= Utc::now()
+            || lease.expires_at <= OffsetDateTime::now_utc()
         {
             return Err(LiveViewError::LeaseInactive);
         }
-        let latest_viewer_expiry: Option<DateTime<Utc>> = sqlx::query_scalar(
+        let latest_viewer_expiry: Option<OffsetDateTime> = sqlx::query_scalar(
             "SELECT max(expires_at) FROM live_view_leases WHERE session_id=$1 AND role='viewer' AND revoked_at IS NULL AND expires_at>now()",
         )
         .bind(session_id)
@@ -400,7 +400,7 @@ impl LiveViewService {
         .map_err(|_| LiveViewError::Database)?;
         let viewer_deadline = latest_viewer_expiry.ok_or(LiveViewError::NoActiveViewers)?;
         let requested = bounded_expiry(
-            viewer_deadline.timestamp(),
+            viewer_deadline.unix_timestamp(),
             PUBLISHER_LEASE_TTL_SECS,
             binding.recording_deadline,
         )?;
@@ -411,8 +411,8 @@ impl LiveViewService {
             LiveLeaseRole::Publisher,
             false,
             viewer_deadline
-                .timestamp()
-                .min(binding.recording_deadline.timestamp()),
+                .unix_timestamp()
+                .min(binding.recording_deadline.unix_timestamp()),
         )
         .await
     }
@@ -533,9 +533,9 @@ impl LiveViewService {
         room_admin: bool,
         parent_expiry: i64,
     ) -> Result<LiveLeaseGrant, LiveViewError> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let token_expires_at = (now + LIVEKIT_TOKEN_TTL_SECS)
-            .min(lease.expires_at.timestamp())
+            .min(lease.expires_at.unix_timestamp())
             .min(parent_expiry);
         if token_expires_at <= now {
             return Err(LiveViewError::LeaseInactive);
@@ -580,7 +580,7 @@ impl LiveViewService {
             participant_identity: lease.participant_identity,
             livekit_url: self.livekit_url.to_string(),
             token,
-            expires_at: lease.expires_at.timestamp(),
+            expires_at: lease.expires_at.unix_timestamp(),
             token_expires_at,
         })
     }
@@ -642,7 +642,7 @@ impl LiveViewService {
         .map_err(|_| LiveViewError::LiveKitUnavailable)?
         .map_err(|_| LiveViewError::LiveKitUnavailable)?;
         let room = room_name(session_id);
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let claims = LiveKitClaims {
             iss: self.api_key.to_string(),
             sub: format!("proctoring-admin-{session_id}"),
@@ -744,7 +744,7 @@ fn allowed_live_publish_sources(policy: &LiveMediaPolicy, consented: &[String]) 
 }
 
 fn validate_live_session(binding: &SessionBinding) -> Result<(), LiveViewError> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if !matches!(binding.status.as_str(), "recording" | "uploading")
         || binding.recording_deadline <= now
         || binding.retention_deadline <= now
@@ -762,7 +762,7 @@ async fn find_or_create_lease(
     identity: &str,
     parent_expiry: i64,
     ttl_secs: i64,
-    recording_deadline: DateTime<Utc>,
+    recording_deadline: OffsetDateTime,
 ) -> Result<StoredLease, LiveViewError> {
     if let Some(row) = get_lease(tx, lease_id).await? {
         if row.session_id != session_id || row.role != role || row.participant_identity != identity
@@ -781,7 +781,7 @@ async fn insert_lease_at(
     lease_id: Uuid,
     role: &str,
     identity: &str,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
 ) -> Result<StoredLease, LiveViewError> {
     let row = sqlx::query(
         "INSERT INTO live_view_leases(lease_id,session_id,role,participant_identity,issued_at,expires_at) VALUES($1,$2,$3,$4,now(),$5) RETURNING lease_id,session_id,role,participant_identity,expires_at,revoked_at",
@@ -800,9 +800,9 @@ async fn insert_lease_at(
 async fn extend_lease(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     lease: StoredLease,
-    requested_expiry: DateTime<Utc>,
+    requested_expiry: OffsetDateTime,
 ) -> Result<StoredLease, LiveViewError> {
-    if lease.revoked_at.is_some() || lease.expires_at <= Utc::now() {
+    if lease.revoked_at.is_some() || lease.expires_at <= OffsetDateTime::now_utc() {
         return Err(LiveViewError::LeaseInactive);
     }
     // The refreshed parent authorization is authoritative; never leave an
@@ -857,11 +857,14 @@ fn stored_lease_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredLease, Liv
 fn bounded_expiry(
     parent_expiry: i64,
     ttl_secs: i64,
-    session_deadline: DateTime<Utc>,
-) -> Result<DateTime<Utc>, LiveViewError> {
-    let now = Utc::now();
-    let expiry = (now + ChronoDuration::seconds(ttl_secs))
-        .min(DateTime::from_timestamp(parent_expiry, 0).ok_or(LiveViewError::Forbidden)?)
+    session_deadline: OffsetDateTime,
+) -> Result<OffsetDateTime, LiveViewError> {
+    let now = OffsetDateTime::now_utc();
+    let expiry = (now + SignedDuration::seconds(ttl_secs))
+        .min(
+            OffsetDateTime::from_unix_timestamp(parent_expiry)
+                .map_err(|_| LiveViewError::Forbidden)?,
+        )
         .min(session_deadline);
     if expiry <= now {
         return Err(LiveViewError::SessionUnavailable);
@@ -1020,12 +1023,12 @@ mod tests {
 
     #[test]
     fn lease_expiry_is_capped_by_parent_and_recording_deadline() {
-        let now = Utc::now();
-        let deadline = now + ChronoDuration::seconds(90);
-        let requested_parent = (now + ChronoDuration::seconds(600)).timestamp();
+        let now = OffsetDateTime::now_utc();
+        let deadline = now + SignedDuration::seconds(90);
+        let requested_parent = (now + SignedDuration::seconds(600)).unix_timestamp();
         let expiry = bounded_expiry(requested_parent, VIEWER_LEASE_TTL_SECS, deadline).unwrap();
         assert!(expiry <= deadline);
-        assert!(expiry <= DateTime::from_timestamp(requested_parent, 0).unwrap());
+        assert!(expiry <= OffsetDateTime::from_unix_timestamp(requested_parent).unwrap());
         assert!(expiry > now);
     }
 

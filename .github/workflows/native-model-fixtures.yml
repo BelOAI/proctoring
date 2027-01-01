@@ -1,0 +1,37 @@
+name: Native model fixtures
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-model-fixtures:
+    name: Synthetic gaze, speech overlap and OCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "60"
+      WHISPER_DONT_GENERATE_BINDINGS: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install native build dependencies, Tesseract and synthetic text renderer
+        run: |
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake libclang-dev pkg-config \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+            libtesseract5 tesseract-ocr-eng ffmpeg fonts-dejavu-core
+      - name: Run exact native contract tests with pinned CPU wheels
+        run: bash scripts/fixtures/native-models.sh

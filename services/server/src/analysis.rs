@@ -8,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use proctoring_contracts::{
     AnalysisProvenance, AutomatedFinding, AutomatedFindingCreate, AutomatedFindingPage,
     FindingSeverity, FindingStatus, ReviewTechnicalEvent, ReviewTechnicalEventPage, TranscriptPage,
@@ -18,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::{future::Future, pin::Pin, sync::Arc};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const PAGE_LIMIT: i64 = 500;
@@ -367,7 +367,7 @@ struct ReviewContext {
     actor: String,
     collection_id: Uuid,
     timeline_end_ms: i64,
-    retention_deadline: DateTime<Utc>,
+    retention_deadline: OffsetDateTime,
 }
 
 async fn review_context(
@@ -384,10 +384,12 @@ async fn review_context(
             AnalysisAuthError::Unauthorized => unauthorized(),
             AnalysisAuthError::Unavailable => unavailable(),
         })?;
-    if principal.subject.trim().is_empty() || principal.token_expires_at <= Utc::now().timestamp() {
+    if principal.subject.trim().is_empty()
+        || principal.token_expires_at <= OffsetDateTime::now_utc().unix_timestamp()
+    {
         return Err(unauthorized());
     }
-    let row = sqlx::query_as::<_, (Uuid, String, String, i64, DateTime<Utc>)>(
+    let row = sqlx::query_as::<_, (Uuid, String, String, i64, OffsetDateTime)>(
         "SELECT s.collection_id,s.status,s.storage_status,COALESCE((SELECT duration_ms FROM session_manifests m WHERE m.session_id=s.id),0),s.retention_deadline FROM sessions s WHERE s.id=$1",
     )
     .bind(session_id)
@@ -415,7 +417,7 @@ async fn review_context(
     if !active_review && (row.1 != "completed" || row.2 != "complete" || row.3 <= 0) {
         return Err(conflict());
     }
-    if row.4 <= Utc::now() {
+    if row.4 <= OffsetDateTime::now_utc() {
         return Err(forbidden());
     }
     Ok(ReviewContext {
@@ -809,7 +811,7 @@ async fn validate_analysis_interval(
 ) -> Result<(), ApiError> {
     if started_at_ms > context.timeline_end_ms
         || ended_at_ms > context.timeline_end_ms
-        || context.retention_deadline <= Utc::now()
+        || context.retention_deadline <= OffsetDateTime::now_utc()
     {
         return Err(invalid_request());
     }
@@ -849,7 +851,7 @@ async fn ensure_writable_session(
     session_id: Uuid,
     context: &ReviewContext,
 ) -> Result<(), ApiError> {
-    let row = sqlx::query_as::<_, (Uuid, String, String, DateTime<Utc>)>(
+    let row = sqlx::query_as::<_, (Uuid, String, String, OffsetDateTime)>(
         "SELECT collection_id,status,storage_status,retention_deadline FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
@@ -860,7 +862,7 @@ async fn ensure_writable_session(
     if row.0 != context.collection_id || row.1 != "completed" || row.2 != "complete" {
         return Err(conflict());
     }
-    if row.3 <= Utc::now() || row.3 != context.retention_deadline {
+    if row.3 <= OffsetDateTime::now_utc() || row.3 != context.retention_deadline {
         return Err(forbidden());
     }
     Ok(())

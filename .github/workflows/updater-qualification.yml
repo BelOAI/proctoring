@@ -1,0 +1,69 @@
+name: Signed updater qualification
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  updater-qualification:
+    name: Verify synthetic updates with the desktop Tauri plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "60"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> desktop/src-tauri/target
+          key: updater-qualification-linux-x64
+      - name: Install desktop build dependencies and the fixture signer
+        run: |
+          set -euo pipefail
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y minisign build-essential clang libclang-dev curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libasound2-dev libavcodec-dev \
+            libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+          # LiveKit needs Clang 22. FFmpeg 6 bindgen uses the distro libclang.
+          script="$RUNNER_TEMP/llvm.sh"
+          wget -O "$script" https://apt.llvm.org/llvm.sh
+          chmod +x "$script"
+          sudo "$script" 22
+          sudo apt-get install -y clang-22
+          echo "CC=clang-22" >> "$GITHUB_ENV"
+          echo "CXX=clang++-22" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+      - name: Build the packaged web assets for Tauri
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Reject tampering, foreign signatures, version substitution and downgrades
+        run: bash scripts/fixtures/updater.sh
+      - name: Verify existing Linux credentials on an isolated Secret Service
+        run: |
+          sudo apt-get install -y dbus-x11 gnome-keyring libsecret-tools
+          export XDG_DATA_HOME="$(mktemp -d)"
+          dbus-run-session -- bash -euo pipefail -c '
+            printf "%s" disposable-fixture | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            printf "%s" ready | secret-tool store --label="Fixture" proctoring check
+            cargo test --locked --color never --manifest-path desktop/src-tauri/Cargo.toml \
+              --features ci-updater-qualification --lib -- --ignored --exact auth::tests::linux_keyring_legacy_interop \
+              --test-threads=1 --format pretty --color never | tee "$RUNNER_TEMP/keyring.log"
+            grep -Fxq "test auth::tests::linux_keyring_legacy_interop ... ok" "$RUNNER_TEMP/keyring.log"
+          '

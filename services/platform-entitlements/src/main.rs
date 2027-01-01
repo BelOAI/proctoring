@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, Utc};
 use proctoring_contracts::LiveMediaPolicy;
 use proctoring_entitlements::{
     ProcessRiskPolicySpec, TrustedParticipantPolicy, UPLOAD_GRACE_SECONDS,
@@ -23,6 +22,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
 use tokio::{net::TcpListener, sync::Semaphore};
 use uuid::Uuid;
 
@@ -109,11 +109,11 @@ struct EligibilityRow {
     collection_id: Uuid,
     host_reference: String,
     eligible: bool,
-    consented_at: Option<DateTime<Utc>>,
-    consent_revoked_at: Option<DateTime<Utc>>,
-    recording_opens_at: DateTime<Utc>,
-    recording_deadline: DateTime<Utc>,
-    retention_deadline: Option<DateTime<Utc>>,
+    consented_at: Option<OffsetDateTime>,
+    consent_revoked_at: Option<OffsetDateTime>,
+    recording_opens_at: OffsetDateTime,
+    recording_deadline: OffsetDateTime,
+    retention_deadline: Option<OffsetDateTime>,
     scopes: Vec<String>,
     capture_policy_version: i32,
     process_risk_policy: Option<Value>,
@@ -180,7 +180,7 @@ fn parse_optional<T: for<'de> Deserialize<'de>>(value: Option<Value>) -> Result<
 fn issue_claim(
     row: EligibilityRow,
     subject: String,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<ProctoringClaim, Denial> {
     if row.subject != subject {
         return Err(Denial::PlatformUnavailable);
@@ -196,9 +196,10 @@ fn issue_claim(
         return Err(Denial::RecordingClosed);
     }
     let deadlines = resolve_deadlines(
-        row.recording_deadline.timestamp(),
-        row.retention_deadline.map(|deadline| deadline.timestamp()),
-        now.timestamp(),
+        row.recording_deadline.unix_timestamp(),
+        row.retention_deadline
+            .map(|deadline| deadline.unix_timestamp()),
+        now.unix_timestamp(),
     )?;
     let process_risk_policy: Option<ProcessRiskPolicySpec> =
         parse_optional(row.process_risk_policy)?;
@@ -212,7 +213,7 @@ fn issue_claim(
             scopes: row.scopes,
             capture_policy_version: u32::try_from(row.capture_policy_version)
                 .map_err(|_| Denial::PlatformUnavailable)?,
-            recording_deadline: row.recording_deadline.timestamp(),
+            recording_deadline: row.recording_deadline.unix_timestamp(),
             retention_deadline: deadlines.retention_deadline,
             process_risk_policy,
             live_media_policy,
@@ -221,7 +222,7 @@ fn issue_claim(
             device_policy: serde_json::from_value(row.device_policy)
                 .map_err(|_| Denial::PlatformUnavailable)?,
         },
-        now.timestamp(),
+        now.unix_timestamp(),
     )
     .map_err(|error| match error {
         proctoring_entitlements::EntitlementBuildError::RecordingDeadlineElapsed => {
@@ -265,7 +266,7 @@ async fn prepare(
     .map_err(|_| Denial::PlatformUnavailable)?
     .ok_or(Denial::Ineligible)?;
 
-    issue_claim(row, request.subject, Utc::now()).map(Json)
+    issue_claim(row, request.subject, OffsetDateTime::now_utc()).map(Json)
 }
 
 async fn healthz() -> &'static str {
@@ -412,7 +413,7 @@ mod tests {
         headers
     }
 
-    fn policy_row(now: DateTime<Utc>) -> EligibilityRow {
+    fn policy_row(now: OffsetDateTime) -> EligibilityRow {
         EligibilityRow {
             entitlement_id: Uuid::new_v4(),
             subject: "subject".to_owned(),
@@ -421,9 +422,9 @@ mod tests {
             eligible: true,
             consented_at: Some(now),
             consent_revoked_at: None,
-            recording_opens_at: now - chrono::Duration::minutes(5),
-            recording_deadline: now + chrono::Duration::hours(2),
-            retention_deadline: Some(now + chrono::Duration::days(9)),
+            recording_opens_at: now - time::SignedDuration::minutes(5),
+            recording_deadline: now + time::SignedDuration::hours(2),
+            retention_deadline: Some(now + time::SignedDuration::days(9)),
             scopes: vec![
                 "session:create".to_owned(),
                 "session:write".to_owned(),
@@ -493,7 +494,7 @@ mod tests {
 
     #[test]
     fn only_currently_consented_eligible_rows_issue_a_claim() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut row = policy_row(now);
         row.eligible = false;
         assert!(matches!(
@@ -516,11 +517,11 @@ mod tests {
         ));
 
         let mut row = policy_row(now);
-        row.consent_revoked_at = Some(now - chrono::Duration::seconds(1));
+        row.consent_revoked_at = Some(now - time::SignedDuration::seconds(1));
         assert!(issue_claim(row, "subject".into(), now).is_ok());
 
         let mut row = policy_row(now);
-        row.recording_opens_at = now + chrono::Duration::seconds(1);
+        row.recording_opens_at = now + time::SignedDuration::seconds(1);
         assert!(matches!(
             issue_claim(row, "subject".into(), now),
             Err(Denial::RecordingClosed)
@@ -528,12 +529,29 @@ mod tests {
     }
 
     #[test]
+    fn issued_claim_preserves_epoch_seconds_across_offsets_and_subseconds() {
+        let seconds = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(seconds).unwrap()
+            + time::SignedDuration::milliseconds(999);
+        let local = now.to_offset(time::UtcOffset::from_hms(5, 30, 0).unwrap());
+        let claim = issue_claim(policy_row(local), "subject".into(), now).unwrap();
+        let wire = serde_json::to_value(claim).unwrap();
+        let grant = &wire["entitlements"][0];
+        assert_eq!(grant["recording_deadline"], seconds + 7200);
+        assert_eq!(
+            grant["upload_deadline"],
+            seconds + 7200 + UPLOAD_GRACE_SECONDS
+        );
+        assert_eq!(grant["retention_deadline"], seconds + 9 * 86400);
+    }
+
+    #[test]
     fn issued_claim_uses_platform_references_and_server_derived_upload_deadline() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = policy_row(now);
         let collection_id = row.collection_id;
         let host_reference = row.host_reference.clone();
-        let recording_deadline = row.recording_deadline.timestamp();
+        let recording_deadline = row.recording_deadline.unix_timestamp();
         let claim = issue_claim(row, "subject".into(), now).unwrap();
         let entitlement = &claim.entitlements[0];
         assert_eq!(claim.schema_version, 1);
@@ -553,7 +571,7 @@ mod tests {
 
     #[test]
     fn malformed_device_policy_denies_issuance() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         for invalid in [
             serde_json::json!(null),
             serde_json::json!({"strict":"false"}),
@@ -570,7 +588,7 @@ mod tests {
 
     #[test]
     fn malformed_trusted_scopes_do_not_mint_a_claim() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut row = policy_row(now);
         row.scopes.push("review:admin".into());
         assert!(matches!(
@@ -581,7 +599,7 @@ mod tests {
 
     #[test]
     fn subject_mismatch_and_invalid_live_media_policy_fail_closed() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = policy_row(now);
         assert!(matches!(
             issue_claim(row, "other-subject".into(), now),
@@ -619,20 +637,20 @@ mod tests {
             .expect("apply Platform entitlement migration");
 
         let mut tx = pool.begin().await.expect("begin fixture transaction");
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let subject = format!("migration-acceptance-{}", Uuid::new_v4());
         let tour_id = Uuid::new_v4();
         let collection_id = Uuid::new_v4();
         let host_reference = "migration-acceptance-recording";
-        let recording_deadline = now + chrono::Duration::hours(2);
-        let retention_deadline = recording_deadline + chrono::Duration::days(7);
+        let recording_deadline = now + time::SignedDuration::hours(2);
+        let retention_deadline = recording_deadline + time::SignedDuration::days(7);
         sqlx::query("INSERT INTO platform_proctoring_eligibility(subject,tour_id,collection_id,host_reference,eligible,consented_at,recording_opens_at,recording_deadline,retention_deadline,scopes,capture_policy_version,device_policy,recovery_policy) VALUES($1,$2,$3,$4,TRUE,$5,$6,$7,$8,$9,1,$10,jsonb_build_object('screen_ocr',TRUE))")
             .bind(&subject)
             .bind(tour_id)
             .bind(collection_id)
             .bind(host_reference)
-            .bind(now - chrono::Duration::minutes(1))
-            .bind(now - chrono::Duration::minutes(5))
+            .bind(now - time::SignedDuration::minutes(1))
+            .bind(now - time::SignedDuration::minutes(5))
             .bind(recording_deadline)
             .bind(retention_deadline)
             .bind(vec!["session:create", "session:write", "evidence:write"])
@@ -663,11 +681,11 @@ mod tests {
         );
         assert_eq!(
             entitlement.upload_deadline,
-            recording_deadline.timestamp() + UPLOAD_GRACE_SECONDS
+            recording_deadline.unix_timestamp() + UPLOAD_GRACE_SECONDS
         );
         assert_eq!(
             entitlement.retention_deadline,
-            retention_deadline.timestamp()
+            retention_deadline.unix_timestamp()
         );
         tx.rollback().await.expect("rollback fixture row");
         pool.close().await;

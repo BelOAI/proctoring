@@ -5,7 +5,7 @@ version = "0.1.8"
 description = "Proctoring desktop toolkit"
 authors = ["BelOAI"]
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "Apache-2.0"
 
 [workspace]
@@ -23,6 +23,7 @@ swift-rs = { version = "1.0.9", features = ["build"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+ci-updater-qualification = ["tauri/test"]
 # Explicit opt-in used only by CI unit tests. The backend module is additionally
 # cfg(test)-gated, so enabling this feature cannot put virtual capture in an app.
 ci-virtual-capture = ["proctoring-client-core/ci-fault-injection"]
@@ -44,16 +45,15 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 hex = "0.4"
 md-5 = "0.10"
-keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tauri = { version = "=2.12.7", features = [] }
-tauri-plugin-wdio = { version = "2.0.0-next.0", optional = true }
-tauri-plugin-wdio-webdriver = { version = "2.0.0-next.0", optional = true }
+tauri = { version = "=2.13.1", features = [] }
+tauri-plugin-wdio = { version = "2.0.0", optional = true }
+tauri-plugin-wdio-webdriver = { version = "2.0.0", optional = true }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "sync"] }
 tracing = "0.1"
 tauri-plugin-deep-link = "2"
@@ -65,6 +65,18 @@ url = "2"
 zeroize = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 sysinfo = { version = "0.33.1", default-features = false, features = ["system"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
+
+# Select the encrypted, synchronous Secret Service store explicitly. Keyring 3's
+# shared crypto feature also resolves the unused async provider with zbus 4.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+keyring-core = "1.1.1"
+dbus-secret-service-keyring-store = { version = "1.1.0", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+dbus-secret-service = { version = "4.2.1", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }

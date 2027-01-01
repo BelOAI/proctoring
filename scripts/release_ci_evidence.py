@@ -35,10 +35,22 @@ def main():
 
     evidence = {
         "source_sha": sha,
-        "main_ci": successful_run("ci.yml", "push", {"proctoring-ci", "Publish checked test images"}),
+        "main_ci": successful_run("ci.yml", "push", {
+            "proctoring-ci",
+            "Publish checked test images",
+            "Resume offline transfer after a cold boot",
+            "fmp4-linux-e2e / progressive-upload",
+            "native-model-fixtures / Synthetic gaze, speech overlap and OCR",
+            "updater-qualification / Verify synthetic updates with the desktop Tauri plugin",
+            "windows-package-smoke / Test NSIS and portable ZIP as a standard Windows user",
+        }),
         "extended_ci": successful_run("ci.yml", "workflow_dispatch", {
             "proctoring-ci",
             "extended-qualification / Virtual-source 5-minute run (Linux x64)",
+            "extended-qualification / native-virtual-client / Five-minute virtual capture (Windows x64)",
+            "extended-qualification / native-virtual-client / Five-minute virtual capture (macOS ARM64)",
+            "extended-qualification / desktop-smoke / ubuntu-22.04 installed app cold start",
+            "extended-qualification / desktop-smoke / ubuntu-24.04 installed app cold start",
             "extended-qualification / Disposable API load and no-model worker check",
             "extended-qualification / live-view-e2e / live-view-linux-e2e",
             "extended-qualification / installed-tauri-e2e / Installed app E2E (ubuntu-22.04, extended)",

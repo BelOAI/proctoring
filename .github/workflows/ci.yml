@@ -19,6 +19,13 @@ concurrency:
   group: proctoring-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  native-model-fixtures:
+    uses: ./.github/workflows/native-model-fixtures.yml
+  updater-qualification:
+    uses: ./.github/workflows/updater-qualification.yml
+  windows-package-smoke:
+    needs: desktop-installers
+    uses: ./.github/workflows/windows-package-smoke.yml
   native-capture:
     name: Native capture tests (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
@@ -34,7 +41,7 @@ jobs:
             runner: windows-latest
             manifest: desktop/native/windows/Cargo.toml
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux capture development dependencies
         if: matrix.target == 'Linux x64'
@@ -49,7 +56,7 @@ jobs:
         run: cargo test --locked --manifest-path ${{ matrix.manifest }}
       - name: Upload failed Windows Media Foundation outputs
         if: failure() && matrix.target == 'Windows x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-fmp4-test-artifacts
           path: ${{ runner.temp }}/proctoring-fmp4-test-artifacts/*.mp4
@@ -57,8 +64,8 @@ jobs:
   review-package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -88,7 +95,7 @@ jobs:
         working-directory: sdks/react-review
       - run: npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,DOM ../typescript/src/index.ts
         working-directory: sdks/react-review
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -104,10 +111,10 @@ jobs:
       - name: Pack TypeScript SDK
         run: npm pack . --pack-destination "$RUNNER_TEMP/proctoring-packages"
         working-directory: sdks/typescript
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: "0.8.17"
       - name: Build Python wheel and source distribution
@@ -127,17 +134,23 @@ jobs:
     name: Audit Rust dependencies
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Install pinned RustSec auditor
-        run: cargo install cargo-audit --version 0.23.0 --locked
-      - name: Audit committed API dependency lockfiles
+        # The 0.23.0 tool lockfile includes withdrawn Serde and pin-project-lite.
+        # Resolve compatible tool dependencies while checking committed project locks.
+        run: cargo install cargo-audit --version '=0.23.0'
+      - name: Audit committed lockfiles
         shell: bash
         run: |
           set -euo pipefail
-          for lockfile in Cargo.lock services/platform-entitlements/Cargo.lock; do
-            cargo audit --file "$lockfile"
+          result=0
+          for lockfile in Cargo.lock services/platform-entitlements/Cargo.lock desktop/native/{linux,windows}/Cargo.lock desktop/src-tauri/Cargo.lock tools/live-view-qualifier/Cargo.lock; do
+            echo "::group::$lockfile"
+            cargo audit --file "$lockfile" || result=1
+            echo "::endgroup::"
           done
+          exit "$result"
   desktop:
     name: Desktop compile + recovery tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -148,7 +161,7 @@ jobs:
           - runner: ubuntu-22.04
           - runner: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Use the Ubuntu archive mirror
         if: runner.os == 'Linux'
@@ -157,12 +170,12 @@ jobs:
       - name: Install Swift FFI symbol tool
         if: runner.os == 'macOS'
         run: rustup component add llvm-tools
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
@@ -201,6 +214,12 @@ jobs:
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci
+      - name: Audit desktop and SDK runtime and development dependencies
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          for package in desktop sdks/typescript sdks/react-review scripts/react-review-browser; do
+            npm audit --prefix "$package" --ignore-scripts --audit-level=moderate
+          done
       - name: Build frontend
         working-directory: desktop
         run: npm run build
@@ -219,12 +238,12 @@ jobs:
     name: Verify extracted desktop toolkit bundle
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install Clang 22 and desktop build dependencies
@@ -305,7 +324,7 @@ jobs:
       # which fail its generated Rust layout assertions.
       WHISPER_DONT_GENERATE_BINDINGS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install native analysis build dependencies
@@ -346,8 +365,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           # Pin the published v0.1.7 source, including its schema 31 migrations.
           ref: 08f371d3f77aab3d710dad1f9575e6afeaebd923
@@ -393,7 +412,7 @@ jobs:
     env:
       PLATFORM_ENTITLEMENTS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/platform_entitlements_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -406,8 +425,8 @@ jobs:
   chart:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v6
+      - uses: azure/setup-helm@v5
       - run: helm lint deploy/chart
       - name: Test chart rendering and digest pins
         run: python3 -m unittest scripts.test_chart_templates scripts.test_pin_release_chart -v
@@ -441,16 +460,16 @@ jobs:
           - target: Linux x64
             runner: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> desktop/src-tauri/target
           key: virtual-client-${{ runner.os }}-${{ runner.arch }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -497,7 +516,7 @@ jobs:
           --report-dir "$RUNNER_TEMP/virtual-source-qualification"
       - name: Retain virtual-source JSON and JUnit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: virtual-source-pr-${{ matrix.runner }}-${{ github.run_id }}
           path: |
@@ -519,8 +538,8 @@ jobs:
     needs: [desktop-installers]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           pattern: desktop-test-*
           path: ${{ runner.temp }}/proctoring-installers
@@ -530,7 +549,7 @@ jobs:
           --identity test --source-sha "$GITHUB_SHA"
           --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           --output "$RUNNER_TEMP/installer-inventory.json"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: managed-transfer-test-linux-x64
           path: ${{ runner.temp }}/service
@@ -538,7 +557,7 @@ jobs:
         run: |
           python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$GITHUB_SHA"
           bash scripts/ci-systemd-transfer.sh "$RUNNER_TEMP"/service/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: installer-inventory-${{ github.run_id }}
           path: ${{ runner.temp }}/installer-inventory.json
@@ -546,10 +565,51 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  managed-reboot:
+    needs: [desktop-installers, fmp4-linux-e2e]
+    name: Resume offline transfer after a cold boot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: managed-transfer-test-linux-x64
+          path: ${{ runner.temp }}/service
+      - uses: actions/download-artifact@v7
+        with:
+          name: oci-test-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/proctoring-candidates
+      - name: Verify packaged daemon and API image provenance
+        run: |
+          set -euo pipefail
+          python3 scripts/linux_transfer.py "$RUNNER_TEMP/service" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/proctoring-candidates"
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" | cmp - source.txt
+          sha256sum --check --strict images.tar.sha256
+          docker load -i images.tar
+          test "$(docker image inspect proctoring-ci/server:candidate --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+      - name: Run two Linux boots on a disposable virtual disk
+        run: |
+          bash scripts/configure-ci-ubuntu-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          bash scripts/ci-managed-reboot.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: managed-reboot-${{ github.run_id }}
+          path: ${{ runner.temp }}/reboot/report.json
+          if-no-files-found: error
+          retention-days: 30
+
   proctoring-ci:
     name: proctoring-ci
     if: always()
     needs:
+      - native-model-fixtures
+      - updater-qualification
+      - windows-package-smoke
+      - managed-reboot
       - native-capture
       - review-package
       - rust-dependency-audit
@@ -567,7 +627,7 @@ jobs:
       - extended-qualification
     runs-on: ubuntu-latest
     steps:
-      - name: Require every Linux CI and integration job to pass
+      - name: Require all applicable CI and integration jobs to pass
         env:
           EXTENDED_REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
           JOB_RESULTS: ${{ toJSON(needs) }}
@@ -596,17 +656,17 @@ jobs:
       packages: write
     steps:
       - name: Download exact tested OCI candidates
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: oci-test-candidates-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-candidates
       - name: Download the verified installer inventory
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: installer-inventory-${{ github.run_id }}
           path: ${{ runner.temp }}/proctoring-installers
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -692,7 +752,7 @@ jobs:
           output.write_text(json.dumps(manifest, indent=2) + "\n")
           PY
       - name: Publish combined test build manifest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: proctoring-test-build-${{ github.sha }}
           path: |

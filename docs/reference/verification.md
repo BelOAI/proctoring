@@ -10,6 +10,18 @@ The upgrade job builds the v0.1.7 server and worker from commit `08f371d`. It in
 
 The fMP4 report checks that captured ranges match the union of recorded objects and that gaps are explicit. Include the original manifest request's `final_event_sequence` to compare the canonical digest with the receipt. Older exports without that field only compare the two reported hashes. The Linux API integration checks the digest independently from the request on every ordinary run.
 
+## Read the candidate evidence
+
+Use the push and extended CI runs for the same commit on `main`. Check the job results before relying on the corresponding reports. An earlier run, a skipped job or a failed fixture cannot qualify a later package.
+
+| Check | Evidence and limits |
+| --- | --- |
+| Progressive upload | The `progressive-upload` artifact contains ten 30-second FFmpeg windows per synthetic source, the request, storage receipts and reconciled manifest. The job compares measured serial transfer throughput to the aggregate media bitrate. This measures a disposable container network. The separate short fMP4 fixture deliberately omits these timing conditions. |
+| Offline transfer | A disposable VM queues a finalized file with no network adapter. On a second kernel boot the packaged systemd service must recover the file, return the same verified receipt on retry and clear its stored credential and media. The host submits the manifest and checks PostgreSQL and S3Mock independently. The VM does not exercise a graphical session or a participant login. |
+| Installation and update | Windows tests use a standard account to exercise NSIS and a relocated portable ZIP. The updater job uses disposable keys and the Tauri verifier. Test the final installer, signed feed, OS trust prompts and rollback on the deployment machines. |
+| Native analysis | Separate jobs supply a C gaze adapter, a synthetic ONNX graph and a Tesseract frame. Each Rust test must execute exactly once. Production models still require their own quality and resource checks. |
+| Extended capture | The Linux, Windows and macOS clients use generated media. The installed Linux scenario also interrupts a storage upload and checks review after reopening. A physical source or permission prompt still requires a workstation. |
+
 The physical-device, production-capacity, and final-deployer-pilot checks below
 are required before production rollout; they are not completed results in the
 published manifest. A successful Helm install, `/readyz` response, or virtual
@@ -51,11 +63,18 @@ system audio for two hours and verify p95 drift within 150 ms.
 
 ## Rust dependency advisory scan
 
-CI audits both committed API lockfiles with RustSec `cargo-audit`. The current
-scans have no vulnerability findings. They report `chrono 0.4.45` as
-unmaintained (RUSTSEC-2026-0543); RustSec lists no fixed release. This remains a
-visible maintenance warning and should be reassessed when a maintained release
-or compatible replacement is available.
+CI runs RustSec `cargo-audit` on the workspace, entitlement service, Tauri
+desktop, Linux and Windows capture crates and live viewer qualifier.
+Review the results for the exact candidate before release. Both
+services now use `time` for PostgreSQL timestamps and UTC deadlines. The
+wire format still uses Unix seconds for deadlines and milliseconds for
+consent receipts.
+
+The desktop and live viewer LiveKit dependencies still require `chrono`, which RustSec flags as
+[unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+Review the GTK 3 and D-Bus dependency warnings when updating Tauri. The
+Linux Secret Service compatibility test uses an isolated session to check
+legacy credential lookup, renewal, account separation and deletion.
 
 | Check | What to inspect |
 | --- | --- |

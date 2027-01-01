@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build the isolated server candidate
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -23,7 +23,7 @@ jobs:
         run: python3 scripts/live_view_linux_e2e.py --output-dir artifacts/live-view-linux-e2e
       - name: Retain LiveKit qualification reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: live-view-linux-e2e-${{ github.run_id }}
           path: artifacts/live-view-linux-e2e/*

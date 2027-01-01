@@ -80,7 +80,7 @@ async fn browser_grant(
             .scopes
             .iter()
             .any(|s| !matches!(s.as_str(), "review:read" | "review:annotate"))
-        || issued > chrono::Utc::now().timestamp() as u64
+        || issued > OffsetDateTime::now_utc().unix_timestamp() as u64
         || (claims.exp as u64).saturating_sub(issued) > 900
     {
         return Err(forbidden());

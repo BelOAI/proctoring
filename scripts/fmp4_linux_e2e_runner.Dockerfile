@@ -1,6 +1,7 @@
 FROM node:22-bookworm AS frontend
 WORKDIR /workspace/desktop
 COPY desktop/package.json desktop/package-lock.json ./
+COPY desktop/scripts/wdio-domutils/ ./scripts/wdio-domutils/
 RUN npm ci
 COPY desktop/ ./
 RUN npm run build

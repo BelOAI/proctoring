@@ -1,0 +1,11 @@
+{
+  "name": "@beloai/wdio-domutils",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "dependencies": {
+    "domhandler": "5.0.3",
+    "domutils-current": "npm:domutils@4.1.2"
+  }
+}

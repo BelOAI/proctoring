@@ -8,6 +8,8 @@
 use crate::{participant_error::ParticipantError, DesktopState};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use keyring::Entry;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use keyring_core as keyring;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use proctoring_analysis_runtime::gaze::GazeCalibration;
 use proctoring_client_core::{
@@ -2089,7 +2091,18 @@ fn credential_entry(username: &str) -> Result<Entry, String> {
         .flatten();
     #[cfg(feature = "ci-installed-qualification")]
     let service = demo_service.as_deref().unwrap_or(service);
-    Entry::new(service, username).map_err(|_| "OS credential store is unavailable.".to_owned())
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    let entry = {
+        use keyring_core::api::CredentialStoreApi;
+        // Match keyring 3's default target as well as service and username.
+        // Reconnect on each operation so the next retry can recover a lost bus.
+        let modifiers = std::collections::HashMap::from([("target", "default")]);
+        dbus_secret_service_keyring_store::Store::new()
+            .and_then(|store| store.build(service, username, Some(&modifiers)))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    let entry = Entry::new(service, username);
+    entry.map_err(|_| "OS credential store is unavailable.".to_owned())
 }
 
 pub(crate) fn read_keyring_entry(username: &str) -> Result<Option<String>, String> {
@@ -2140,6 +2153,42 @@ fn cleanup_session_keyring(session_id: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated D-Bus session with an unlocked Secret Service"]
+    fn linux_keyring_legacy_interop() {
+        use dbus_secret_service::{EncryptionType, SecretService};
+        use std::collections::HashMap;
+
+        let bus = SecretService::connect(EncryptionType::Dh).unwrap();
+        let collection = bus.get_default_collection().unwrap();
+        let user = format!("session:{}", Uuid::new_v4());
+        let other = format!("session:{}", Uuid::new_v4());
+        // Seed the attributes written by keyring 3 independently of the new store.
+        let attributes = HashMap::from([
+            ("service", KEYRING_SERVICE),
+            ("username", user.as_str()),
+            ("target", "default"),
+            ("application", "rust-keyring"),
+        ]);
+        let legacy = collection
+            .create_item("Legacy fixture", attributes, b"old", false, "text/plain")
+            .unwrap();
+        assert_eq!(read_keyring_entry(&user).unwrap().as_deref(), Some("old"));
+        assert_eq!(read_keyring_entry(&other).unwrap(), None);
+        write_keyring_entry(&other, "separate").unwrap();
+        write_keyring_entry(&user, "renewed").unwrap();
+        assert_eq!(legacy.get_secret().unwrap().as_slice(), b"renewed");
+        delete_keyring_entry(&user).unwrap();
+        delete_keyring_entry(&user).unwrap();
+        assert_eq!(read_keyring_entry(&user).unwrap(), None);
+        assert_eq!(
+            read_keyring_entry(&other).unwrap().as_deref(),
+            Some("separate")
+        );
+        delete_keyring_entry(&other).unwrap();
+    }
 
     #[test]
     fn local_admission_restore_requires_open_admitted_session() {

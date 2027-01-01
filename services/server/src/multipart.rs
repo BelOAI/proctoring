@@ -23,7 +23,6 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use md5::Md5;
 use proctoring_contracts::{EvidenceIntegrityVerification, EvidenceReceipt, EvidenceState};
@@ -36,6 +35,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -100,15 +100,12 @@ fn relay_limits_valid(
     (1..=8).contains(&max_concurrent) && ingress_bytes_per_second > 0 && egress_bytes_per_second > 0
 }
 
-fn upload_deadline_is_open(deadline: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+fn upload_deadline_is_open(deadline: OffsetDateTime, now: OffsetDateTime) -> bool {
     deadline > now
 }
 
-fn upload_deadline_remaining(deadline: DateTime<Utc>) -> Result<Duration, ApiError> {
-    deadline
-        .signed_duration_since(Utc::now())
-        .to_std()
-        .map_err(|_| forbidden())
+fn upload_deadline_remaining(deadline: OffsetDateTime) -> Result<Duration, ApiError> {
+    Duration::try_from(deadline - OffsetDateTime::now_utc()).map_err(|_| forbidden())
 }
 
 fn required_positive_i32(name: &str) -> i32 {
@@ -263,7 +260,7 @@ pub async fn abort_incomplete_for_session(
 
 #[derive(Clone)]
 struct SessionGrant {
-    upload_deadline: DateTime<chrono::Utc>,
+    upload_deadline: OffsetDateTime,
 }
 
 async fn grant_for_session(
@@ -280,7 +277,7 @@ async fn grant_for_session(
     let secret = URL_SAFE_NO_PAD
         .decode(transfer.unwrap_or(bearer))
         .map_err(|_| unauthorized())?;
-    let row = sqlx::query_as::<_, (String, DateTime<chrono::Utc>, String, Vec<String>)>(
+    let row = sqlx::query_as::<_, (String, OffsetDateTime, String, Vec<String>)>(
         "SELECT CASE WHEN $2 THEN transfer_hash ELSE credential_hash END,upload_deadline,status,scopes FROM sessions WHERE id=$1 AND (NOT $2 OR transfer_hash IS NOT NULL)",
     )
     .bind(session_id).bind(transfer.is_some())
@@ -294,7 +291,7 @@ async fn grant_for_session(
     if !constant_time_equal(row.0.as_bytes(), calculated.as_bytes()) {
         return Err(unauthorized());
     }
-    if !upload_deadline_is_open(row.1, chrono::Utc::now()) || row.2 == "revoked" {
+    if !upload_deadline_is_open(row.1, OffsetDateTime::now_utc()) || row.2 == "revoked" {
         return Err(unauthorized());
     }
     if !row.3.iter().any(|scope| scope == "evidence:write") {
@@ -396,7 +393,7 @@ struct EvidenceObject {
     content_md5: String,
     content_type: String,
     state: String,
-    upload_deadline: DateTime<chrono::Utc>,
+    upload_deadline: OffsetDateTime,
 }
 
 async fn evidence_object(
@@ -404,7 +401,7 @@ async fn evidence_object(
     session_id: Uuid,
     object_id: Uuid,
 ) -> Result<EvidenceObject, ApiError> {
-    sqlx::query_as::<_, (i64, String, String, String, String, String, DateTime<chrono::Utc>)>(
+    sqlx::query_as::<_, (i64, String, String, String, String, String, OffsetDateTime)>(
         "SELECT e.size_bytes,e.object_key,e.sha256,e.content_md5,e.content_type,e.state,s.upload_deadline FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2",
     )
     .bind(session_id)
@@ -476,7 +473,7 @@ async fn pace_relay_bytes_before_deadline(
     state: &MultipartState,
     direction: &str,
     bytes: usize,
-    deadline: DateTime<Utc>,
+    deadline: OffsetDateTime,
 ) -> Result<(), ApiError> {
     tokio::time::timeout(
         upload_deadline_remaining(deadline)?,
@@ -513,7 +510,7 @@ async fn read_relay_body(
     body: Body,
     content_length: Option<&axum::http::HeaderValue>,
     expected_size: i64,
-    upload_deadline: DateTime<Utc>,
+    upload_deadline: OffsetDateTime,
 ) -> Result<Bytes, ApiError> {
     validate_relay_content_length(content_length, expected_size)?;
     let mut collected = Vec::with_capacity(expected_size as usize);
@@ -581,7 +578,7 @@ impl http_body::Body for RelayBody {
 fn paced_relay_stream(
     state: MultipartState,
     bytes: Bytes,
-    upload_deadline: DateTime<Utc>,
+    upload_deadline: OffsetDateTime,
 ) -> ByteStream {
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
@@ -619,7 +616,7 @@ async fn relay_single_object(
     let evidence = evidence_object(&state, session_id, object_id).await?;
     if evidence.state != "uploading"
         || evidence.size_bytes > PART_SIZE_BYTES
-        || !upload_deadline_is_open(evidence.upload_deadline, Utc::now())
+        || !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc())
         || evidence.upload_deadline != grant.upload_deadline
     {
         return Err(forbidden());
@@ -649,7 +646,7 @@ async fn relay_single_object(
     {
         return Err(integrity_error());
     }
-    if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) {
+    if !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc()) {
         return Err(forbidden());
     }
     let checksum_sha256 =
@@ -676,7 +673,9 @@ async fn relay_single_object(
     .await;
     match result {
         Err(_) => return Err(forbidden()),
-        Ok(Err(_)) if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) => {
+        Ok(Err(_))
+            if !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc()) =>
+        {
             return Err(forbidden());
         }
         Ok(Err(_)) => return Err(unavailable()),
@@ -696,7 +695,7 @@ async fn relay_multipart_part(
     let grant = grant_for_session(&state, session_id, &headers).await?;
     let evidence = evidence_object(&state, session_id, object_id).await?;
     if evidence.state != "uploading"
-        || !upload_deadline_is_open(evidence.upload_deadline, Utc::now())
+        || !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc())
         || evidence.upload_deadline != grant.upload_deadline
     {
         return Err(forbidden());
@@ -725,7 +724,7 @@ async fn relay_multipart_part(
     if STANDARD.encode(Md5::digest(&bytes)) != content_md5 {
         return Err(integrity_error());
     }
-    if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) {
+    if !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc()) {
         return Err(forbidden());
     }
     // Invalid bytes must not reserve the immutable part digest and block a
@@ -775,7 +774,9 @@ async fn relay_multipart_part(
     .await;
     match result {
         Err(_) => return Err(forbidden()),
-        Ok(Err(_)) if !upload_deadline_is_open(evidence.upload_deadline, Utc::now()) => {
+        Ok(Err(_))
+            if !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc()) =>
+        {
             return Err(forbidden());
         }
         Ok(Err(_)) => return Err(unavailable()),
@@ -864,7 +865,7 @@ async fn start_upload(
 ) -> Result<Json<MultipartStatus>, ApiError> {
     let _grant = grant_for_session(&state, session_id, &headers).await?;
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let evidence = sqlx::query_as::<_, (i64, String, String, DateTime<chrono::Utc>, String)>(
+    let evidence = sqlx::query_as::<_, (i64, String, String, OffsetDateTime, String)>(
         "SELECT e.size_bytes,e.object_key,e.state,s.upload_deadline,e.content_type FROM evidence_objects e JOIN sessions s ON s.id=e.session_id WHERE e.session_id=$1 AND e.object_id=$2 FOR UPDATE OF e",
     )
     .bind(session_id)
@@ -882,7 +883,7 @@ async fn start_upload(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| unavailable())?;
-    if !upload_deadline_is_open(evidence.3, chrono::Utc::now()) {
+    if !upload_deadline_is_open(evidence.3, OffsetDateTime::now_utc()) {
         return Err(forbidden());
     }
     if let Some((upload_id, upload_state, part_size, stale_operation, multipart_object_key)) =
@@ -1294,7 +1295,7 @@ async fn sign_part(
     valid_md5_b64(&body.content_md5)?;
     let evidence = evidence_object(&state, session_id, object_id).await?;
     if evidence.state != "uploading"
-        || !upload_deadline_is_open(evidence.upload_deadline, chrono::Utc::now())
+        || !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc())
     {
         return Err(forbidden());
     }
@@ -1329,9 +1330,12 @@ async fn sign_part(
         return Err(conflict());
     }
     tx.commit().await.map_err(|_| unavailable())?;
-    let (ttl, expires_at) =
-        crate::safe_upload_url_lifetime(grant.upload_deadline, Utc::now(), URL_TTL_SECS)
-            .ok_or_else(forbidden)?;
+    let (ttl, expires_at) = crate::safe_upload_url_lifetime(
+        grant.upload_deadline,
+        OffsetDateTime::now_utc(),
+        URL_TTL_SECS,
+    )
+    .ok_or_else(forbidden)?;
     let signed = state
         .storage
         .upload_part()
@@ -1385,7 +1389,7 @@ async fn complete_upload(
         return Err(conflict());
     }
     if evidence.state == "verified" {
-        let row = sqlx::query_as::<_, (i64, Option<DateTime<chrono::Utc>>, Option<String>)>("SELECT stored_size_bytes,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
+        let row = sqlx::query_as::<_, (i64, Option<OffsetDateTime>, Option<String>)>("SELECT stored_size_bytes,verified_at,storage_etag FROM evidence_objects WHERE session_id=$1 AND object_id=$2")
             .bind(session_id).bind(object_id).fetch_one(&state.db).await.map_err(|_| unavailable())?;
         let multipart = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT state,completed_etag FROM evidence_multipart_uploads WHERE session_id=$1 AND object_id=$2",
@@ -1406,12 +1410,12 @@ async fn complete_upload(
                 multipart_etag,
             ),
             sha256: evidence.sha256,
-            verified_at: row.1.map(|time| time.timestamp()),
+            verified_at: row.1.map(|time| time.unix_timestamp()),
             media_validation_status: "pending".into(),
             review_status: "pending".into(),
         }));
     }
-    if !upload_deadline_is_open(evidence.upload_deadline, chrono::Utc::now()) {
+    if !upload_deadline_is_open(evidence.upload_deadline, OffsetDateTime::now_utc()) {
         return Err(forbidden());
     }
     let (
@@ -1569,7 +1573,7 @@ async fn complete_upload(
         return Err(integrity_error());
     }
     let mut tx = state.db.begin().await.map_err(|_| unavailable())?;
-    let session = sqlx::query_as::<_, (String, DateTime<chrono::Utc>, i64)>(
+    let session = sqlx::query_as::<_, (String, OffsetDateTime, i64)>(
         "SELECT status,upload_deadline,revision FROM sessions WHERE id=$1 FOR UPDATE",
     )
     .bind(session_id)
@@ -1578,12 +1582,12 @@ async fn complete_upload(
     .map_err(|_| unavailable())?
     .ok_or_else(unauthorized)?;
     if session.0 == "revoked"
-        || session.1 <= chrono::Utc::now()
+        || session.1 <= OffsetDateTime::now_utc()
         || session.1 != grant.upload_deadline
     {
         return Err(forbidden());
     }
-    let verified_at: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let verified_at: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE evidence_objects SET state='verified',stored_size_bytes=$3,storage_etag=$4,verified_at=now(),updated_at=now() WHERE session_id=$1 AND object_id=$2 AND state='uploading' AND object_key=$5 RETURNING verified_at",
     )
     .bind(session_id)
@@ -1619,7 +1623,7 @@ async fn complete_upload(
         size_bytes: evidence.size_bytes as u64,
         integrity_verification: EvidenceIntegrityVerification::multipart_part_md5_etag(object_etag),
         sha256: evidence.sha256,
-        verified_at: verified_at.map(|time| time.timestamp()),
+        verified_at: verified_at.map(|time| time.unix_timestamp()),
         media_validation_status: "pending".into(),
         review_status: "pending".into(),
     }))
@@ -1924,15 +1928,15 @@ mod tests {
 
     #[test]
     fn upload_recovery_cannot_cross_the_original_deadline() {
-        let deadline = DateTime::from_timestamp(100, 0).unwrap();
+        let deadline = OffsetDateTime::from_unix_timestamp(100).unwrap();
         assert!(upload_deadline_is_open(
             deadline,
-            DateTime::from_timestamp(99, 999_999_999).unwrap()
+            deadline - time::SignedDuration::nanoseconds(1)
         ));
         assert!(!upload_deadline_is_open(deadline, deadline));
         assert!(!upload_deadline_is_open(
             deadline,
-            DateTime::from_timestamp(101, 0).unwrap()
+            OffsetDateTime::from_unix_timestamp(101).unwrap()
         ));
     }
 
