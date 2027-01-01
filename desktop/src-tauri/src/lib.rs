@@ -49,6 +49,7 @@ mod portable;
 mod recording_preview;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod reviewer_live;
+mod single_instance;
 mod update;
 #[cfg(target_os = "windows")]
 mod windows_capture;
@@ -428,9 +429,8 @@ fn process_deep_link(app: &tauri::AppHandle, value: &url::Url) {
 pub fn run() {
     installation::startup();
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_app, _argv, _cwd| {}))
+        .plugin(single_instance::init())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {

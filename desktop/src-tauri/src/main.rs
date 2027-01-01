@@ -10,6 +10,15 @@
 mod updater_probe;
 
 fn main() {
+    // Carry the upstream notice in every installer and standalone executable.
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--single-instance-license")])
+    {
+        print!("{}", include_str!("single_instance/LICENSE_MIT"));
+        return;
+    }
+
     #[cfg(all(
         target_os = "linux",
         feature = "ci-updater-qualification",

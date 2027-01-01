@@ -70,6 +70,35 @@ is optional. Verify immediate suspension under pressure and automatic staged
 recovery. Check drift within 100 ms, then repeat with four displays and
 system audio for two hours and verify p95 drift within 150 ms.
 
+## Merge and release checks
+
+Open a pull request against the current `main` branch. Wait for GitHub to
+show the required `proctoring-ci` check from GitHub Actions on the pull
+request. If the base changes, update the branch and check the new revision.
+Use the normal merge action. Stop if it requires an override.
+
+A manually dispatched workflow is useful for diagnosis.
+[GitHub excludes manual runs from required PR checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated).
+After merging, verify the automatic push run and run extended CI on the
+same `main` revision before publication. The release verifier checks both.
+
+## Service image scans
+
+The `dependency-qualification` artifact contains the full Trivy JSON for
+each runtime and a combined `report.json`. Check each image's OS, package
+count, runtime libraries and image ID. The high and critical totals count
+package findings. The combined ID list counts each advisory once across
+all three images. Compare IDs across **all** severities when changing
+distributions. Different vendor feeds can classify the same issue differently.
+
+The scanner rejects missing OS inventories, missing service libraries and
+high or critical findings with a published fix. Inspect remaining findings
+before rollout. Update the base image digests deliberately, rebuild all
+three images and rerun the scans. The media smoke tests exercise the
+packaged MP4 probe, dynamic FFmpeg libraries, audio decoding, Tesseract
+library and English language data without network access. Production
+accuracy still requires separate labelled examples.
+
 ## Rust dependency advisory scan
 
 CI runs RustSec `cargo-audit` on the workspace, entitlement service, Tauri
@@ -79,12 +108,19 @@ services now use `time` for PostgreSQL timestamps and UTC deadlines. The
 wire format still uses Unix seconds for deadlines and milliseconds for
 consent receipts.
 
-The desktop and live viewer LiveKit dependencies still require `chrono`, which RustSec flags as
-[unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
-Track the D-Bus maintenance advisories for `zbus_names`, `zvariant` and
-`zvariant_derive` alongside the desktop runtime updates. The
-Linux Secret Service compatibility test uses an isolated session to check
-legacy credential lookup, renewal, account separation and deletion.
+The desktop and live viewer still depend on `chrono` through LiveKit,
+`livekit-data-stream` and `livekit-protocol` → `pbjson-types`.
+[RustSec marks the crate unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+Review both lockfiles when upgrading LiveKit and rerun the installed
+desktop and live-view tests. Keep maintenance advisories visible in the
+RustSec report even when they have no blocking security finding.
+
+The desktop uses the session bus for single-instance handoff on Linux.
+Review the [adapted platform handlers](https://github.com/BelOAI/proctoring/tree/main/desktop/src-tauri/src/single_instance)
+against upstream Tauri security updates. Reconsider the upstream plugin
+when it can resolve maintained D-Bus dependencies. The Linux Secret Service
+compatibility test checks credential lookup, renewal, account separation
+and deletion in an isolated session.
 
 ## Rollout checklist
 
