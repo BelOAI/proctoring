@@ -4,10 +4,9 @@ use crate::participant_error::ParticipantError;
 use crate::DesktopState;
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeBackendAvailability, GazeCalibration, GazeCalibrationCollector,
-    GazeCalibrationProgress, MediaPipeGazeBackend,
+    MediaPipeGazeBackend,
 };
-use proctoring_client_core::{FailureReason, Journal};
-use proctoring_contracts::ProcessRiskPolicySpec;
+use proctoring_client_core::FailureReason;
 use proctoring_windows_capture::{
     enumerate_cameras, enumerate_displays, enumerate_microphones, CapturePacket, CaptureRuntime,
     InputEndpoint, LiveAudioTap, LiveFrameTap,
@@ -26,10 +25,7 @@ use tauri::{AppHandle, Manager, State, Window};
 
 #[path = "windows_segment_sink.rs"]
 mod segment_sink;
-pub(crate) use segment_sink::{
-    finalize_media_segment, finalize_media_segment_with_object, finalize_mp4_segment,
-    record_source_state, AdmittedRecordingWindow, SinkError, WindowsSegmentReceipt,
-};
+use segment_sink::AdmittedRecordingWindow;
 #[path = "windows_recording.rs"]
 mod recording;
 pub(crate) use recording::cleanup_confirmed_staging;
@@ -1153,7 +1149,7 @@ fn run_probe(
         system_audio,
         microphone,
     );
-    let mut runtime = match runtime {
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
             if let Ok(mut status) = snapshot.lock() {

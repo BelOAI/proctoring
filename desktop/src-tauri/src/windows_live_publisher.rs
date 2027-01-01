@@ -228,7 +228,7 @@ pub async fn windows_live_publisher_start(
     }
     let terminal_generation = state.5.fetch_add(1, Ordering::AcqRel) + 1;
     let generation = state.2.load(Ordering::Acquire);
-    let (lease_id, reservation_status, mut reservation) = {
+    let (lease_id, mut reservation) = {
         let mut task_state = state
             .0
             .lock()
@@ -289,7 +289,7 @@ pub async fn windows_live_publisher_start(
                 .map_err(|_| "Windows live publisher status is unavailable.")?
                 .clone(),
         );
-        (lease_id, reservation_status, reservation)
+        (lease_id, reservation)
     };
 
     if publish_microphone || publish_camera || publish_system_audio {
