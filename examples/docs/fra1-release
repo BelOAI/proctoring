@@ -52,6 +52,8 @@ while IFS= read -r spec; do
   spec_sha="$(jq -Sc . <<< "$spec" | sha256sum)"
   name="$(jq -r '.metadata.name' <<< "$spec")-${spec_sha:0:12}"
   if [[ "$action" == migrate ]] && ! "${kube[@]}" get job "$name" >/dev/null 2>&1; then
+    # A preceding migration may have consumed the remaining approval lifetime.
+    "${verify[@]}" --rendered "$work/objects.json"
     jq --arg name "$name" '
       .metadata.name = $name
       | del(.metadata.annotations)

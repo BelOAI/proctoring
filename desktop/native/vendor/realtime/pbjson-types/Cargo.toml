@@ -1,0 +1,50 @@
+# Local library-only adaptation of the published crate. See ../README.md.
+[package]
+publish = false
+edition = "2024"
+name = "pbjson-types"
+version = "0.9.0"
+build = "build.rs"
+exclude = ["protos/*"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Protobuf well known types with serde serialization support"
+readme = "README.md"
+keywords = [
+    "protobuf",
+    "json",
+    "serde",
+]
+categories = ["encoding"]
+license = "MIT"
+repository = "https://github.com/influxdata/pbjson"
+
+[lib]
+name = "pbjson_types"
+path = "src/lib.rs"
+
+[dependencies.bytes]
+version = "1.0"
+
+[dependencies.time]
+version = "0.3.55"
+features = ["parsing"]
+
+[dependencies.pbjson]
+version = "0.9"
+
+[dependencies.prost]
+version = "0.14"
+
+[dependencies.serde]
+version = "1.0"
+features = ["derive"]
+
+[build-dependencies.pbjson-build]
+version = "0.9"
+
+[build-dependencies.prost-build]
+version = "0.14"

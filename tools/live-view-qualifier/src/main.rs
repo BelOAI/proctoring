@@ -593,6 +593,18 @@ struct LatencyReport {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--livekit-licenses")])
+    {
+        print!(
+            "{}\n{}\n{}",
+            include_str!("../../../desktop/native/vendor/realtime/LIVEKIT-NOTICE"),
+            include_str!("../../../desktop/native/vendor/realtime/LIVEKIT-LICENSE"),
+            include_str!("../../../desktop/native/vendor/realtime/PBJSON-LICENSE")
+        );
+        return;
+    }
     let args = match parse_args() {
         Ok(Some(args)) => args,
         Ok(None) => return,

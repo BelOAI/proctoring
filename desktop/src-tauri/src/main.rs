@@ -10,6 +10,18 @@
 mod updater_probe;
 
 fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--livekit-licenses")])
+    {
+        print!(
+            "{}\n{}\n{}",
+            include_str!("../../native/vendor/realtime/LIVEKIT-NOTICE"),
+            include_str!("../../native/vendor/realtime/LIVEKIT-LICENSE"),
+            include_str!("../../native/vendor/realtime/PBJSON-LICENSE")
+        );
+        return;
+    }
     // Carry the upstream notice in every installer and standalone executable.
     if std::env::args_os()
         .skip(1)

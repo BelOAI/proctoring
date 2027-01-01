@@ -19,6 +19,21 @@ concurrency:
   group: proctoring-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  livekit-compatibility:
+    uses: ./.github/workflows/livekit-compatibility.yml
+  rollout-rehearsal:
+    name: Rehearse FRA1 rollout offline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.17.3
+      - run: python3 -m pip install PyYAML==6.0.3
+      - run: PYTHONPATH=scripts python3 -m unittest production.rehearse_fra1 production.test_pilot production.test_models -v
   native-model-fixtures:
     uses: ./.github/workflows/native-model-fixtures.yml
   updater-qualification:
@@ -626,6 +641,8 @@ jobs:
     name: proctoring-ci
     if: always()
     needs:
+      - rollout-rehearsal
+      - livekit-compatibility
       - native-model-fixtures
       - updater-qualification
       - desktop-smoke

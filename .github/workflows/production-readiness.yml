@@ -1,0 +1,73 @@
+name: Production readiness inventory
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI, Publish immutable release, Publish server and Helm chart]
+    types: [completed]
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+  actions: read
+  deployments: read
+
+jobs:
+  inventory:
+    if: >-
+      github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.name == 'Publish immutable release')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      records: ${{ steps.inventory.outputs.records }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect main, protected environments and publication records
+        id: inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          READY: ${{ vars.PRODUCTION_LAB_READY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/readiness"
+          python3 -m scripts.production.readiness --output "$RUNNER_TEMP/readiness/controls.json"
+      - name: Evaluate the latest full and server-only CI evidence without publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for scope in full server; do
+            args=()
+            if [[ "$scope" == server ]]; then args+=(--server); fi
+            report="$RUNNER_TEMP/readiness/$scope.json"
+            if python3 -I scripts/release_ci_evidence.py "${args[@]}" > "$report.tmp"; then
+              mv "$report.tmp" "$report"
+              echo "- $scope CI evidence verified for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            else
+              rm -f "$report.tmp"
+              jq -n --arg sha "$GITHUB_SHA" '{source_sha:$sha,status:"unverified"}' > "$report"
+              echo "- $scope CI evidence incomplete or unavailable for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: readiness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness/*.json
+          if-no-files-found: error
+          retention-days: 30
+  distribution:
+    needs: inventory
+    if: needs.inventory.outputs.records != '' && github.event.workflow_run.name != 'CI'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/production-distribution.yml
+    with:
+      records: ${{ needs.inventory.outputs.records }}

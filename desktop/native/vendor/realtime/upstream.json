@@ -1,0 +1,20 @@
+{
+  "livekit": {
+    "version": "0.12.1",
+    "checksum": "ebbe492c6e3f1483305b42e0b0d38daa4a09d01b627cd7072ad1cdad3af723bc",
+    "revision": "d3946c222a6fa9e87912f3fd6264fd9d8c2f19da",
+    "repository": "https://github.com/livekit/rust-sdks"
+  },
+  "livekit-data-stream": {
+    "version": "0.3.0",
+    "checksum": "708c3ab5cb2b697d0cedeebb7cd1be7593b7a8a1e26aeed57433f9235897d576",
+    "revision": "2811b4be194b091868ed83cca0603842179fed36",
+    "repository": "https://github.com/livekit/rust-sdks"
+  },
+  "pbjson-types": {
+    "version": "0.9.0",
+    "checksum": "a14e2757d877c0f607a82ce1b8560e224370f159d66c5d52eb55ea187ef0350e",
+    "revision": "48ee5989564e0ace82ad71b87736d3d1b2e0e1cd",
+    "repository": "https://github.com/influxdata/pbjson"
+  }
+}

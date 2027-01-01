@@ -5,11 +5,29 @@ signed approval authorizes the manual FRA1 release helper. The workflow does
 not deploy, sign client software, or provision infrastructure. Keep the lab
 disabled until the environment owners have approved real workloads and costs.
 
+## Inspect readiness
+
+**Production readiness inventory** runs after trusted main CI and publication
+workflows, weekly and on demand. It reports admin enforcement, environment
+policies, lab enablement, publication records and the full and server-only CI
+evidence for the current main commit. Download `readiness-RUN-ATTEMPT` for
+the three JSON reports. A successful inventory can report missing controls.
+Missing production evidence blocks rollout only. The inventory reads no lab
+credentials and submits no requests.
+
+When verified publication records exist, weekly, manual and post-publication
+runs also check the latest recorded service distribution and available desktop
+inputs in parallel. A newer server-only release retains the desktop inputs
+from the full release. A missing record is reported separately. Publications
+that predate these records cannot qualify through this workflow.
+
 ## Configure once
 
 1. Restrict the five GitHub environments below to the protected `main` branch.
-   Require independent reviewers, prevent self-review and disable bypass where
-   available. Protect workflow and verifier changes through code review.
+   Require independent reviewers, prevent self-review and disable bypass. Qualification requires a main-only deployment policy, configured
+   reviewers, self-review prevention and disabled admin bypass. Keep the
+   GitHub Actions `proctoring-ci` check enforced for admins on main. The workflow
+   checks these controls before lab access and again before signing.
 2. For each lab environment, configure the environment variable `LAB_URL`
    and an environment secret `LAB_TOKEN` with access only to its own domain.
    Use a dedicated HTTPS adapter reachable from hosted Ubuntu runners.
@@ -77,14 +95,24 @@ configuration and file pins.
 
 ## Request and collect
 
+Run `preflight` with the candidate and a blank request to verify public inputs
+without lab access. The same checks run on `start` and `collect`. They verify
+the release tag, the bytes of all seven provisioning assets, the published
+chart digest and rendered images, and the source and current Trivy results
+of all three pinned service images. Any high or critical finding blocks
+qualification, including findings without an available fix.
+
 1. Dispatch `start` with the candidate JSON and a blank request. Review each
    environment request. Record the candidate fingerprint and the request
    identifier `RUN_ID-RUN_ATTEMPT` shown in the summary. Acceptance is pending
    work. Do not rerun a start to poll for results.
 2. After all applicable labs finish, dispatch `collect` with the same inputs
    and original request identifier. A missing, pending, malformed, expired
-   or mismatched result blocks approval. Collect again once evidence is ready.
-   If inputs change, start a new request.
+   or mismatched result blocks approval. Set `wait_minutes` from 0 (one
+   request) through 270 to poll pending labs in parallel. Collection checks
+   the original successful attempt, per-domain job and receipt, candidate,
+   verifier policy and HTTPS endpoint. Start again after a policy or input
+   change, or if the original run has been rerun.
 3. Review the candidate fingerprint, private lab records, dependency findings
    and sanitized summaries before approving the final environment. The
    approval expires after at most 24 hours and never extends evidence past
@@ -95,12 +123,15 @@ configuration and file pins.
    Follow the [FRA1 instructions](../../docs/operate/deploy-with-helm.md)
    from a trusted checkout. Both migration and deployment verify the
    signature, time, target, exact chart and values, service digests and
-   rendered model pins before changing the cluster.
+   rendered model pins before changing the cluster. Use a fresh
+   `fra1-production-v2` approval. Earlier approvals lack the original request
+   receipts and cannot be reused.
 
 ## Lab API
 
 Each protected job calls `LAB_URL/v1/qualifications/{request}/{domain}`
-using bearer authentication and JSON. Redirects are refused. Responses must
+using bearer authentication. Return `Content-Type: application/json` and
+only the fields specified here. Duplicate keys and redirects are refused. Responses must
 arrive within the 60-second connection timeout and fit in 1 MiB. Run long
 work asynchronously. Use these four binding fields on every response.
 
@@ -115,8 +146,11 @@ An idempotent PUT supplies the binding and `candidate`. Persist the binding
 before accepting. Refuse conflicting requests and never start duplicate work.
 Return 200 or 202 with the binding and `"status": "accepted"`.
 
-GET must retrieve the original request without starting work. Return a
-pending or failure status until complete. For success return 200 with the
+GET must retrieve the original request without starting work. Return
+202 with the binding and `"status": "pending"` while work is in progress.
+Only this response is retried. Return an error for failures. Workstation and
+staging measurements must fit inside the request and completion interval.
+For success return 200 with the
 binding, `"result": "pass"`, integer Unix seconds in `completed_at` and
 `measurements` matching the linked domain contract. Send only the required
 measurements. The workflow retains their digest and completion time.

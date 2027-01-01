@@ -1,6 +1,7 @@
 """Contract examples only. These synthetic measurements cannot approve a deployment."""
 
 import copy
+import time
 import unittest
 
 from scripts.production import staging, workstations
@@ -38,8 +39,9 @@ def hardware():
     return {"installers": installers, "platforms": platforms}
 
 
-def deployment():
-    start = 1800000000000
+def deployment(start=None):
+    if start is None:
+        start = (int(time.time()) - 8000) * 1000
     end = start + 7200000
     counts = {"admission": 5000, "recording event": 5000, "heartbeat": 1200000,
               "archive registration": 3600000, "archive receipt": 3600000, "final manifest": 5000,
@@ -93,6 +95,7 @@ class ProductionMeasurements(unittest.TestCase):
     def test_workstations(self):
         self.check_mutations(workstations.validate, hardware(), [
             ("platforms", {}), ("installers.linux-x64", "e" * 64),
+            ("platforms.windows-x64.evidence_sha256", hardware()["installers"]["windows-x64"]),
             ("platforms.linux-x11.ssh_start_stop_submit", False),
             ("platforms.linux-wayland.operator_confirmed_prompts", 1),
             ("platforms.macos-x64.physical_devices", False),
@@ -111,7 +114,7 @@ class ProductionMeasurements(unittest.TestCase):
         ])
 
     def test_staging(self):
-        self.check_mutations(staging.validate, deployment(), [
+        self.check_mutations(staging.validate, deployment(start=1800000000000), [
             ("scope", "partitioned-docker"), ("deployments", 16), ("real_object_store", 1),
             ("recordings", 4999), ("live_viewers", 49), ("latest_first_frame_ms", 1800000000001),
             ("live.reconnected_with_frames", 49), ("live.max_frame_gap_ms", 15001),
@@ -123,8 +126,28 @@ class ProductionMeasurements(unittest.TestCase):
             ("queues.analysis.completed", 4999), ("queues.analysis.drain_ms", 0),
             ("queues.validation.observed_empty_ms", 1800007500001),
             ("failover.database_promotion.old_primary_fenced", False),
+            ("failover.database_promotion.interrupted_ms", 1800000031000),
+            ("earliest_recording_end_ms", 1800007200001),
             ("failover.api_replacement.missing_events", 1), ("failover.worker_restart.recovered_jobs", 4),
         ])
+
+    def test_authenticated_workload_interval(self):
+        start = 1800000000
+        systems = hardware()
+        workstations.validate(systems, requested_at=start, completed_at=start + 14400)
+        with self.assertRaisesRegex(ValueError, "before workstation"):
+            workstations.validate(systems, requested_at=start, completed_at=start + 14399)
+        # The queue observations fall 999 ms into the final whole second.
+        shared = deployment(start=start * 1000 + 999)
+        staging.validate(shared, requested_at=start, completed_at=start + 7500)
+        for requested, finished in [(start + 1, start + 7500), (start, start + 7499)]:
+            with self.assertRaisesRegex(ValueError, "outside the qualification"):
+                staging.validate(shared, requested_at=requested, completed_at=finished)
+        for validator, fixture in ((staging.validate, shared), (workstations.validate, systems)):
+            with self.assertRaises(ValueError):
+                validator(fixture, requested_at=start)
+            with self.assertRaises(ValueError):
+                validator(fixture, completed_at=start + 14400)
 
     def test_collectors(self):
         samples = [dict(second=i, cpu_seconds=0.4, peak_rss_bytes=i + 1) for i in range(60)]

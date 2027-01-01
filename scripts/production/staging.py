@@ -83,6 +83,7 @@ def check_queues(queues, objects, end):
 
 def check_failover(failover, start, end):
     require(isinstance(failover, dict), "missing failover measurements")
+    windows = []
     for name in ("api_replacement", "database_promotion", "worker_restart"):
         row = failover.get(name)
         require(isinstance(row, dict) and row.get("replacement_serving") is True,
@@ -90,9 +91,13 @@ def check_failover(failover, start, end):
         interrupted = count(row.get("interrupted_ms"), start)
         recovered = count(row.get("recovered_ms"), interrupted + 1)
         require(recovered <= end, "failover outside the overlapping workload")
+        windows.append((interrupted, recovered))
         count(row.get("in_flight"), 1)
         for key in ("lost_acknowledgements", "duplicate_results", "missing_events"):
             require(count(row.get(key)) == 0, "failover lost or duplicated acknowledged work")
+    windows.sort()
+    require(all(previous[1] <= current[0] for previous, current in zip(windows, windows[1:])),
+            "expected separate failover exercises")
     require(failover["database_promotion"].get("old_primary_fenced") is True,
             "old primary still writable")
     require(failover["api_replacement"].get("cursor_resumed") is True, "change cursor not resumed")
@@ -100,7 +105,7 @@ def check_failover(failover, start, end):
             == failover["worker_restart"]["in_flight"], "unfinished worker claims")
 
 
-def validate(data):
+def validate(data, *, requested_at=None, completed_at=None):
     """Reject hosted simulations, partitioned runs and incomplete staging evidence."""
     require(isinstance(data, dict) and data.get("scope") == "shared-staging"
             and data.get("real_object_store") is True and data.get("shared_livekit") is True
@@ -141,5 +146,15 @@ def validate(data):
             and count(data.get("missing_or_duplicate_intervals")) == 0,
             "missing, duplicate or inconsistent manifests")
     check_requests(data.get("phases"), objects)
-    check_queues(data.get("queues"), objects, end)
+    # The foreground cannot finish before even the first recording ends,
+    # regardless of when the common viewer interval stopped.
+    check_queues(data.get("queues"), objects, data["earliest_recording_end_ms"])
     check_failover(data.get("failover"), start, end)
+    if requested_at is not None or completed_at is not None:
+        # Lab clocks are milliseconds. The authenticated envelope uses whole
+        # Unix seconds, so a measurement in the final fraction is still valid.
+        first = min(data["latest_recording_start_ms"], data["latest_first_frame_ms"])
+        last = max(data["earliest_last_frame_ms"], data["queues"]["analysis"]["observed_empty_ms"],
+                   data["queues"]["validation"]["observed_empty_ms"])
+        require(count(requested_at, 1) * 1000 <= first and last < (count(completed_at, 1) + 1) * 1000,
+                "staging measurements outside the qualification request")
