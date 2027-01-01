@@ -14,7 +14,14 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 VENDOR = ROOT / "desktop/native/vendor/realtime"
 CHANGED = {
-    "livekit": {"Cargo.toml", "src/room/participant/local_participant.rs"},
+    "livekit": {
+        "Cargo.toml", "src/lib.rs", "src/plugin.rs", "src/room/mod.rs",
+        "src/room/participant/local_participant.rs", "src/room/publication/mod.rs",
+        "src/room/publication/remote.rs", "src/room/track/remote_audio_track.rs",
+        "src/rtc_engine/lk_runtime.rs", "src/rtc_engine/mod.rs", "src/rtc_engine/rtc_session.rs",
+        "src/utils/debouncer.rs", "src/utils/promise.rs", "src/utils/ttl_map.rs",
+        "src/utils/tx_queue.rs",
+    },
     "livekit-data-stream": {
         "Cargo.toml", "src/lib.rs", "src/info.rs", "src/outgoing/manager.rs",
     },
@@ -63,9 +70,10 @@ def source_delta(name, pin):
 
     local = VENDOR / name
     files = {p.relative_to(local).as_posix(): p.read_bytes() for p in local.rglob("*") if p.is_file()}
-    if files.keys() != published.keys():
+    added = {"src/legacy.rs"} if name == "livekit" else set()
+    if files.keys() != published.keys() | added or published.keys() & added:
         raise ValueError(f"{name} library file set changed: {files.keys() ^ published.keys()}")
-    changed = {p for p in files if files[p] != published[p]}
+    changed = {p for p in published if files[p] != published[p]}
     if changed != CHANGED[name]:
         raise ValueError(f"unexpected {name} edits: {changed ^ CHANGED[name]}")
     manifest = tomllib.loads(files["Cargo.toml"].decode())
@@ -83,11 +91,11 @@ def source_delta(name, pin):
     for key in ("dependencies", "features", "build-dependencies", "target"):
         if manifest.get(key) != original.get(key):
             raise ValueError(f"unexpected {key} in {name}")
-    for path in sorted(changed):
+    for path in sorted(changed | added):
         yield from difflib.unified_diff(
-            published[path].decode().splitlines(keepends=True),
+            published.get(path, b"").decode().splitlines(keepends=True),
             files[path].decode().splitlines(keepends=True),
-            fromfile=f"a/{name}/{path}", tofile=f"b/{name}/{path}",
+            fromfile="/dev/null" if path in added else f"a/{name}/{path}", tofile=f"b/{name}/{path}",
         )
     print(f"Verified {prefix} against {pin['revision']}")
 

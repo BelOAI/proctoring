@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -114,15 +115,7 @@ pub(super) struct TrackPublicationInner {
     events: Arc<PublicationEvents>,
 }
 
-/// Returns whether a `TrackInfo` represents a simulcasted publication.
-///
-/// `TrackInfo.simulcast` and `TrackInfo.layers` are deprecated and modern
-/// LiveKit servers no longer populate them; the authoritative source is
-/// `TrackInfo.codecs[*].layers`. We still consult the deprecated fields so
-/// older servers continue to work.
-fn is_simulcasted(info: &proto::TrackInfo) -> bool {
-    info.simulcast || info.layers.len() > 1 || info.codecs.iter().any(|c| c.layers.len() > 1)
-}
+use crate::legacy::is_simulcasted;
 
 pub(super) fn new_inner(
     info: proto::TrackInfo,

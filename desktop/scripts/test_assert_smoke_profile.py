@@ -42,6 +42,34 @@ class SmokeProfileTests(unittest.TestCase):
             self.assertEqual(result, 0, output.getvalue())
             self.assertIn("Verified isolated Tauri profile", output.getvalue())
 
+    def test_waits_for_the_schema_commit_after_the_file_appears(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with contextlib.closing(sqlite3.connect(directory / profile.DATABASE)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.executescript(
+                    "BEGIN; CREATE TABLE sessions(id TEXT); CREATE TABLE outbox(id TEXT);"
+                    "CREATE TABLE local_segments(id TEXT);"
+                )
+                with (
+                    patch.object(profile, "profile_dir", return_value=directory),
+                    patch.object(profile.time, "sleep", side_effect=lambda _: writer.commit()) as wait,
+                ):
+                    self.assertEqual(profile.main(), 0)
+                    wait.assert_called_once()
+
+    def test_corrupt_database_fails_immediately(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / profile.DATABASE).write_bytes(b"invalid database" * 32)
+            with (
+                patch.object(profile, "profile_dir", return_value=directory),
+                patch.object(profile.time, "sleep") as wait,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(profile.main(), 1)
+                wait.assert_not_called()
+
     def test_rejects_an_empty_sqlite_database_without_client_schema(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -52,7 +80,7 @@ class SmokeProfileTests(unittest.TestCase):
                 patch.object(profile, "profile_dir", return_value=directory),
                 contextlib.redirect_stderr(error),
             ):
-                result = profile.main()
+                result = profile.main(timeout=0)
 
             self.assertEqual(result, 1)
             self.assertIn("missing schema tables", error.getvalue())

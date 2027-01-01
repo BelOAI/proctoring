@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -24,11 +25,6 @@ impl<T: TxQueueItem> TxQueue<T> {
     /// Creates an empty queue.
     pub fn new() -> Self {
         Self { inner: VecDeque::new(), buffered_size: 0 }
-    }
-
-    /// Number of elements in the queue.
-    pub fn len(&self) -> usize {
-        self.inner.len()
     }
 
     /// Total size in bytes of all items currently in the queue.
@@ -59,7 +55,7 @@ impl<T: TxQueueItem> TxQueue<T> {
     /// Dequeue and discard items until the buffered size is less than or
     /// equal to the given target.
     pub fn trim(&mut self, target_buffer_size: usize) {
-        while self.buffered_size > target_buffer_size {
+        while self.buffered_size() > target_buffer_size {
             _ = self.dequeue()
         }
     }

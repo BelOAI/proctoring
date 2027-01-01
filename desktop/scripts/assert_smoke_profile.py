@@ -24,10 +24,10 @@ def profile_dir() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / IDENTIFIER
 
 
-def main() -> int:
+def main(timeout: float = 20) -> int:
     directory = profile_dir()
     database = directory / DATABASE
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + timeout
     while not database.is_file() and time.monotonic() < deadline:
         time.sleep(0.25)
     if not database.is_file():
@@ -42,31 +42,37 @@ def main() -> int:
                     except OSError as error:
                         print(f"Could not search {root}: {error}", file=sys.stderr)
         return 1
-    try:
-        with contextlib.closing(
-            sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
-        ) as connection:
-            result = connection.execute("PRAGMA integrity_check").fetchone()
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-    except sqlite3.Error as error:
-        print(f"Could not read Tauri smoke database: {error}", file=sys.stderr)
-        return 1
-    if result != ("ok",):
-        print(f"Tauri smoke database integrity check failed: {result}", file=sys.stderr)
-        return 1
+    # SQLite creates the file before the application commits its schema.
+    # Release each read snapshot between attempts so migrations can finish.
     required_tables = {"sessions", "outbox", "local_segments"}
-    missing_tables = required_tables - tables
-    if missing_tables:
-        print(
-            f"Tauri smoke profile is missing schema tables {sorted(missing_tables)}: {database}",
-            file=sys.stderr,
-        )
-        return 1
+    uri = f"{database.resolve().as_uri()}?mode=ro"
+    while True:
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as connection:
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                missing = required_tables - tables
+                if not missing:
+                    result = connection.execute("PRAGMA integrity_check").fetchone()
+                    if result != ("ok",):
+                        print(f"Tauri smoke database integrity check failed: {result}", file=sys.stderr)
+                        return 1
+                    break
+                problem = f"Tauri smoke profile is missing schema tables {sorted(missing)}: {database}"
+        except sqlite3.Error as error:
+            problem = f"Could not read Tauri smoke database: {error}"
+            if getattr(error, "sqlite_errorcode", 0) & 0xff not in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+                print(problem, file=sys.stderr)
+                return 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(problem, file=sys.stderr)
+            return 1
+        time.sleep(min(0.25, remaining))
     print(f"Verified isolated Tauri profile and SQLite database: {database}")
     return 0
 

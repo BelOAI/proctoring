@@ -146,6 +146,72 @@ class EvidenceBindingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.decode(raw)
 
+    def test_hosted_start_and_collect_bind_distinct_server_release(self):
+        server = self.candidate["server"]
+        server.update(source_sha="7"*40, run_id=43, repack={})
+        self.candidate["server_run"] = 43
+        data = self.data["staging"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,
+                GITHUB_REPOSITORY=gate.REPO, GITHUB_REF="refs/heads/main",
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_WORKFLOW_REF=f"{gate.REPO}/{gate.WORKFLOW}@refs/heads/main",
+                RESOLVED=gate.encode(self.candidate).decode(), ORIGIN="{}"), \
+                patch("http.client.HTTPSConnection") as http:
+            del os.environ["LAB_URL"], os.environ["LAB_TOKEN"]
+            output, smoke = Path(tmp)/"staging.json", Path(tmp)/"smoke.json"
+            args = ["--request", self.request, "--domain", "staging", "--output", str(output)]
+            with patch("sys.argv", ["gate", "start", *args]), \
+                    patch.dict(os.environ, GITHUB_RUN_ID="444", GITHUB_RUN_ATTEMPT="1"), \
+                    patch("time.time", return_value=data["epoch"]-1):
+                gate.main()
+            receipt = gate.decode(output.read_bytes())
+            self.assertEqual(receipt["source_sha"], server["source_sha"])
+            self.assertNotIn("endpoint_sha256", receipt)
+            self.assertNotIn("smoke", receipt)
+            output.unlink()
+            with patch("sys.argv", ["gate", "collect", *args, "--smoke", str(smoke)]), \
+                    patch.dict(os.environ, ORIGIN=gate.encode({"staging": receipt}).decode()):
+                with self.assertRaises(ValueError):
+                    gate.main()
+                # A valid report for the desktop source is not evidence for this server.
+                smoke.write_bytes(gate.encode(data))
+                with self.assertRaises(ValueError):
+                    gate.main()
+                self.assertFalse(output.exists())
+                data["sha"] = server["source_sha"]
+                smoke.write_bytes(gate.encode(data))
+                gate.main()
+            summary = gate.decode(output.read_bytes())
+            self.assertEqual(summary["smoke"], data)
+            self.assertEqual(summary["profile"], gate.staging.PROFILE)
+            self.assertEqual(summary["measurements_sha256"], gate.digest(gate.encode(data)))
+            http.assert_not_called()
+
+    def test_reject_misattributed_or_replayed_hosted_artifacts(self):
+        summary = gate.validate_result(self.candidate, "staging", self.request,
+                                       self.response("staging"), self.receipts["staging"])
+        blob = archive("staging.json", summary)
+        sha = os.environ["GITHUB_SHA"]
+        item = dict(name="qualification-staging-222-3", id=10, expired=False,
+                    digest="sha256:" + gate.digest(blob), size_in_bytes=len(blob),
+                    workflow_run=dict(id=222, head_sha=sha, repository_id=8, head_repository_id=8))
+        job = dict(name="collect / staging", run_id=222, run_attempt=3, head_sha=sha, conclusion="success",
+                   started_at=utc(summary["smoke"]["epoch"]-10), completed_at=utc(summary["completed_at"]+3))
+        with patch.dict(os.environ, GITHUB_REPOSITORY_ID="8"), \
+                patch("scripts.release_ci_evidence.pages", side_effect=lambda path, k: [job] if k == "jobs" else [item]), \
+                patch("scripts.release_ci_evidence.gh", return_value=blob):
+            gate.verify_hosted_origin(summary)
+            for obj, key, bad in (
+                (job, "name", "start / staging"), (job, "run_attempt", 2), (job, "head_sha", "9"*40),
+                (job, "run_id", 444), (job, "conclusion", "skipped"),
+                (job, "started_at", utc(summary["smoke"]["epoch"]+1)),
+                (job, "completed_at", utc(summary["completed_at"]-1)),
+                (item, "digest", "sha256:"+"9"*64), (item, "name", "qualification-staging-222-1"),
+                (item["workflow_run"], "repository_id", 9), (summary, "policy_sha", "6"*40)
+            ):
+                with self.subTest(key=key), patch.dict(obj, {key: bad}), self.assertRaises(ValueError):
+                    gate.verify_hosted_origin(summary)
+
     def test_publisher_tag_run_and_archive_must_match(self):
         repository = dict(full_name=gate.REPO, id=8)
         record = self.candidate["desktop"]
@@ -206,7 +272,7 @@ class EvidenceBindingTests(unittest.TestCase):
         now = record["issued_at"]
         for field, bad in (("approval_run", 444), ("approval_attempt", True), ("policy_sha", "4"*40),
                            ("policy_sha256", "d"*64), ("expires_at", now+gate.DAY+1),
-                           ("scope", "fra1-production-v1"), ("origin", {})):
+                           ("scope", "fra1-production-v1"), ("scope", "fra1-production-v2"), ("origin", {})):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 gate.validate_approval(record | {field: bad}, now)
         for field, bad in (("collection_run", 2), ("collection_attempt", 1), ("receipt_sha256", "e"*64),
@@ -218,6 +284,14 @@ class EvidenceBindingTests(unittest.TestCase):
                 gate.validate_approval(record | {"evidence": changed}, now)
         with patch.dict(self.candidate["desktop"], run_id=43), self.assertRaises(ValueError):
             gate.validate_candidate(self.candidate)
+        bad = deepcopy(record)
+        staging = bad["evidence"]["staging"]
+        staging["smoke"]["analysis"]["last_sample"]["verified"] -= 1
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            gate.validate_approval(bad, now)
+        staging["measurements_sha256"] = gate.digest(gate.encode(staging["smoke"]))
+        with self.assertRaisesRegex(ValueError, "Unreconciled"):
+            gate.validate_approval(bad, now)
         with patch.dict(self.candidate["server"]["images"], server="ghcr.io/beloai/proctoring-server@sha256:"+"0"*64), \
                 self.assertRaises(ValueError):
             gate.validate_candidate(self.candidate)

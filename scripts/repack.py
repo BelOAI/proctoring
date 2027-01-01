@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.parse import urlsplit
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -179,10 +180,21 @@ def package(target, source, config, out):
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     # Publish the output directory only after both the bundle and its checksums exist.
-    with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
-        staged = Path(scratch)/"output"
-        bundle(target, data, payload, staged, report)
-        staged.rename(out)
+    for attempt in range(1, 4):
+        try:
+            with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+                staged = Path(scratch)/"output"
+                bundle(target, data, payload, staged, report)
+                staged.rename(out)
+            return
+        except subprocess.CalledProcessError as error:
+            if (attempt == 3 or TARGETS[target] != "dmg"
+                    or not isinstance(error.output, bytes)
+                    or b"hdiutil: create failed - Resource busy" not in error.output):
+                raise
+            print(f"Temporary disk image busy on attempt {attempt}. Retrying in a fresh directory.",
+                  file=sys.stderr)
+            time.sleep(5)
 
 
 def bundle(target, data, payload, out, report):
@@ -204,9 +216,14 @@ def bundle(target, data, payload, out, report):
             subprocess.run(["bash","scripts/prepare-appimage-runtime.sh"],cwd=DESKTOP,check=True)
         cli = DESKTOP/"node_modules/@tauri-apps/cli/tauri.js"
         env = dict(os.environ,CARGO_TARGET_DIR=str(root),CI="true")
-        subprocess.run(["node",cli,"bundle","--ci","--no-sign","--no-binary-patching",
+        bundled = subprocess.run(["node",cli,"bundle","--ci","--no-sign","--no-binary-patching",
                         "--bundles",fmt,"--config","src-tauri/tauri.release-unsigned.conf.json"],
-                       cwd=DESKTOP,env=env,check=True)
+                       cwd=DESKTOP,env=env,stdout=subprocess.PIPE if fmt=="dmg" else None,
+                       stderr=subprocess.STDOUT if fmt=="dmg" else None)
+        if bundled.stdout:
+            sys.stdout.buffer.write(bundled.stdout)
+            sys.stdout.buffer.flush()
+        bundled.check_returncode()
         extension = {"nsis":".exe"}.get(fmt,"."+fmt)
         packages = [p for p in (exe.parent/"bundle"/fmt).iterdir() if p.suffix.lower()==extension]
         if len(packages)!=1:

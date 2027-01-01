@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -43,6 +44,7 @@ impl<K, V> TtlMap<K, V> {
     }
 
     /// Returns the number of elements in the map.
+    #[cfg(test)]
     pub fn len(&mut self) -> usize {
         self.cleanup();
         self.inner.len()

@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -263,12 +264,6 @@ impl LkRuntime {
         self.pc_factory.set_adm_recording_enabled(enabled)
     }
 
-    /// Check if ADM recording (microphone) is enabled.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn adm_recording_enabled(&self) -> bool {
-        self.pc_factory.adm_recording_enabled()
-    }
-
     /// Control whether ADM playout (speakers) is enabled.
     ///
     /// When disabled (default), playout uses synthetic mode - remote audio is
@@ -277,12 +272,6 @@ impl LkRuntime {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_adm_playout_enabled(&self, enabled: bool) {
         self.pc_factory.set_adm_playout_enabled(enabled)
-    }
-
-    /// Check if ADM playout (speakers) is enabled.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn adm_playout_enabled(&self) -> bool {
-        self.pc_factory.adm_playout_enabled()
     }
 
     // ===== Platform ADM Lifecycle Management =====
@@ -312,12 +301,6 @@ impl LkRuntime {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn platform_adm_ref_count(&self) -> i32 {
         self.pc_factory.platform_adm_ref_count()
-    }
-
-    /// Returns true if Platform ADM is currently active (ref_count > 0).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn is_platform_adm_active(&self) -> bool {
-        self.pc_factory.is_platform_adm_active()
     }
 }
 

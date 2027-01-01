@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,7 +16,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use libwebrtc::{prelude::*, stats::RtcStats};
-use livekit_protocol::{self as proto, AudioTrackFeature};
+use livekit_protocol as proto;
 
 use super::{remote_track, TrackInner};
 use crate::prelude::*;

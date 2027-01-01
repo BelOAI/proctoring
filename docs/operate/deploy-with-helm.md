@@ -172,15 +172,17 @@ For a rollback across versions, follow the
 
 Before production, complete the [release verification requirements](../reference/verification.md).
 The published v0.1.7 prerelease has virtual source coverage only. Physical
-devices and production capacity still need verification.
+devices still need verification. The hosted recording test measures functional behavior only.
 
 ## BelOAI production on FRA1
 
 Run production migrations and deployments manually on FRA1 from a trusted
-repository checkout. Obtain a fresh `fra1-production-v2` approval from the
+repository checkout. Obtain a fresh `fra1-production-v3` approval from the
 [protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md).
 The offline CI rehearsal uses disposable keys and simulated cluster operations.
 The helper runs `scripts/production/gate.py` again before each migration.
+Keep `gate.py`, `staging.py`, `pilot.py` and `publication.py` together in that
+trusted checkout. Earlier approval formats require fresh qualification.
 Install Python 3, OpenSSL, `jq`, `sha256sum` and `curl` alongside Helm and
 `kubectl`. Download the published chart package and compare its SHA-256 with
 the release record. Keep the private production values outside the checkout.

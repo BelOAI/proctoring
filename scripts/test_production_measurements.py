@@ -39,43 +39,21 @@ def hardware():
     return {"installers": installers, "platforms": platforms}
 
 
-def deployment(start=None):
+def deployment(source_sha="a"*40, start=None):
     if start is None:
-        start = (int(time.time()) - 8000) * 1000
-    end = start + 7200000
-    counts = {"admission": 5000, "recording event": 5000, "heartbeat": 1200000,
-              "archive registration": 3600000, "archive receipt": 3600000, "final manifest": 5000,
-              "publisher renewal": 50, "viewer renewal": 50, "release viewer lease": 50}
-    queues = {"foreground_finished_ms": end}
-    for name, n in (("analysis", 5000), ("validation", 3600000)):
-        queues[name] = dict(submitted=n, completed=n, pending=0, failed=0, dead_letter=0,
-                            observed_empty_ms=end + 300000, drain_ms=300000)
-    failover = {}
-    for index, name in enumerate(("api_replacement", "database_promotion", "worker_restart"), 1):
-        failover[name] = dict(replacement_serving=True, interrupted_ms=start + 30000 * index,
-                              recovered_ms=start + 30000 * index + 2000, in_flight=5,
-                              lost_acknowledgements=0, duplicate_results=0, missing_events=0)
-    failover["api_replacement"]["cursor_resumed"] = True
-    failover["database_promotion"]["old_primary_fenced"] = True
-    failover["worker_restart"]["recovered_jobs"] = 5
-    return {
-        "scope": "shared-staging", "real_object_store": True, "shared_livekit": True, "deployments": 1,
-        "raw_observations_sha256": "3" * 64, "reconciliation_sha256": "4" * 64,
-        "recordings": 5000, "live_viewers": 50, "fragment_seconds": 30,
-        "latest_recording_start_ms": start, "latest_first_frame_ms": start,
-        "earliest_recording_end_ms": end, "earliest_last_frame_ms": end,
-        "live": dict(distinct_recorded_sessions=50, renewed=50, reconnected_with_frames=50,
-                     leases_released=50, max_frame_gap_ms=15000),
-        "sources": {s: dict(objects=1200000, min_windows_per_session=240, sessions=5000,
-                            distinct_objects=1200000, verified_receipts=1200000,
-                            matched_provider_checksums=1200000, valid=1200000,
-                            target_bps_per_session=128000, uploaded_bytes=576000000000)
-                    for s in ("display", "camera", "microphone")},
-        "matched_manifests": 5000, "distinct_manifest_objects": 3600000, "missing_or_duplicate_intervals": 0,
-        "phases": {phase: dict(requests=n, unexpected_5xx=n // 1000, p95_ms=250, p99_ms=1000)
-                   for phase, n in counts.items()},
-        "queues": queues, "failover": failover,
-    }
+        start = int(time.time()) - 150
+    phases = {"admission": 4, "recording event": 4, "heartbeat": 12, "archive registration": 36,
+              "archive receipt": 36, "final manifest": 4, "publisher renewal": 6, "viewer renewal": 6,
+              "release viewer lease": 1, "revoke sharing": 1, "API": 3}
+    sample = dict(epoch=start + 120.999, verified=36, pending=0, valid=36, failed=0, jobs_pending=0,
+                  jobs_complete=4, dead_letter=0, windows=4, ocr=4, retried=0, manifests=4, deadlocks=0)
+    analysis = dict(status="pass", analysis_workers=4, screen_ocr=True, validation_drain_upper_seconds=1.2,
+                    analysis_drain_upper_seconds=2.5, peak_sampled_validation_backlog=2,
+                    peak_sampled_analysis_backlog=1, last_sample=sample)
+    return dict(shard=0, sha=source_sha, epoch=start, seconds=90, participants=4, viewers=1, objects=36,
+                decoded=890, max_gap=0.75, max_delay=0.4, bytes=300000, errors={}, analysis=analysis,
+                phases={phase: dict(requests=n, unexpected_5xx=0, p95_ms=250, p99_ms=1000)
+                        for phase, n in phases.items()})
 
 
 class ProductionMeasurements(unittest.TestCase):
@@ -114,21 +92,23 @@ class ProductionMeasurements(unittest.TestCase):
         ])
 
     def test_staging(self):
-        self.check_mutations(staging.validate, deployment(start=1800000000000), [
-            ("scope", "partitioned-docker"), ("deployments", 16), ("real_object_store", 1),
-            ("recordings", 4999), ("live_viewers", 49), ("latest_first_frame_ms", 1800000000001),
-            ("live.reconnected_with_frames", 49), ("live.max_frame_gap_ms", 15001),
-            ("sources.camera.min_windows_per_session", 239), ("sources.microphone.uploaded_bytes", 1),
-            ("sources.display.matched_provider_checksums", 1199999), ("matched_manifests", 4999),
-            ("phases.archive receipt.requests", 3599999), ("phases.admission.unexpected_5xx", 6),
-            ("phases.heartbeat.p95_ms", 250.001), ("phases.heartbeat.p99_ms", 1000.01),
-            ("phases.heartbeat.p95_ms", float("inf")), ("queues.validation.pending", True),
-            ("queues.analysis.completed", 4999), ("queues.analysis.drain_ms", 0),
-            ("queues.validation.observed_empty_ms", 1800007500001),
-            ("failover.database_promotion.old_primary_fenced", False),
-            ("failover.database_promotion.interrupted_ms", 1800000031000),
-            ("earliest_recording_end_ms", 1800007200001),
-            ("failover.api_replacement.missing_events", 1), ("failover.worker_restart.recovered_jobs", 4),
+        def validate(report):
+            staging.validate(report, source_sha="a"*40, requested_at=1800000000, completed_at=1800000120)
+
+        self.check_mutations(validate, deployment(start=1800000000), [
+            ("scope", "shared-staging"), ("shard", 1), ("sha", "b"*40), ("epoch", 1799999999),
+            ("participants", 5), ("viewers", True), ("seconds", 89), ("objects", 35),
+            ("decoded", 0), ("max_gap", 15.01), ("max_delay", 30), ("bytes", 0),
+            ("errors", {"SLO miss": 1}), ("phases", {}), ("phases.archive receipt.requests", 35),
+            ("phases.admission.unexpected_5xx", 1), ("phases.heartbeat.p95_ms", 250.001),
+            ("phases.heartbeat.p99_ms", 1000.01), ("phases.heartbeat.p95_ms", float("inf")),
+            ("phases.publisher renewal.requests", 0), ("phases.release viewer lease.requests", 0),
+            ("analysis.status", "pending"), ("analysis.screen_ocr", 1),
+            ("analysis.last_sample.pending", True), ("analysis.last_sample.jobs_complete", 3),
+            ("analysis.last_sample.verified", 35), ("analysis.last_sample.ocr", 3),
+            ("analysis.last_sample.deadlocks", 1), ("analysis.last_sample.manifests", 3),
+            ("analysis.validation_drain_upper_seconds", 301), ("analysis.last_sample.epoch", 1800000121),
+            ("analysis.last_sample.epoch", 1800000089), ("analysis.last_sample.dead_letter", 1),
         ])
 
     def test_authenticated_workload_interval(self):
@@ -137,23 +117,17 @@ class ProductionMeasurements(unittest.TestCase):
         workstations.validate(systems, requested_at=start, completed_at=start + 14400)
         with self.assertRaisesRegex(ValueError, "before workstation"):
             workstations.validate(systems, requested_at=start, completed_at=start + 14399)
-        # The queue observations fall 999 ms into the final whole second.
-        shared = deployment(start=start * 1000 + 999)
-        staging.validate(shared, requested_at=start, completed_at=start + 7500)
-        for requested, finished in [(start + 1, start + 7500), (start, start + 7499)]:
-            with self.assertRaisesRegex(ValueError, "outside the qualification"):
-                staging.validate(shared, requested_at=requested, completed_at=finished)
-        for validator, fixture in ((staging.validate, shared), (workstations.validate, systems)):
+        for partial in (dict(requested_at=start), dict(completed_at=start + 14400)):
             with self.assertRaises(ValueError):
-                validator(fixture, requested_at=start)
+                workstations.validate(systems, **partial)
+        report = deployment(start=start)
+        staging.validate(report, source_sha="a"*40, requested_at=start, completed_at=start + 120)
+        for requested, finished in [(start + 1, start + 120), (start, start + 119), (start, start + 89)]:
             with self.assertRaises(ValueError):
-                validator(fixture, completed_at=start + 14400)
+                staging.validate(report, source_sha="a"*40, requested_at=requested, completed_at=finished)
 
     def test_collectors(self):
         samples = [dict(second=i, cpu_seconds=0.4, peak_rss_bytes=i + 1) for i in range(60)]
         self.assertEqual(workstations.sample_minutes(samples), {"cpu_percent": [10.0], "peak_rss_bytes": [60]})
         with self.assertRaises(ValueError):
             workstations.sample_minutes(samples[1:])
-        rows = (dict(phase="heartbeat", elapsed_ms=i, unexpected_5xx=i == 100) for i in range(101))
-        self.assertEqual(staging.summarize_requests(rows)["heartbeat"],
-                         dict(requests=101, p95_ms=95, p99_ms=99, unexpected_5xx=1))

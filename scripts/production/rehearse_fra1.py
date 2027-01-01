@@ -207,6 +207,17 @@ class RolloutRehearsal(unittest.TestCase):
             gate.seal(self.approval, self.record | {"expires_at": 1})
         self.assertEqual(self.invoke("deploy", "expired approval"), [])
 
+    def test_offline_helper_rechecks_signed_hosted_results(self):
+        changed = deepcopy(self.record)
+        summary = changed["evidence"]["staging"]
+        summary["smoke"]["decoded"] = 0
+        summary["measurements_sha256"] = gate.digest(gate.encode(summary["smoke"]))
+        with patch.dict(os.environ, APPROVAL_KEY_PEM=self.private):
+            gate.seal(self.approval, changed)
+            self.assertEqual(self.invoke("migrate", "Incomplete live or upload observations"), [])
+            gate.seal(self.approval, self.record | {"scope": "fra1-production-v2"})
+            self.assertEqual(self.invoke("deploy", "Invalid approval scope"), [])
+
     def test_refuse_signed_settings_inconsistent_with_approved_pins(self):
         # Even exact file hashes cannot authorize different services or detector bytes.
         for override, message in [

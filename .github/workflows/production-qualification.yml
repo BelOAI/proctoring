@@ -33,6 +33,7 @@ jobs:
     outputs:
       candidate: ${{ steps.inputs.outputs.candidate }}
       domains: ${{ steps.inputs.outputs.domains }}
+      lab_domains: ${{ steps.inputs.outputs.lab_domains }}
       origin: ${{ steps.inputs.outputs.origin }}
       request: ${{ steps.inputs.outputs.request }}
     steps:
@@ -73,6 +74,19 @@ jobs:
           echo "request=$request" >> "$GITHUB_OUTPUT"
           echo "Lab request $request. Only a signed approval from collection qualifies a rollout." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Save validated public inputs for automatic collection
+        if: inputs.operation == 'start'
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: printf '%s' "$CANDIDATE" > "$RUNNER_TEMP/candidate.json"
+      - uses: actions/upload-artifact@v6
+        if: inputs.operation == 'start'
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 7
+
   distribution:
     needs: resolve
     permissions:
@@ -94,7 +108,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Verify reviewers, self-review prevention, branch restrictions and admin protection
+      - name: Require green main CI, branch restrictions and admin protection
         env:
           GH_TOKEN: ${{ github.token }}
           DOMAINS: ${{ needs.resolve.outputs.domains }}
@@ -108,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        domain: ${{ fromJSON(needs.resolve.outputs.domains) }}
+        domain: ${{ fromJSON(needs.resolve.outputs.lab_domains) }}
     environment: qualification-${{ matrix.domain }}
     runs-on: ubuntu-24.04
     timeout-minutes: 280
@@ -136,8 +150,52 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  staging:
+    needs: [resolve, distribution, controls]
+    if: inputs.operation == 'start' || inputs.operation == 'collect'
+    name: ${{ inputs.operation }} / staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: qualification-staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        if: inputs.operation == 'collect'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check the published images with four recordings and one viewer
+        if: inputs.operation == 'collect'
+        env:
+          RESOLVED: ${{ needs.resolve.outputs.candidate }}
+        run: python3 -m scripts.production.hosted_smoke --output "$RUNNER_TEMP/live-smoke.json"
+      - name: Bind the hosted test to this request and attempt
+        env:
+          RESOLVED: ${{ needs.resolve.outputs.candidate }}
+          ORIGIN: ${{ needs.resolve.outputs.origin }}
+          OPERATION: ${{ inputs.operation }}
+          REQUEST: ${{ needs.resolve.outputs.request }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$OPERATION" == collect ]]; then args+=(--smoke "$RUNNER_TEMP/live-smoke.json"); fi
+          python3 -m scripts.production.gate "$OPERATION" --domain staging --request "$REQUEST" \
+            "${args[@]}" --output "$RUNNER_TEMP/staging.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: qualification-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging.json
+          if-no-files-found: error
+          retention-days: 7
+
   approve:
-    needs: [resolve, lab]
+    needs: [resolve, lab, staging]
     if: inputs.operation == 'collect'
     runs-on: ubuntu-24.04
     environment: production-approval
@@ -154,14 +212,15 @@ jobs:
           pattern: qualification-*-${{ github.run_id }}-${{ github.run_attempt }}
           merge-multiple: true
           path: ${{ runner.temp }}/evidence
-      - name: Recheck repository controls after waiting for labs and reviewer
+      - name: Recheck repository controls after collecting lab results
         env:
           GH_TOKEN: ${{ github.token }}
           DOMAINS: ${{ needs.resolve.outputs.domains }}
           READY: ${{ vars.PRODUCTION_LAB_READY }}
         run: python3 -m scripts.production.readiness --require-controls
-      - name: Issue a time-limited approval for the reviewed deployment
+      - name: Issue a time-limited approval for the verified deployment
         env:
+          GH_TOKEN: ${{ github.token }}
           APPROVAL_KEY_PEM: ${{ secrets.APPROVAL_KEY_PEM }}
           RESOLVED: ${{ needs.resolve.outputs.candidate }}
           ORIGIN: ${{ needs.resolve.outputs.origin }}

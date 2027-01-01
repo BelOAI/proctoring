@@ -4,61 +4,50 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import zipfile
 
-from scripts.production import gate
-from scripts.release_ci_evidence import api, pages
+from scripts.production import environment_policy as policy, gate
+from scripts.release_ci_evidence import api, git, pages
 
-ROOT = f"repos/{gate.REPO}"
-ERRORS = (KeyError, TypeError, ValueError, IndexError, OSError, subprocess.CalledProcessError)
-
-
-def branch_ok(branch):
-    checks = branch["protection"]["required_status_checks"]
-    return (branch["protected"] is True and checks["enforcement_level"] == "everyone"
-            and {"context": "proctoring-ci", "app_id": 15368} in checks["checks"])
+ROOT = policy.ROOT
+ERRORS = (KeyError, TypeError, ValueError, IndexError, AttributeError, OSError,
+          subprocess.CalledProcessError, zipfile.BadZipFile)
 
 
-def environment_ok(env):
-    rules = env["protection_rules"]
-    reviewed = any(r["type"] == "required_reviewers" and r.get("prevent_self_review") is True
-                   and r.get("reviewers") for r in rules)
-    if not reviewed or env.get("can_admins_bypass") is not False:
-        return False
-    policy = env["deployment_branch_policy"]
-    if not isinstance(policy, dict):
-        return False
-    if policy.get("custom_branch_policies") is True:
-        rules = api(f"{ROOT}/environments/{env['name']}/deployment-branch-policies")
-        return (rules["total_count"] == 1 and len(rules["branch_policies"]) == 1
-                and rules["branch_policies"][0].get("type") == "branch"
-                and rules["branch_policies"][0]["name"] == "main")
-    # For "protected branches only", ensure main is the only protected branch.
-    protected = api(f"{ROOT}/branches?protected=true&per_page=2")
-    return (policy.get("protected_branches") is True and len(protected) == 1
-            and protected[0]["name"] == "main")
-
-
-def controls(domains):
-    checks = {"Lab enabled by owner": os.getenv("READY") == "true"}
+def verified(check, *args):
     try:
-        checks["Main check enforced for admins"] = branch_ok(api(f"{ROOT}/branches/main"))
+        return check(*args) is True
     except ERRORS:
-        checks["Main check enforced for admins"] = False
+        return False
+
+
+def controls(domains, mode="qualification", ci=None):
+    sha = os.getenv("GITHUB_SHA")
+    checks = {"GitHub API credential present": bool(os.getenv("GH_TOKEN", "").strip())}
+    if mode != "probe":
+        checks["Lab enabled by owner"] = os.getenv("READY") == "true"
+    checks["Trusted workflow and checkout"] = verified(
+        lambda: policy.workflow_ok(os.environ, mode, git("rev-parse", "HEAD")))
     names = ["qualification-" + d for d in domains] + ["production-approval"]
     try:
         existing = {e["name"] for e in pages(f"{ROOT}/environments", "environments")}
     except ERRORS:
         existing = set()
     for name in names:
-        try:
-            checks[name] = name in existing and environment_ok(api(f"{ROOT}/environments/{name}"))
-        except ERRORS:
-            checks[name] = False
+        checks[name] = name in existing and verified(
+            lambda: policy.environment_ok(name, api(f"{ROOT}/environments/{name}"), api))
+    if ci is None:
+        ci = {}
+    ci["verified"] = verified(policy.push_ci, sha, api, pages, ci)
+    checks["Latest main push CI passed on the exact workflow revision"] = ci["verified"]
+    # Read the branch last, including on the final check just before signing.
+    checks["Current main revision and CI enforced for admins"] = verified(
+        lambda: policy.branch_ok(api(f"{ROOT}/branches/main"), sha))
     return checks
 
 
-def inventory():
-    checks = controls(gate.DOMAINS)
+def inventory(ci=None):
+    checks = controls(gate.DOMAINS, "inventory", ci)
     publications = {}
     # An old successful publication may predate the immutable publication record.
     for workflow in ("release", "server-release"):
@@ -82,33 +71,43 @@ def inventory():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--require-controls", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--require-controls", action="store_true")
+    modes.add_argument("--probe", action="store_true", help="Check all environments without enabling labs")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     gate.require(os.environ["GITHUB_REPOSITORY"] == gate.REPO, "Unexpected repository")
-    if args.require_controls:
+    ci = {}
+    mode = "probe" if args.probe else "qualification" if args.require_controls else "inventory"
+    if mode != "inventory":
         requested = json.loads(os.environ["DOMAINS"])
-        gate.require(requested in [list(gate.DOMAINS), [d for d in gate.DOMAINS if d != "models"]],
+        gate.require(requested == list(gate.DOMAINS) or
+                     (args.require_controls and requested == [d for d in gate.DOMAINS if d != "models"]),
                      "Unexpected lab scope")
-        checks = controls(requested)
+        checks = controls(requested, mode, ci)
     else:
-        checks, records = inventory()
+        checks, records = inventory(ci)
         if records and os.getenv("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                 print("records=" + gate.encode(records).decode(), file=out)
     report = dict(repository=gate.REPO, source_sha=os.environ["GITHUB_SHA"],
                   workflow_run=os.environ["GITHUB_RUN_ID"], checks=checks,
-                  grants_approval=False)
+                  mode=mode, push_ci=ci, lab_credentials_inspected=False, grants_approval=False)
     if args.output:
         args.output.write_bytes(gate.encode(report))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print("### Production prerequisites\n\n| Control | Status |\n|---|---|", file=out)
         for name, ok in checks.items():
             print(f"| {name} | {'Verified' if ok else 'Missing or unverified'} |", file=out)
-        print("\nInventory only. A signed approval and candidate-specific lab evidence are required. "
+        if "run_id" in ci:
+            url = f"https://github.com/{gate.REPO}/actions/runs/{ci['run_id']}/attempts/{ci['attempt']}"
+            print(f"\n[Main push CI, attempt {ci['attempt']}]({url})", file=out)
+        if args.probe:
+            print("\nThis probe excludes lab enablement and does not request measurements.", file=out)
+        print("\nThese checks grant no approval. A signed approval and candidate-specific lab evidence are required. "
               "Model checks apply only to enabled models. A full publication can also supply the server. "
-              "Secrets and private endpoints are never read by the inventory.", file=out)
-    if args.require_controls and not all(checks.values()):
+              "Lab credentials, private endpoints and signing keys are not inspected.", file=out)
+    if mode != "inventory" and not all(checks.values()):
         raise SystemExit("Missing protected controls. See the job summary.")
 
 

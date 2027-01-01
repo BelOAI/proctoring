@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -1872,9 +1873,9 @@ impl SessionInner {
                 };
                 dc_ref.lock().replace(data_channel);
             }
-            RtcEvent::Offer { offer, target: _ } => {
+            RtcEvent::Offer { offer, target } => {
                 // Send the publisher offer to the server
-                log::debug!("sending publisher offer: {:?}", offer);
+                log::debug!("sending publisher offer for {target:?}");
                 self.signal_client
                     .send(proto::signal_request::Message::Offer(proto::SessionDescription {
                         r#type: "offer".to_string(),
@@ -1884,7 +1885,8 @@ impl SessionInner {
                     }))
                     .await;
             }
-            RtcEvent::Track { mut streams, track, transceiver, target: _ } => {
+            RtcEvent::Track { mut streams, track, transceiver, target } => {
+                log::trace!("received track on {target:?}");
                 if !streams.is_empty() {
                     let stream = streams.remove(0);
                     let mid = transceiver.mid().unwrap_or_default();
@@ -1946,14 +1948,9 @@ impl SessionInner {
         encryption_type: proto::encryption::Type,
     ) {
         let send_result = match value {
-            proto::data_packet::Value::User(user) => {
-                // Participant SID and identity used to be defined on user packet, but
-                // they have been moved to the packet root. For backwards compatibility,
-                // we take the user packet's values if the top-level fields are not set.
-                let participant_sid =
-                    participant_sid.or_else(|| user.participant_sid.try_into().ok());
-                let participant_identity =
-                    participant_identity.or_else(|| user.participant_identity.try_into().ok());
+            proto::data_packet::Value::User(mut user) => {
+                let (participant_sid, participant_identity) =
+                    crate::legacy::sender(participant_sid, participant_identity, &mut user);
                 self.emitter.send(SessionEvent::Data {
                     kind,
                     participant_sid,

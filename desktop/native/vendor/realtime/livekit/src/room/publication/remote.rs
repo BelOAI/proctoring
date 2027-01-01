@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -22,10 +23,6 @@ use crate::{e2ee::EncryptionType, prelude::*, track::VideoQuality};
 
 type SubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
 type UnsubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
-type SubscriptionStatusChangedHandler =
-    Box<dyn Fn(RemoteTrackPublication, SubscriptionStatus, SubscriptionStatus) + Send>; // old_status, new_status
-type PermissionStatusChangedHandler =
-    Box<dyn Fn(RemoteTrackPublication, PermissionStatus, PermissionStatus) + Send>; // old_status, new_status
 type SubscriptionUpdateNeededHandler = Box<dyn Fn(RemoteTrackPublication, bool) + Send>;
 type EnabledStatusChangedHandler = Box<dyn Fn(RemoteTrackPublication, bool) + Send>;
 type VideoDimensionsChangedHandler = Box<dyn Fn(RemoteTrackPublication, TrackDimension) + Send>;
@@ -35,8 +32,6 @@ type VideoQualityChangedHandler = Box<dyn Fn(RemoteTrackPublication, VideoQualit
 struct RemoteEvents {
     subscribed: Mutex<Option<SubscribedHandler>>,
     unsubscribed: Mutex<Option<UnsubscribedHandler>>,
-    subscription_status_changed: Mutex<Option<SubscriptionStatusChangedHandler>>,
-    permission_status_changed: Mutex<Option<PermissionStatusChangedHandler>>,
     subscription_update_needed: Mutex<Option<SubscriptionUpdateNeededHandler>>,
     enabled_status_changed: Mutex<Option<EnabledStatusChangedHandler>>,
     video_dimensions_changed: Mutex<Option<VideoDimensionsChangedHandler>>,
@@ -96,9 +91,6 @@ impl RemoteTrackPublication {
     /// the track is being unsubscribed.
     /// We register the mute events from the track here so we can forward them.
     pub(crate) fn set_track(&self, track: Option<RemoteTrack>) {
-        let old_subscription_state = self.subscription_status();
-        let old_permission_state = self.permission_status();
-
         let prev_track = self.track();
 
         if let Some(prev_track) = prev_track {
@@ -116,37 +108,6 @@ impl RemoteTrackPublication {
         if let Some(track) = track {
             if let Some(subscribed) = self.remote.events.subscribed.lock().as_ref() {
                 subscribed(self.clone(), track);
-            }
-        }
-
-        self.emit_subscription_update(old_subscription_state);
-        self.emit_permission_update(old_permission_state);
-    }
-
-    pub(crate) fn emit_subscription_update(&self, old_subscription_state: SubscriptionStatus) {
-        if old_subscription_state != self.subscription_status() {
-            if let Some(subscription_status_changed) =
-                self.remote.events.subscription_status_changed.lock().as_ref()
-            {
-                subscription_status_changed(
-                    self.clone(),
-                    old_subscription_state,
-                    self.subscription_status(),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn emit_permission_update(&self, old_permission_state: PermissionStatus) {
-        if old_permission_state != self.permission_status() {
-            if let Some(subscription_permission_changed) =
-                self.remote.events.permission_status_changed.lock().as_ref()
-            {
-                subscription_permission_changed(
-                    self.clone(),
-                    old_permission_state,
-                    self.permission_status(),
-                );
             }
         }
     }
@@ -199,20 +160,6 @@ impl RemoteTrackPublication {
         *self.remote.events.unsubscribed.lock() = Some(Box::new(f));
     }
 
-    pub(crate) fn on_subscription_status_changed(
-        &self,
-        f: impl Fn(RemoteTrackPublication, SubscriptionStatus, SubscriptionStatus) + Send + 'static,
-    ) {
-        *self.remote.events.subscription_status_changed.lock() = Some(Box::new(f));
-    }
-
-    pub(crate) fn on_permission_status_changed(
-        &self,
-        f: impl Fn(RemoteTrackPublication, PermissionStatus, PermissionStatus) + Send + 'static,
-    ) {
-        *self.remote.events.permission_status_changed.lock() = Some(Box::new(f));
-    }
-
     pub(crate) fn on_subscription_update_needed(
         &self,
         f: impl Fn(RemoteTrackPublication, bool) + Send + 'static,
@@ -242,9 +189,6 @@ impl RemoteTrackPublication {
     }
 
     pub fn set_subscribed(&self, subscribed: bool) {
-        let old_subscription_state = self.subscription_status();
-        let old_permission_state = self.permission_status();
-
         {
             let mut info = self.remote.info.write();
             info.subscribed = subscribed;
@@ -265,9 +209,6 @@ impl RemoteTrackPublication {
         {
             subscription_update_needed(self.clone(), subscribed);
         }
-
-        self.emit_subscription_update(old_subscription_state);
-        self.emit_permission_update(old_permission_state);
     }
 
     /// For tracks that support simulcasting, adjust subscribed quality.

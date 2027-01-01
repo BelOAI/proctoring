@@ -10,7 +10,7 @@ for attempt in 1 2 3; do
     exit 0
   fi
 
-  if ! grep -Fq "hdiutil: couldn't eject" "$log_file"; then
+  if ! grep -Fq -e "hdiutil: couldn't eject" -e "hdiutil: create failed - Resource busy" "$log_file"; then
     exit 1
   fi
 

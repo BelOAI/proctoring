@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -760,10 +761,6 @@ impl EngineInner {
                     segments,
                 });
             }
-            SessionEvent::SipDTMF { participant_identity, code, digit } => {
-                let _ =
-                    self.engine_tx.send(EngineEvent::SipDTMF { participant_identity, code, digit });
-            }
             SessionEvent::RpcRequest {
                 caller_identity,
                 request_id,
@@ -893,7 +890,7 @@ impl EngineInner {
     /// When waiting for reconnection, it ensures we're always using the latest session.
     async fn wait_reconnection(
         &self,
-    ) -> EngineResult<(RwLockReadGuard<EngineHandle>, AsyncRwLockReadGuard<()>)> {
+    ) -> EngineResult<(RwLockReadGuard<'_, EngineHandle>, AsyncRwLockReadGuard<'_, ()>)> {
         let r_lock = self.reconnecting_lock.read().await;
         let running_handle = self.running_handle.read();
 

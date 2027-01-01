@@ -21,16 +21,18 @@ import zipfile
 from urllib.parse import urlsplit
 
 if __package__:
+    from . import staging
     from .publication import COMPONENTS, decode, digest_map, positive_id, require, valid_hex, validate_record
 else:
     # FRA1 invokes the trusted file with python -I, outside a package.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import staging
     from publication import COMPONENTS, decode, digest_map, positive_id, require, valid_hex, validate_record
 
 REPO = "BelOAI/proctoring"
 WORKFLOW = ".github/workflows/production-qualification.yml"
 ACTIONS = f"repos/{REPO}/actions"
-SCOPE = "fra1-production-v2"
+SCOPE = "fra1-production-v3"
 DOMAINS = ("workstations", "staging", "models", "pilot")
 CLIENTS = {"windows-x64", "macos-arm64", "macos-x64", "linux-x64"}
 DAY = 86400
@@ -52,6 +54,12 @@ def policy_digest():
              root / "scripts/dependency_report.py", root / "examples/docs/fra1-release"]
     paths.extend(p for p in (root / "scripts/production").glob("*.py")
                  if not p.name.startswith(("test_", "rehearse_")))
+    bench = root / "scripts/live-archive-bench"
+    paths.extend(p for p in bench.glob("*") if p.suffix in {".py", ".sh", ".yml", ".sql"})
+    paths.append(bench / "image/Dockerfile")
+    paths.extend(root / "scripts" / name for name in (
+        "fmp4_linux_e2e.py", "fmp4_e2e_oidc.py", "synthetic_control_load.py",
+        "live_view_linux_e2e.py", "live_view_linux_e2e_compose.yml", "live_view_linux_e2e_livekit.yml"))
     return digest(encode({p.relative_to(root).as_posix(): digest(p.read_bytes()) for p in paths}))
 
 
@@ -153,21 +161,31 @@ def domains(candidate):
     return [d for d in DOMAINS if d != "models" or candidate["enabled_models"]]
 
 
+def lab_domains(candidate):
+    return [d for d in domains(candidate) if d != "staging"]
+
+
 def binding(candidate, domain, request):
     require(domain in domains(candidate) and isinstance(request, str)
             and re.fullmatch(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}", request),
             "Wrong qualification request")
-    return dict(repository=REPO, request=request, domain=domain,
-                candidate_sha256=digest(encode(candidate)))
+    fields = dict(repository=REPO, request=request, domain=domain,
+                  candidate_sha256=digest(encode(candidate)))
+    if domain == "staging":
+        fields.update(profile=staging.PROFILE, source_sha=candidate["server"]["source_sha"])
+    return fields
 
 
 def validate_receipt(candidate, domain, request, receipt, policy, now):
     expected = binding(candidate, domain, request)
-    require(isinstance(receipt, dict) and set(receipt) == set(expected) | {
-            "requested_at", "endpoint_sha256", "policy_sha", "policy_sha256", "status"}
+    keys = set(expected) | {"requested_at", "policy_sha", "policy_sha256", "status"}
+    if domain != "staging":
+        keys.add("endpoint_sha256")
+    require(isinstance(receipt, dict) and set(receipt) == keys
             and all(receipt[k] == v for k, v in expected.items()) and receipt["status"] == "accepted"
             and receipt["policy_sha256"] == policy and valid_hex(receipt["policy_sha"], 40)
-            and valid_hex(receipt["endpoint_sha256"]) and positive_id(receipt["requested_at"])
+            and (domain == "staging" or valid_hex(receipt["endpoint_sha256"]))
+            and positive_id(receipt["requested_at"])
             and receipt["requested_at"] <= now, "Invalid or mismatched request receipt")
 
 
@@ -213,17 +231,21 @@ def validate_result(candidate, domain, request, result, receipt):
     expected = binding(candidate, domain, request)
     require(isinstance(result, dict) and set(result) == set(expected) | {"result", "completed_at", "measurements"}
             and all(result[k] == v for k, v in expected.items()) and result["result"] == "pass",
-            "Lab did not confirm this request and artifact set")
+            "Evidence does not confirm this request and artifact set")
     completed = result["completed_at"]
     require(positive_id(completed) and receipt["requested_at"] <= completed and 0 <= now - completed < 7*DAY,
             "Measurements predate the request, expired or are in the future")
     data = result["measurements"]
     require(isinstance(data, dict), "Missing measured results")
-    validator = importlib.import_module(f"{__package__}.{domain}")
-    if domain in ("workstations", "staging"):
-        validator.validate(data, requested_at=receipt["requested_at"], completed_at=completed)
+    if domain == "staging":
+        staging.validate(data, source_sha=expected["source_sha"],
+                         requested_at=receipt["requested_at"], completed_at=completed)
     else:
-        validator.validate(data)
+        validator = importlib.import_module(f"{__package__}.{domain}")
+        if domain == "workstations":
+            validator.validate(data, requested_at=receipt["requested_at"], completed_at=completed)
+        else:
+            validator.validate(data)
     if domain in ("pilot", "workstations"):
         require(data["installers"] == candidate["installers"], "Wrong signed packages")
     if domain == "pilot":
@@ -239,8 +261,11 @@ def validate_result(candidate, domain, request, result, receipt):
         require(data["enabled_models"] == candidate["enabled_models"]
                 and digest(encode(data["profiles"])) == candidate["model_profile_sha256"],
                 "Model pins or acceptance criteria differ")
-    return dict(expected, completed_at=completed, measurements_sha256=digest(encode(data)),
-                receipt_sha256=digest(encode(receipt)), **collection())
+    summary = dict(expected, completed_at=completed, measurements_sha256=digest(encode(data)),
+                   receipt_sha256=digest(encode(receipt)), **collection())
+    if domain == "staging":
+        summary["smoke"] = data
+    return summary
 
 
 def wait_minutes(value, start):
@@ -251,6 +276,7 @@ def wait_minutes(value, start):
 
 def exchange(candidate, domain, request, start, receipt=None, wait="0"):
     """Only retry explicit bound pending responses from the same protected endpoint."""
+    require(domain in lab_domains(candidate), "Only external lab domains can contact a lab")
     minutes = wait_minutes(wait, start)
     url = os.environ["LAB_URL"].rstrip("/")
     endpoint = urlsplit(url)
@@ -300,6 +326,43 @@ def exchange(candidate, domain, request, start, receipt=None, wait="0"):
         time.sleep(min(30 if minutes == 1 else 60, max(0, deadline - time.monotonic())))
 
 
+def hosted(candidate, request, start, receipt, smoke):
+    """Only the collection job runs the smoke. Start binds the candidate and policy."""
+    expected = binding(candidate, "staging", request)
+    current = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    if start:
+        require(request == current and receipt is None and smoke is None, "Invalid hosted start")
+        return dict(expected, status="accepted", requested_at=int(time.time()),
+                    policy_sha=os.environ["GITHUB_SHA"], policy_sha256=policy_digest())
+    require(request.split("-")[0] != os.environ["GITHUB_RUN_ID"]
+            and smoke is not None and smoke.is_file() and not smoke.is_symlink()
+            and 0 < smoke.stat().st_size < 100_000, "Missing or invalid hosted smoke")
+    result = dict(expected, result="pass", completed_at=int(time.time()),
+                  measurements=decode(smoke.read_bytes()))
+    return validate_result(candidate, "staging", request, result, receipt)
+
+
+def verify_hosted_origin(summary):
+    """Require fresh evidence from this attempt, even when a workflow is rerun."""
+    from scripts.release_ci_evidence import pages
+
+    run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+    path = f"{ACTIONS}/runs/{run_id}"
+    matches = [job for job in pages(f"{path}/attempts/{attempt}/jobs", "jobs")
+               if job["name"] == "collect / staging"]
+    require(len(matches) == 1 and matches[0]["run_id"] == run_id and matches[0]["run_attempt"] == attempt
+            and matches[0]["conclusion"] == "success" and matches[0]["head_sha"] == os.environ["GITHUB_SHA"],
+            "Missing successful hosted collection job")
+    start, end = (datetime.fromisoformat(matches[0][key].replace("Z", "+00:00")).timestamp()
+                  for key in ("started_at", "completed_at"))
+    require(start <= summary["smoke"]["epoch"] < summary["completed_at"] <= end,
+            "Smoke does not belong to this collection job")
+    run = dict(id=run_id, head_sha=os.environ["GITHUB_SHA"], repository=dict(id=int(os.environ["GITHUB_REPOSITORY_ID"])))
+    items = pages(f"{path}/artifacts", "artifacts")
+    original = artifact(run, items, f"qualification-staging-{run_id}-{attempt}", "staging.json")
+    require(encode(original) == encode(summary), "Different hosted artifact in approval")
+
+
 def validate_approval(record, now):
     """Recheck all invariants before signing and after verifying the signed bytes."""
     require(isinstance(record, dict) and set(record) == {
@@ -324,11 +387,19 @@ def validate_approval(record, now):
         expected = dict(binding(candidate, domain, request), receipt_sha256=digest(encode(receipt)),
                         collection_run=record["approval_run"], collection_attempt=record["approval_attempt"],
                         policy_sha=record["policy_sha"])
-        require(isinstance(summary, dict) and set(summary) == set(expected) | {"measurements_sha256", "completed_at"}
+        keys = set(expected) | {"measurements_sha256", "completed_at"}
+        if domain == "staging":
+            keys.add("smoke")
+        require(isinstance(summary, dict) and set(summary) == keys
                 and all(type(summary[k]) is type(v) and summary[k] == v for k, v in expected.items())
                 and valid_hex(summary["measurements_sha256"]) and positive_id(summary["completed_at"])
                 and receipt["requested_at"] <= summary["completed_at"] <= issued
                 and expires <= summary["completed_at"] + 7 * DAY, "Mismatched or expired evidence")
+        if domain == "staging":
+            require(digest(encode(summary["smoke"])) == summary["measurements_sha256"],
+                    "Hosted smoke digest mismatch")
+            staging.validate(summary["smoke"], source_sha=expected["source_sha"],
+                             requested_at=receipt["requested_at"], completed_at=summary["completed_at"])
     require(len(start_shas) == 1 and int(request.split("-")[0]) != record["approval_run"],
             "Start and collection must be distinct workflow runs")
 
@@ -416,12 +487,15 @@ def main():
     parser.add_argument("--request")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--reports", type=Path)
+    parser.add_argument("--smoke", type=Path)
     for key in ("context", "namespace", "release", "chart", "values", "rendered"):
         parser.add_argument("--"+key)
     args = parser.parse_args()
     if args.action == "verify":
         verify_deploy(args)
         return
+    require(args.smoke is None or (args.action == "collect" and args.domain == "staging"),
+            "Only hosted collection accepts a smoke report")
     require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
             and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
             and os.environ["GITHUB_WORKFLOW_REF"] == f"{REPO}/{WORKFLOW}@refs/heads/main",
@@ -434,6 +508,7 @@ def main():
             print("origin=" + encode(receipts).decode(), file=out)
             print("candidate=" + encode(candidate).decode(), file=out)
             print("domains=" + encode(domains(candidate)).decode(), file=out)
+            print("lab_domains=" + encode(lab_domains(candidate)).decode(), file=out)
         print("Candidate fingerprint:", digest(encode(candidate)))
         return
     candidate = decode(os.environ["RESOLVED"])
@@ -443,7 +518,12 @@ def main():
         require({p.name for p in args.reports.iterdir()} == {d + ".json" for d in domains(candidate)},
                 "Unexpected or incomplete summaries")
         results = {d: decode((args.reports / f"{d}.json").read_bytes()) for d in domains(candidate)}
-        seal(args.output, approval(candidate, args.request, results, receipts))
+        record = approval(candidate, args.request, results, receipts)
+        verify_hosted_origin(results["staging"])
+        seal(args.output, record)
+    elif args.domain == "staging":
+        report = hosted(candidate, args.request, args.action == "start", receipts.get("staging"), args.smoke)
+        args.output.write_bytes(encode(report))
     else:
         report = exchange(candidate, args.domain, args.request, args.action == "start",
                           receipts.get(args.domain), os.environ.get("WAIT_MINUTES", "0"))

@@ -40,7 +40,7 @@ use crate::{
     ChatMessage, DataPacket, RoomSession, SipDTMF, Transcription,
 };
 use bytes::Bytes;
-// Local adaptation: use the SDK’s shared UTC millisecond clock.
+// Local changes cover the shared clock and legacy DTX and data packet fields.
 use livekit_data_stream::backend::now_millis;
 use libwebrtc::{
     native::{create_random_uuid, packet_trailer},
@@ -74,13 +74,13 @@ pub(crate) fn prepare_publish(
         r#type: proto::TrackType::from(track.kind()) as i32,
         muted: track.is_muted(),
         source: proto::TrackSource::from(options.source) as i32,
-        disable_dtx: !options.dtx,
         disable_red,
         encryption: proto::encryption::Type::from(encryption_type) as i32,
         stream: options.stream.clone(),
         ..Default::default()
     };
 
+    crate::legacy::set_dtx(&mut req, options.dtx);
     if options.preconnect_buffer {
         req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
     }
@@ -781,23 +781,7 @@ impl LocalParticipant {
 
     /// Publishes a data packet.
     pub async fn publish_data(&self, packet: DataPacket) -> RoomResult<()> {
-        let kind = match packet.reliable {
-            true => DataPacketKind::Reliable,
-            false => DataPacketKind::Lossy,
-        };
-        let destination_identities: Vec<String> =
-            packet.destination_identities.into_iter().map(Into::into).collect();
-        let data = proto::DataPacket {
-            kind: kind as i32,
-            destination_identities: destination_identities.clone(),
-            value: Some(proto::data_packet::Value::User(proto::UserPacket {
-                payload: packet.payload,
-                topic: packet.topic,
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-
+        let (data, kind) = crate::legacy::user_packet(packet);
         self.inner.rtc_engine.publish_data(data, kind, false).await.map_err(Into::into)
     }
 

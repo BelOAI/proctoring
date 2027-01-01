@@ -71,3 +71,67 @@ jobs:
     uses: ./.github/workflows/production-distribution.yml
     with:
       records: ${{ needs.inventory.outputs.records }}
+
+  verify-controls:
+    if: >-
+      github.ref == 'refs/heads/main' && github.repository == 'BelOAI/proctoring' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_sha == github.sha && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify all five policies before targeting any environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOMAINS: '["workstations","staging","models","pilot"]'
+        run: python3 -m scripts.production.readiness --probe
+
+  exercise:
+    needs: verify-controls
+    name: Check ${{ matrix.target }}
+    environment: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      deployments: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [qualification-workstations, qualification-staging, qualification-models, qualification-pilot, production-approval]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check admission without lab or signing credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOMAINS: '["workstations","staging","models","pilot"]'
+        run: python3 -m scripts.production.readiness --probe --output "$RUNNER_TEMP/controls.json"
+      - uses: docker/login-action@v4
+        if: matrix.target == 'qualification-staging'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify current main images with the functional staging validator
+        if: matrix.target == 'qualification-staging'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.production.hosted_smoke --probe --output "$RUNNER_TEMP/live-smoke.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: probe-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/controls.json
+            ${{ runner.temp }}/live-smoke.json
+          if-no-files-found: error
+          retention-days: 14

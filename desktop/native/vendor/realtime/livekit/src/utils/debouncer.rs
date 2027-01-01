@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,15 +16,8 @@
 use std::time::Duration;
 
 use futures_util::Future;
-use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-
-#[derive(Debug, Error)]
-pub enum DebounceError {
-    #[error("function already executed")]
-    AlreadyExecuted,
-}
 
 pub struct Debouncer {
     cancel_tx: Option<oneshot::Sender<()>>,

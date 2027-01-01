@@ -1640,6 +1640,7 @@ dependencies = [
  "livekit-common",
  "livekit-data-stream",
  "livekit-protocol",
+ "livekit-rpc",
  "pbjson-types",
  "prost",
  "reqwest",
