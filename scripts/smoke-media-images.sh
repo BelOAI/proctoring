@@ -7,6 +7,9 @@ test "$(docker image inspect --format '{{.Config.User}}' "$image")" = "10001:100
 run=(docker run --rm --read-only --network none --cap-drop ALL --security-opt no-new-privileges)
 case "$component" in
   server)
+    # Exercise the archive benchmark's actual generator on every candidate.
+    "${run[@]}" --entrypoint /bin/sh --tmpfs /reports:rw,noexec,nosuid,size=16m,mode=1777 \
+      -v "$PWD/scripts/live-archive-bench/fixtures.sh:/fixtures.sh:ro" "$image" /fixtures.sh /reports
     for stream in audio video; do
       "${run[@]}" --entrypoint ffprobe -v "$PWD/crates/contracts/tests/fixtures:/fixtures:ro" "$image" \
         -v quiet -protocol_whitelist file -f mov -enable_drefs 0 -max_alloc 16777216 \

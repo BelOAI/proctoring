@@ -58,7 +58,7 @@ python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR" 
 export BENCH_SOURCE_SHA
 BENCH_SOURCE_SHA=$(git rev-parse HEAD)
 if [[ $driver == soak ]]; then
-  docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint bash \
+  docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint /bin/sh \
     -v "$report:/reports" -v "$PWD/scripts/live-archive-bench/fixtures.sh:/fixtures.sh:ro" \
     proctoring-ci/server:candidate /fixtures.sh /reports
 fi
