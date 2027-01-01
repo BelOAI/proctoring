@@ -2,169 +2,64 @@ name: Verify historical npm bootstrap
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: Historical SDK version (0.1.0)
-        required: true
-        type: string
-      source_sha:
-        description: Original v0.1.0 commit on main
-        required: true
-        type: string
 
 permissions:
   actions: read
   contents: read
   packages: read
 
-concurrency:
-  group: npm-bootstrap-${{ inputs.version }}
-  cancel-in-progress: false
-
 jobs:
-  publish:
-    # Only the historical first publication may be verified by this workflow.
-    if: github.ref == 'refs/heads/main' && inputs.version == '0.1.0' && inputs.source_sha == '8f59d86ef7330acf1dadbc1af5a8ae3f20a12ce4'
-    runs-on: ubuntu-latest
-    env:
-      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+  verify:
+    if: github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Original public bootstrap reports from Actions runs 47485925156 and 47509122082.
+          - version: "0.1.2"
+            source: 1750bf573a1a610d7850b90df74dfeeb0dd5f165
+            sdk: 4575de29dee7117bab6c4b5fa3cb7d924a060dcd77769f42afb319031c0433bf
+            review: 24802643aa50595328d5212e904bc2f94f59d37f96ec729f25cb6989d72b5472
+          - version: "0.1.3"
+            source: 542a8bf3ac3c29537046d3cd407b46723d06bc4f
+            sdk: 90b29ddc6ebf2d1b50fa8eb63abfeb94e115e6252c64efc959d0ee411c62448d
+            review: 908a1b4acf876bc8f813bca3bb1e5f8a433c0d34885b172bfea5a5c8cd4ddb06
     steps:
-      - name: Require a successful main push CI run for this source
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          repository_api="repos/${GITHUB_REPOSITORY}"
-          comparison="$(gh api "$repository_api/compare/$SOURCE_SHA...main" --jq '.status')"
-          [[ "$comparison" == identical || "$comparison" == ahead ]]
-          run_id="$(gh api "$repository_api/actions/workflows/ci.yml/runs?branch=main&head_sha=$SOURCE_SHA&status=success&event=push&per_page=100" \
-            --jq '.workflow_runs[0].id // empty')"
-          [[ -n "$run_id" ]] || {
-            echo "Main push CI has not passed for $SOURCE_SHA" >&2
-            exit 1
-          }
-          passed="$(gh api "$repository_api/actions/runs/$run_id/jobs?filter=latest&per_page=100" \
-            --jq 'any(.jobs[]; .name == "proctoring-ci" and .conclusion == "success")')"
-          [[ "$passed" == true ]] || {
-            echo "proctoring-ci has not passed for $SOURCE_SHA in run $run_id" >&2
-            exit 1
-          }
-
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ env.SOURCE_SHA }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           registry-url: https://npm.pkg.github.com
           scope: '@beloai'
-
-      - name: Validate the planned release version
+      - name: Verify original public archives without executing package code
         env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "Use the planned release version in X.Y.Z form" >&2
-            exit 1
-          }
-
-      - name: Compare historical SDK tarballs
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ matrix.source }}
+          VERSION: ${{ matrix.version }}
+          SDK_SHA256: ${{ matrix.sdk }}
+          REVIEW_SHA256: ${{ matrix.review }}
         run: |
           set -euo pipefail
-          for directory in sdks/typescript sdks/react-review; do
-            npm version "$VERSION" --no-git-tag-version --allow-same-version --prefix "$directory"
-            npm ci --prefix "$directory"
-          done
-          npm test --prefix sdks/typescript
-          npm test --prefix sdks/react-review
-          mkdir -p "$RUNNER_TEMP/proctoring-npm-bootstrap"
-          npm pack ./sdks/typescript --pack-destination "$RUNNER_TEMP/proctoring-npm-bootstrap"
-          npm pack ./sdks/react-review --pack-destination "$RUNNER_TEMP/proctoring-npm-bootstrap"
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/compare/$SOURCE_SHA...main" | jq -e '.status == "ahead" or .status == "identical"'
+          run="$(gh api "$repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$SOURCE_SHA&status=success" --jq '.workflow_runs[0].id')"
+          gh api "$repo/actions/runs/$run/jobs?per_page=100" | jq -e 'any(.jobs[]; .name=="proctoring-ci" and .conclusion=="success")'
+          mkdir downloads
           for package in proctoring-sdk proctoring-review; do
-            archive="$RUNNER_TEMP/proctoring-npm-bootstrap/beloai-${package}-${VERSION}.tgz"
-            name="@beloai/${package}"
-            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-            actual="$(npm view "${name}@${VERSION}" dist.integrity --registry=https://npm.pkg.github.com)"
-            [[ "$actual" == "$expected" ]] || {
-              echo "${name}@${VERSION} does not match the tested source tarball" >&2
-              exit 1
-            }
-          done
-
-      - name: Retain package checksums and source SHA
-        env:
-          VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/proctoring-npm-bootstrap-report"
-          (cd "$RUNNER_TEMP/proctoring-npm-bootstrap" && sha256sum *.tgz > SHA256SUMS)
-          python3 - <<'PY'
-          import hashlib, json, os
-          from pathlib import Path
-
-          root = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap"
-          packages = []
-          for path in sorted(root.glob("*.tgz")):
-              packages.append({
-                  "file": path.name,
-                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-              })
-          report = {
-              "source_sha": os.environ["SOURCE_SHA"],
-              "version": os.environ["VERSION"],
-              "qualification_scope": "virtualized-ci-only",
-              "packages": packages,
-              "visibility": "pending organization administrator action",
-          }
-          out = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report"
-          (out / "bootstrap.json").write_text(json.dumps(report, indent=2) + "\n")
-          PY
-          cp "$RUNNER_TEMP/proctoring-npm-bootstrap/SHA256SUMS" "$RUNNER_TEMP/proctoring-npm-bootstrap-report/"
-      - name: Verify public visibility and downloaded tarballs
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          owner="${GITHUB_REPOSITORY%%/*}"
-          owner="${owner,,}"
-          downloads="$(mktemp -d)"
-          for package in proctoring-sdk proctoring-review; do
-            name="@${owner}/${package}"
-            archive="${owner}-${package}-${VERSION}.tgz"
-            if ! visibility="$(gh api "orgs/${owner}/packages/npm/${package}" --jq '.visibility' 2>/dev/null)"; then
-              visibility="$(gh api "orgs/${owner}/packages/npm/%40${owner}%2F${package}" --jq '.visibility')"
+            if ! visibility="$(gh api "orgs/beloai/packages/npm/$package" --jq '.visibility' 2>/dev/null)"; then
+              visibility="$(gh api "orgs/beloai/packages/npm/%40beloai%2F$package" --jq '.visibility')"
             fi
-            if [[ "$visibility" != public ]]; then
-              echo "$name is $visibility. Set package visibility to Public and rerun this workflow." >&2
-              exit 1
-            fi
-            npm pack "${name}@${VERSION}" --registry=https://npm.pkg.github.com --pack-destination "$downloads"
-            cmp "$downloads/$archive" "$RUNNER_TEMP/proctoring-npm-bootstrap/$archive"
+            test "$visibility" = public
+            npm pack --ignore-scripts "@beloai/$package@$VERSION" --pack-destination downloads
           done
-          python3 - <<'PYCODE'
-          import json, os
-          from pathlib import Path
-          report = Path(os.environ["RUNNER_TEMP"]) / "proctoring-npm-bootstrap-report" / "bootstrap.json"
-          data = json.loads(report.read_text())
-          data["authenticated_downloads_verified"] = True
-          data["visibility"] = "public"
-          report.write_text(json.dumps(data, indent=2) + "\n")
-          PYCODE
+          cd downloads
+          printf '%s  %s\n' "$SDK_SHA256" "beloai-proctoring-sdk-$VERSION.tgz" \
+            "$REVIEW_SHA256" "beloai-proctoring-review-$VERSION.tgz" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
       - uses: actions/upload-artifact@v6
-        if: always()
         with:
-          name: proctoring-npm-bootstrap-${{ env.SOURCE_SHA }}
-          path: ${{ runner.temp }}/proctoring-npm-bootstrap-report/*
+          name: historical-sdk-${{ matrix.version }}-${{ matrix.source }}
+          path: downloads/SHA256SUMS
           if-no-files-found: error
-          retention-days: 90

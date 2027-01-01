@@ -326,13 +326,14 @@ export async function verifyStreamingReview({ createServer, chromium, webkit, de
         const exclude = page.getByRole("button", { name: "Continue without this track" });
         const earlyReads = requests.filter(row => row.file === "early").length;
         // The first rAF timestamp can predate the effect that resumed playback.
-        // Reproduce that ordering at the exact start of the next screen run.
+        // Hold the frame clock briefly across React's commit and effect so
+        // the boundary check also runs when the effect is deferred.
         await exclude.evaluate(button => {
           button.addEventListener("click", () => {
             const original = window.requestAnimationFrame;
             const first = performance.now() - 16;
             window.requestAnimationFrame = callback => original.call(window, () => callback(first));
-            original.call(window, () => { window.requestAnimationFrame = original; });
+            setTimeout(() => { window.requestAnimationFrame = original; }, 120);
             window.resumePositions = [];
             const observer = new MutationObserver(() => {
               const position = Number(document.body.dataset.position);
