@@ -44,11 +44,29 @@ BEGIN;
 WITH fixture AS (
   INSERT INTO sessions(id,subject,entitlement_id,collection_id,status,scopes,
       capture_policy_version,recording_deadline,upload_deadline,retention_deadline,
-      credential_hash,storage_status,media_validation_status)
+      credential_hash,capture_status,storage_status,media_validation_status,last_sequence)
   VALUES (gen_random_uuid(),'chart-smoke','synthetic',gen_random_uuid(),'completed',
       ARRAY['record'],1,now()-interval '8 days',now()-interval '1 day',
-      now()+interval '21 days','synthetic','complete','complete')
+      now()+interval '21 days','synthetic','complete','complete','complete',1)
   RETURNING id,collection_id
+), gap AS (
+  INSERT INTO session_events(session_id,sequence,event_id,event_type,occurred_at,payload)
+  SELECT id,1,gen_random_uuid(),'capture.coverage_gap',now(),
+    '{"sourceId":"display:synthetic","startedAtMs":1,"endedAtMs":1001,"state":"gap","reason":"synthetic interruption"}'::jsonb
+  FROM fixture
+), manifest AS (
+  -- Analysis reads require a committed manifest with a positive timeline,
+  -- even when a capture gap covers the entire session.
+  SELECT id,gen_random_uuid() AS manifest_id,
+    '[{"ended_at_ms":1001,"source_id":"display:synthetic","started_at_ms":1,"state":"gap"}]' AS coverage
+  FROM fixture
+), committed AS (
+  INSERT INTO session_manifests(session_id,manifest_id,object_ids,coverage,final_event_sequence,sha256,duration_ms)
+  SELECT id,manifest_id,'{}'::uuid[],coverage::jsonb,1,
+    encode(sha256(convert_to(format(
+      '{"coverage":%s,"expected_object_ids":[],"final_event_sequence":1,"manifest_id":"%s"}',
+      coverage,manifest_id),'UTF8')),'hex'),1001
+  FROM manifest
 ), expired AS (
   INSERT INTO analysis_jobs(id,session_id,collection_id,profile_version,state,
       attempt_count,worker_id,lease_expires_at)
