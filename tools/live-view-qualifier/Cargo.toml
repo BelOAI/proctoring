@@ -23,6 +23,7 @@ zeroize = { version = "1", features = ["serde"] }
 livekit-common = "=0.2.0"
 livekit-data-stream = "=0.3.0"
 livekit-protocol = "=0.9.0"
+livekit-rpc = "=0.4.0"
 pbjson-types = "=0.9.0"
 prost = "0.14"
 

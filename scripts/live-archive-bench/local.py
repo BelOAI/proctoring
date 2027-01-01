@@ -57,9 +57,14 @@ def manifest(profile, attempt):
         raise ValueError("large profiles are local only")
     tags = [f"proctoring-ci/{name}:candidate" for name in SERVICES] + [RUNNER]
     images = json.loads(output("docker", "image", "inspect", *tags))
-    sha = revision()
-    for image in images:
-        if (image["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != sha:
+    harness = revision()
+    # The protected workflow keeps trusted test code on main while testing
+    # previously published services. Never relabel a service or the runner.
+    sha = os.environ.get("BENCH_RELEASE_SHA", harness)
+    if sha != harness and profile != "smoke":
+        raise ValueError("release images are supported only by the small smoke test")
+    for image, source in zip(images, [sha, sha, harness], strict=True):
+        if (image["Config"].get("Labels") or {}).get("org.opencontainers.image.revision") != source:
             raise ValueError("rebuild all three benchmark images at HEAD")
     participants = [[4, 1]] if profile == "smoke" else [list(layout(i)) for i in range(PROFILES[profile])]
     return {

@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -13,6 +14,7 @@
 // limitations under the License.
 
 use crate::e2ee::EncryptionType;
+use crate::legacy::is_internal_topic;
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
 use futures_util::StreamExt;
@@ -463,6 +465,7 @@ pub struct RoomOptions {
 }
 
 impl Default for RoomOptions {
+    #[expect(deprecated, reason = "Default the legacy e2ee option to disabled alongside encryption")]
     fn default() -> Self {
         Self {
             auto_subscribe: true,
@@ -636,8 +639,7 @@ impl Room {
     ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         // TODO(theomonnom): move connection logic to the RoomSession
 
-        let with_dc_encryption = options.encryption.is_some();
-        let encryption_options = options.encryption.take().or(options.e2ee.take());
+        let (encryption_options, with_dc_encryption) = crate::legacy::take_encryption(&mut options);
         let e2ee_manager = E2eeManager::new(encryption_options, with_dc_encryption);
 
         let mut signal_options = SignalOptions::default();
@@ -2179,11 +2181,7 @@ impl RoomSession {
 
         // Back-compat raw-header event (non-internal topics only). The header topic alone
         // determines internal-ness, so it's gated here without consulting the actor.
-        if !is_internal_topic(&header.topic) {
-            let event = RoomEvent::StreamHeaderReceived {
-                header: header.clone(),
-                participant_identity: participant_identity.clone(),
-            };
+        if let Some(event) = crate::legacy::header(&header, &participant_identity) {
             self.dispatcher.dispatch(&event);
         }
 
@@ -2708,13 +2706,13 @@ async fn incoming_data_stream_task(
                 // Chunk/trailer packets carry no topic of their own, so the manager reports the
                 // topic of the stream they belong to for the internal check below.
                 ds::incoming::OutputEvent::ChunkReceived(ds::incoming::ChunkReceived { chunk, participant_identity, topic }) => {
-                    if !topic.as_deref().is_some_and(is_internal_topic) {
-                        dispatcher.dispatch(&RoomEvent::StreamChunkReceived { chunk: chunk.into(), participant_identity: participant_identity.into() });
+                    if let Some(event) = crate::legacy::chunk(topic.as_deref(), chunk, participant_identity) {
+                        dispatcher.dispatch(&event);
                     }
                 }
                 ds::incoming::OutputEvent::TrailerReceived(ds::incoming::TrailerReceived { trailer, participant_identity, topic }) => {
-                    if !topic.as_deref().is_some_and(is_internal_topic) {
-                        dispatcher.dispatch(&RoomEvent::StreamTrailerReceived { trailer: trailer.into(), participant_identity: participant_identity.into() });
+                    if let Some(event) = crate::legacy::trailer(topic.as_deref(), trailer, participant_identity) {
+                        dispatcher.dispatch(&event);
                     }
                 }
                 // The Rust SDK observes completion through the reader itself; the explicit
@@ -2728,14 +2726,6 @@ async fn incoming_data_stream_task(
             }
         }
     }
-}
-
-/// Data stream topics reserved for internal SDK use (e.g. RPC). Events for these topics are
-/// handled within the `livekit` crate and never surfaced through `RoomEvent`.
-const INTERNAL_DATA_STREAM_TOPICS: &[&str] = &[RPC_REQUEST_TOPIC, RPC_RESPONSE_TOPIC];
-
-fn is_internal_topic(topic: &str) -> bool {
-    INTERNAL_DATA_STREAM_TOPICS.contains(&topic)
 }
 
 /// Receives packet batches from the outgoing stream manager and send them.

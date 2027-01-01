@@ -1,5 +1,6 @@
 // Copyright 2025 LiveKit, Inc.
 //
+// Local adaptation for native compatibility (see the realtime vendor README).
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -74,7 +75,9 @@ pub fn registered_audio_filter_plugins() -> Vec<Arc<AudioFilterPlugin>> {
 }
 
 pub struct AudioFilterPlugin {
-    lib: Library,
+    // Own the shared object for the lifetime of every function pointer below.
+    // Drop it before its dependencies.
+    _library: Library,
     dependencies: Vec<Library>,
     on_load_fn_ptr: *const c_void,
     create_fn_ptr: *const c_void,
@@ -177,7 +180,7 @@ impl AudioFilterPlugin {
         };
 
         Ok(Self {
-            lib,
+            _library: lib,
             dependencies: Default::default(),
             on_load_fn_ptr,
             create_fn_ptr,

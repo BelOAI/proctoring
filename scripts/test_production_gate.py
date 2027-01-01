@@ -35,16 +35,18 @@ def sample():
     with patch.object(gate, "publication", return_value=record):
         candidate = gate.resolve(spec)
     candidate["desktop"] = deepcopy(candidate["desktop"])
-    return candidate, dict(staging=deployment(), workstations=systems, pilot=pilot, models=models)
+    return candidate, dict(staging=deployment(record["source_sha"]), workstations=systems, pilot=pilot, models=models)
 
 
 def origin(candidate, request, requested_at=None):
     if requested_at is None:
         requested_at = int(time.time()) - gate.DAY
     policy = gate.policy_digest()
-    return {d: dict(gate.binding(candidate, d, request), status="accepted", policy_sha="2"*40,
-                    policy_sha256=policy, endpoint_sha256=gate.digest(b"https://lab.invalid"),
-                    requested_at=requested_at) for d in gate.domains(candidate)}
+    receipts = {d: dict(gate.binding(candidate, d, request), status="accepted", policy_sha="2"*40,
+                        policy_sha256=policy, requested_at=requested_at) for d in gate.domains(candidate)}
+    for domain in gate.lab_domains(candidate):
+        receipts[domain]["endpoint_sha256"] = gate.digest(b"https://lab.invalid")
+    return receipts
 
 
 class ProductionGateTests(unittest.TestCase):
@@ -88,29 +90,43 @@ class ProductionGateTests(unittest.TestCase):
         self.receipts = origin(self.candidate, self.request)
         domains = gate.domains(self.candidate)
         self.assertEqual(domains, ["workstations", "staging", "pilot"])
+        self.assertEqual(gate.lab_domains(self.candidate), ["workstations", "pilot"])
         results = {d: self.validate(d, self.lab(d)) for d in domains}
         gate.approval(self.candidate, self.request, results, self.receipts)
 
     def test_start_never_creates_evidence_and_redirects_are_rejected(self):
         response = MagicMock(status=202)
         response.getheader.return_value = "application/json; charset=utf-8"
-        response.read.return_value = gate.encode(dict(gate.binding(self.candidate, "staging", self.request),
+        response.read.return_value = gate.encode(dict(gate.binding(self.candidate, "pilot", self.request),
                                                       status="accepted"))
         with patch("http.client.HTTPSConnection") as conn:
             conn.return_value.getresponse.return_value = response
             with patch.dict(os.environ, GITHUB_RUN_ID="444", GITHUB_RUN_ATTEMPT="1"):
-                receipt = gate.exchange(self.candidate, "staging", self.request, True)
+                receipt = gate.exchange(self.candidate, "pilot", self.request, True)
                 self.assertNotIn("measurements_sha256", receipt)
                 self.assertEqual(receipt["status"], "accepted")
             for response.status in (202, 302, 503):
                 with self.assertRaises(ValueError):
-                    gate.exchange(self.candidate, "staging", self.request, False, self.receipts["staging"])
+                    gate.exchange(self.candidate, "pilot", self.request, False, self.receipts["pilot"])
             response.status = 200
-            response.read.return_value = gate.encode(self.lab("staging"))
-            result = gate.exchange(self.candidate, "staging", self.request, False, self.receipts["staging"])
+            response.read.return_value = gate.encode(self.lab("pilot"))
+            result = gate.exchange(self.candidate, "pilot", self.request, False, self.receipts["pilot"])
             self.assertNotIn("measurements", result)
         with patch.dict(os.environ, LAB_URL="http://lab.invalid"), self.assertRaises(ValueError):
-            gate.exchange(self.candidate, "staging", self.request, True)
+            gate.exchange(self.candidate, "pilot", self.request, True)
+
+    def test_hosted_evidence_cannot_contact_a_lab(self):
+        self.assertEqual(gate.lab_domains(self.candidate), ["workstations", "models", "pilot"])
+        with patch("http.client.HTTPSConnection") as http:
+            for start in (True, False):
+                with self.assertRaises(ValueError):
+                    gate.exchange(self.candidate, "staging", self.request, start, self.receipts["staging"])
+            http.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.validate("staging", self.lab("staging") | {"profile": "external"})
+        self.data["staging"]["sha"] = "e"*40
+        with self.assertRaises(ValueError):
+            self.validate("staging", self.lab("staging"))
 
     def test_only_approved_images_and_models(self):
         def rendered(name):

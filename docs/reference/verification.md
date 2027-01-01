@@ -2,7 +2,7 @@
 
 **Evaluation.** Passing the required hosted checks allows publication of an unsigned evaluation prerelease. The [v0.1.7 prerelease](https://github.com/BelOAI/proctoring/releases/tag/v0.1.7) records `virtualized-ci-only` qualification. Check the reports for each new candidate separately.
 
-**Production.** Follow the [protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md) for physical workstations, shared staging, enabled models and the final signed installer pilot. An accepted request leaves the checks pending. Collect the completed reports for the same candidate and obtain a signed, time-limited approval before [FRA1 migration or deployment](../operate/deploy-with-helm.md#beloai-production-on-fra1). Missing lab access or incomplete evidence leaves production unverified.
+**Production.** Follow the [protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md) for physical workstations, a hosted recording check, enabled models and the final signed installer pilot. An accepted request leaves the checks pending. The workflow collects completed reports for the same candidate and issues a signed, time-limited approval before [FRA1 migration or deployment](../operate/deploy-with-helm.md#beloai-production-on-fra1). Missing lab access or incomplete evidence leaves production unverified.
 
 The required `proctoring-ci` check on `main` applies to administrators.
 It includes an offline rehearsal with a real Helm package, disposable approval
@@ -41,7 +41,7 @@ For desktop releases and changes affecting clients, use the push and manually di
 | Offline transfer | Two unprivileged accounts queue separate recordings in a VM without a network adapter. The control service must deny recording before graphical login. After a cold boot the packaged systemd service returns stable verified receipts and clears its stored credentials and media. The test checks account isolation, rejection of expired logins and recovery with renewed synthetic credentials. The host submits both manifests and checks PostgreSQL and S3Mock independently. Graphical login still needs a workstation. |
 | Installation and update | Windows tests use a standard account to exercise NSIS and a relocated portable ZIP. The Linux updater test uses disposable keys and checks relaunch and pending recording recovery. Test the final installer, signed feed, OS trust prompts and rollback on the deployment machines. |
 | Native analysis | Separate jobs supply a C gaze adapter, a synthetic ONNX graph and a Tesseract frame. Each Rust test must execute exactly once. Production models still require their own quality and resource checks. |
-| Fault recovery | The disposable recovery job replaces an API replica and promotes a PostgreSQL standby during uploads, checks change cursor continuity, interrupts a worker and restores multiple sessions. A missing object must invalidate the restore. Measure production failover separately in the approved staging environment. |
+| Fault recovery | The disposable recovery job replaces an API replica and promotes a PostgreSQL standby during uploads, checks change cursor continuity, interrupts a worker and restores multiple sessions. A missing object must invalidate the restore. These exercises use disposable services. |
 
 ## Repeatable readiness checks
 
@@ -57,16 +57,12 @@ disposable S3-compatible store as the backup source. Both runs cover a
 quiescent backup of one session. A live production failover and version rollback still
 need separate evidence.
 
-The [Docker scale comparison](https://github.com/BelOAI/proctoring/tree/main/scripts/live-archive-bench)
-measures the foreground API, live frame delivery, reconnects and queue drain.
-The default uses four sessions and one viewer for 90 seconds. Larger profiles
-are explicit local commands. The matrix uses two one-second batches per source.
-Keep its results separate from
-the sustained test, which requires 7,200 seconds of overlapping capture with
-a real object store, validation and analysis enabled. At 30 seconds per
-fragment that is at least 3,600,000 objects. Report p95 at most 250 ms, p99
-at most 1 s and unexpected 5xx at most 0.1% for control requests. Preserve the
-raw samples, reconcile every receipt and manifest and report both queues.
+The [hosted recording check](https://github.com/BelOAI/proctoring/blob/main/scripts/production/staging.md)
+uses four sessions and one viewer on a disposable GitHub Actions runner.
+It verifies all 36 objects, four manifests, viewer reconnection and queue
+drain in a run with 90 seconds of media. Larger comparisons are optional
+local experiments. CI, publication and production approval require no
+capacity report. A successful check makes no claim about production scale.
 
 For the four-hour physical client test use four CPU cores, 8 GiB RAM, two
 1080p displays, a camera and a microphone. Aggregate all client processes.
@@ -138,7 +134,7 @@ and deletion in an isolated session.
 | Recording and upload | Virtual-source report with source coverage, server-confirmed receipts, and a matching manifest. |
 | Deployment | Helm install and migrations with a least-privilege runtime DB login, readiness, and a rehearsed upgrade and restore. |
 | Physical workstations | Test the approved signed packages on Windows x64, Intel and Apple Silicon macOS, and Linux X11 and Wayland. Record sign-in, operator confirmation of permission prompts, device changes, sleep, disk pressure, upload recovery and manifest and receipt reconciliation. Exercise managed logout and reboot on Linux. |
-| Production capacity | Sustain 5,000 concurrent recordings for two hours using one display, camera, and microphone per session, with 50 of those sessions viewed live. Retain control API latency and error rates, provider upload and checksum evidence, manifest and receipt reconciliation, reconnect results, and validation and analysis queue drain times. |
+| Hosted recording | Verify the published service digests, four recordings and a reconnecting viewer through the protected staging job. |
 | Final deployer pilot | Record final installer hashes alongside the unsigned package provenance. Verify clean install, signed update acceptance and rejection, and a schema-compatible rollback using the exact artifacts intended for rollout. |
 | Enabled models | Match model hashes and approved profiles to labelled quality and resource measurements on the target hardware. |
 

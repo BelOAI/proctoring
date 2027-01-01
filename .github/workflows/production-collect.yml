@@ -1,0 +1,33 @@
+name: Collect successful qualification starts
+on:
+  workflow_run:
+    workflows: [Protected production qualification]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'BelOAI/proctoring' && github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.display_title, 'start qualification by @') &&
+      vars.PRODUCTION_LAB_READY == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify original receipts and dispatch collection once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.production.collect

@@ -56,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 python3 scripts/synthetic_control_load.py prepare --key-dir "$FMP4_E2E_KEY_DIR" >/dev/null
 export BENCH_SOURCE_SHA
-BENCH_SOURCE_SHA=$(git rev-parse HEAD)
+BENCH_SOURCE_SHA=${BENCH_RELEASE_SHA:-$(git rev-parse HEAD)}
 if [[ $driver == soak ]]; then
   docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint /bin/sh \
     -v "$report:/reports" -v "$PWD/scripts/live-archive-bench/fixtures.sh:/fixtures.sh:ro" \
