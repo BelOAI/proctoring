@@ -16,8 +16,8 @@ def record(data, key):
     return value
 
 
-def identifier(value):
-    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value),
+def identifier(value, limit=128):
+    require(isinstance(value, str) and len(value) <= limit and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value),
             "Invalid identifier")
     return value
 
@@ -46,7 +46,9 @@ def validate_target(profile, actual):
         require(positive(actual.get(name)) <= limit, f"Exceeded {name}")
         if name == "p95_cpu_percent":
             require(limit <= 100, "CPU cap exceeds machine capacity")
-    digest(actual.get("resource_samples_sha256"))
+    samples = digest(actual.get("resource_samples_sha256"))
+    require(samples not in (profile["labels_sha256"], profile["hardware_sha256"], profile["runtime_sha256"]),
+            "Expected resource samples, received a profile input digest")
     count = profile.get("case_count")
     require(type(count) is int and count > 0, "Missing labelled case count")
     cases = actual.get("cases")
@@ -75,7 +77,7 @@ def validate(data):
     measurements = record(data, "measurements")
     require(enabled.keys() == profiles.keys() == measurements.keys(), "Unexpected detector set")
     for name, sha in enabled.items():
-        identifier(name)
+        identifier(name, 100)
         profile = record(profiles, name)
         actual = record(measurements, name)
         require(digest(sha) == profile.get("model_sha256") == actual.get("model_sha256"),
@@ -88,5 +90,5 @@ def validate(data):
         measured = record(actual, "targets")
         require(targets.keys() == measured.keys(), "Deployment target mismatch")
         for target in targets:
-            identifier(target)
+            identifier(target, 100)
             validate_target(record(targets, target), record(measured, target))

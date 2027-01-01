@@ -69,12 +69,16 @@ def validate_platform(platform, data, source, installer):
     require(version(clean, "version") == current, "Wrong clean install version")
     passed(clean, "fresh_profile", "os_trusted", "launched")
     executable = digest(clean, "executable_sha256")
+    # OS signing may change executable bytes. It cannot make the universal,
+    # unprovisioned client a valid installation of this configuration.
+    require(executable != base, "Installed the unprovisioned base executable")
 
     # The updater package can differ from the installer (e.g. an app archive
     # versus a DMG). Confirm that both launches ran the same signed client.
     digest(update, "feed_sha256")
     digest(update, "key_sha256")
-    require(digest(update, "package_sha256") == digest(update, "download_sha256"),
+    update_package = digest(update, "package_sha256")
+    require(update_package == digest(update, "download_sha256"),
             "Update download differs from approved package")
     require(version(update, "from_version") < current == version(update, "restarted_version"),
             "The update did not launch the intended newer version")
@@ -95,7 +99,7 @@ def validate_platform(platform, data, source, installer):
     require(version(rollback, "from_version") == current
             and version(rollback, "approved_version") == restored, "Wrong rollback version")
     recovery = digest(rollback, "approved_sha256")
-    require(recovery != installer and recovery == digest(rollback, "installed_sha256"),
+    require(recovery not in (installer, update_package) and recovery == digest(rollback, "installed_sha256"),
             "Wrong recovery package")
     require(digest(rollback, "queue_after_sha256") == queue, "Rollback lost pending recordings")
     passed(rollback, "signature_verified", "os_trusted", "restarted", "schema_compatible")

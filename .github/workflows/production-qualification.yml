@@ -5,10 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Start external checks or collect a completed lab request
+        description: Check public artifacts, start external checks, or collect lab evidence
         type: choice
         required: true
-        options: [start, collect]
+        options: [preflight, start, collect]
       candidate:
         description: Public JSON pins and publication IDs only (see scripts/production/README.md)
         type: string
@@ -16,6 +16,10 @@ on:
       request:
         description: For collection only, the original run ID and attempt separated by a hyphen
         type: string
+      wait_minutes:
+        description: For collection only, wait up to 270 minutes for pending labs
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -29,19 +33,22 @@ jobs:
     outputs:
       candidate: ${{ steps.inputs.outputs.candidate }}
       domains: ${{ steps.inputs.outputs.domains }}
+      origin: ${{ steps.inputs.outputs.origin }}
       request: ${{ steps.inputs.outputs.request }}
     steps:
-      - name: Require a trusted branch and preconfigured protected environments
+      - name: Require a trusted branch and valid operation
         env:
           READY: ${{ vars.PRODUCTION_LAB_READY }}
           OPERATION: ${{ inputs.operation }}
           REQUEST: ${{ inputs.request }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == BelOAI/proctoring ]]
-          [[ "$READY" == true ]] || { echo "External lab is not configured. Production remains unverified."; exit 1; }
-          if [[ "$OPERATION" == start ]]; then
-            [[ -z "$REQUEST" ]]
+          [[ "$OPERATION" == preflight || "$READY" == true ]] || { echo "External lab is not configured. Production remains unverified."; exit 1; }
+          [[ "$WAIT_MINUTES" =~ ^(0|[1-9][0-9]{0,2})$ && "$WAIT_MINUTES" -le 270 ]]
+          if [[ "$OPERATION" == start || "$OPERATION" == preflight ]]; then
+            [[ -z "$REQUEST" && "$WAIT_MINUTES" == 0 ]]
           else
             [[ "$OPERATION" == collect && "$REQUEST" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
           fi
@@ -54,15 +61,49 @@ jobs:
           CANDIDATE: ${{ inputs.candidate }}
           GH_TOKEN: ${{ github.token }}
           REQUEST: ${{ inputs.request }}
+          OPERATION: ${{ inputs.operation }}
         run: |
           set -euo pipefail
           python3 -m scripts.production.gate resolve
+          if [[ "$OPERATION" == preflight ]]; then
+            echo "Public artifact checks only. No lab request or approval." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           request="${REQUEST:-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}"
           echo "request=$request" >> "$GITHUB_OUTPUT"
           echo "Lab request $request. Only a signed approval from collection qualifies a rollout." >> "$GITHUB_STEP_SUMMARY"
 
-  lab:
+  distribution:
     needs: resolve
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/production-distribution.yml
+    with:
+      records: ${{ needs.resolve.outputs.candidate }}
+
+  controls:
+    needs: resolve
+    if: inputs.operation != 'preflight'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify reviewers, self-review prevention, branch restrictions and admin protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOMAINS: ${{ needs.resolve.outputs.domains }}
+          READY: ${{ vars.PRODUCTION_LAB_READY }}
+        run: python3 -m scripts.production.readiness --require-controls
+
+  lab:
+    needs: [resolve, distribution, controls]
+    if: inputs.operation == 'start' || inputs.operation == 'collect'
     name: ${{ inputs.operation }} / ${{ matrix.domain }}
     strategy:
       fail-fast: false
@@ -70,7 +111,7 @@ jobs:
         domain: ${{ fromJSON(needs.resolve.outputs.domains) }}
     environment: qualification-${{ matrix.domain }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 280
     steps:
       - uses: actions/checkout@v6
         with:
@@ -80,6 +121,8 @@ jobs:
           LAB_URL: ${{ vars.LAB_URL }}
           LAB_TOKEN: ${{ secrets.LAB_TOKEN }}
           RESOLVED: ${{ needs.resolve.outputs.candidate }}
+          ORIGIN: ${{ needs.resolve.outputs.origin }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
           REQUEST: ${{ needs.resolve.outputs.request }}
           DOMAIN: ${{ matrix.domain }}
           OPERATION: ${{ inputs.operation }}
@@ -87,7 +130,6 @@ jobs:
           python3 -m scripts.production.gate "$OPERATION" --domain "$DOMAIN" --request "$REQUEST" \
             --output "$RUNNER_TEMP/$DOMAIN.json"
       - uses: actions/upload-artifact@v6
-        if: inputs.operation == 'collect'
         with:
           name: qualification-${{ matrix.domain }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/${{ matrix.domain }}.json
@@ -99,6 +141,10 @@ jobs:
     if: inputs.operation == 'collect'
     runs-on: ubuntu-24.04
     environment: production-approval
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -108,10 +154,17 @@ jobs:
           pattern: qualification-*-${{ github.run_id }}-${{ github.run_attempt }}
           merge-multiple: true
           path: ${{ runner.temp }}/evidence
+      - name: Recheck repository controls after waiting for labs and reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOMAINS: ${{ needs.resolve.outputs.domains }}
+          READY: ${{ vars.PRODUCTION_LAB_READY }}
+        run: python3 -m scripts.production.readiness --require-controls
       - name: Issue a time-limited approval for the reviewed deployment
         env:
           APPROVAL_KEY_PEM: ${{ secrets.APPROVAL_KEY_PEM }}
           RESOLVED: ${{ needs.resolve.outputs.candidate }}
+          ORIGIN: ${{ needs.resolve.outputs.origin }}
           REQUEST: ${{ needs.resolve.outputs.request }}
         run: |
           python3 -m scripts.production.gate approve --request "$REQUEST" \

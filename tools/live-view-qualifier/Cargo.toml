@@ -18,3 +18,16 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+livekit-common = "=0.2.0"
+livekit-data-stream = "=0.3.0"
+livekit-protocol = "=0.9.0"
+pbjson-types = "=0.9.0"
+prost = "0.14"
+
+[patch.crates-io]
+# Shared timestamp migration, with source provenance in desktop/native/vendor/realtime.
+livekit = { path = "../../desktop/native/vendor/realtime/livekit" }
+livekit-data-stream = { path = "../../desktop/native/vendor/realtime/livekit-data-stream" }
+pbjson-types = { path = "../../desktop/native/vendor/realtime/pbjson-types" }

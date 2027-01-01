@@ -177,7 +177,10 @@ devices and production capacity still need verification.
 ## BelOAI production on FRA1
 
 Run production migrations and deployments manually on FRA1 from a trusted
-repository checkout. The helper uses the verifier in `scripts/production/gate.py`.
+repository checkout. Obtain a fresh `fra1-production-v2` approval from the
+[protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md).
+The offline CI rehearsal uses disposable keys and simulated cluster operations.
+The helper runs `scripts/production/gate.py` again before each migration.
 Install Python 3, OpenSSL, `jq`, `sha256sum` and `curl` alongside Helm and
 `kubectl`. Download the published chart package and compare its SHA-256 with
 the release record. Keep the private production values outside the checkout.

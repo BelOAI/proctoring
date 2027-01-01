@@ -4,6 +4,13 @@
 
 **Production.** Follow the [protected qualification workflow](https://github.com/BelOAI/proctoring/blob/main/scripts/production/README.md) for physical workstations, shared staging, enabled models and the final signed installer pilot. An accepted request leaves the checks pending. Collect the completed reports for the same candidate and obtain a signed, time-limited approval before [FRA1 migration or deployment](../operate/deploy-with-helm.md#beloai-production-on-fra1). Missing lab access or incomplete evidence leaves production unverified.
 
+The required `proctoring-ci` check on `main` applies to administrators.
+It includes an offline rehearsal with a real Helm package, disposable approval
+keys and simulated cluster operations. The [readiness inventory](https://github.com/BelOAI/proctoring/actions/workflows/production-readiness.yml)
+reports missing production prerequisites separately. A green inventory run
+means it completed the inspection. Read the per-control results in its summary
+and artifacts before planning a rollout.
+
 ## What runs on hosted desktops
 
 The installed recording tests use instrumented Tauri builds with virtual sources and an embedded WebDriver. The matrix covers Windows x64, Apple Silicon and Intel Macs, and Ubuntu 22.04 x64. Each app records four displays, a camera, a microphone and system audio. Check the manifest, playback and nine injected failure scenarios on every platform.
@@ -108,12 +115,13 @@ services now use `time` for PostgreSQL timestamps and UTC deadlines. The
 wire format still uses Unix seconds for deadlines and milliseconds for
 consent receipts.
 
-The desktop and live viewer still depend on `chrono` through LiveKit,
-`livekit-data-stream` and `livekit-protocol` → `pbjson-types`.
-[RustSec marks the crate unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
-Review both lockfiles when upgrading LiveKit and rerun the installed
-desktop and live-view tests. Keep maintenance advisories visible in the
-RustSec report even when they have no blocking security finding.
+The desktop and live viewer use [three pinned library patches](https://github.com/BelOAI/proctoring/tree/main/desktop/native/vendor/realtime)
+to replace [unmaintained chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+with `time`. CI checks both dependency graphs, verifies the upstream sources
+and tests text and binary stream timestamps against legacy JSON and protobuf
+fixtures. Review the `livekit-source-diff` artifact when updating the SDK.
+RustSec also checks the original registry identities of the patched libraries.
+Retire each patch once the maintained upstream version passes these checks.
 
 The desktop uses the session bus for single-instance handoff on Linux.
 Review the [adapted platform handlers](https://github.com/BelOAI/proctoring/tree/main/desktop/src-tauri/src/single_instance)

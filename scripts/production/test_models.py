@@ -31,6 +31,23 @@ class ModelEvidenceTests(unittest.TestCase):
     def test_complete(self):
         validate(report())
 
+    def test_detector_and_target_name_limit(self):
+        for size in (100, 101):
+            for target in (False, True):
+                sample = report()
+                if target:
+                    groups = [sample[k]["fixture"]["targets"] for k in ("profiles", "measurements")]
+                else:
+                    groups = list(sample.values())
+                for group in groups:
+                    group["a" * size] = group.pop("linux" if target else "fixture")
+                with self.subTest(size=size, target=target):
+                    if size == 100:
+                        validate(sample)
+                    else:
+                        with self.assertRaises(ValueError):
+                            validate(sample)
+
     def test_reject(self):
         sample = report()
         profile = sample["profiles"]["fixture"]
@@ -46,6 +63,8 @@ class ModelEvidenceTests(unittest.TestCase):
             (actual, "p95_cpu_percent", float("nan")), (actual, "p95_latency_ms", True),
             (actual, "hardware_sha256", "5"*64), (actual, "runtime_sha256", "9"*64),
             (actual, "labels_sha256", None), (actual, "cases", []),
+            (actual, "resource_samples_sha256", limit["labels_sha256"]),
+            (actual, "resource_samples_sha256", limit["runtime_sha256"]),
             (actual, "cases", [actual["cases"][0]] * 2),
             (actual["cases"][0], "case_sha256", "5"*64),
             (actual["cases"][0], "score", 0), (actual["cases"][0], "score", float("inf")),

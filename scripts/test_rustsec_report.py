@@ -43,3 +43,15 @@ class TestRustSec(unittest.TestCase):
             for result in report["lockfiles"].values():
                 self.assertEqual(result["maintenance"], ["example 1.0.0 (RUSTSEC-test)"])
             self.assertEqual(summary.read_text().count("RUSTSEC-test"), 1)
+
+    def test_patched_upstream_blocks_even_when_project_locks_pass(self):
+        safe = subprocess.CompletedProcess([], 0, stdout=json.dumps(audit()).encode())
+        blocked = subprocess.CompletedProcess([], 1, stdout=json.dumps(audit("unsound")).encode())
+        env = dict(GITHUB_SHA="b"*40, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env), \
+                patch.object(rustsec.subprocess, "run", side_effect=[safe]*len(rustsec.LOCKS)+[blocked]):
+            with self.assertRaises(SystemExit):
+                rustsec.main(Path(tmp))
+            report = json.loads((Path(tmp) / "report.json").read_bytes())
+            self.assertEqual(report["result"], "fail")
+            self.assertTrue(report["patched_upstreams"]["failures"])

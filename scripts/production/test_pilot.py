@@ -59,6 +59,22 @@ class PilotTests(unittest.TestCase):
                 with self.subTest(platform=platform, field=field), self.assertRaises(ValueError):
                     validate(data)
 
+    def test_consistent_but_unprovisioned_executable(self):
+        data = measurements()
+        platform = data["platforms"]["linux-x64"]
+        for step in ("clean_install", "update"):
+            platform[step]["executable_sha256"] = platform["build"]["base_executable"]
+        with self.assertRaisesRegex(ValueError, "unprovisioned"):
+            validate(data)
+
+    def test_recovery_cannot_reuse_current_update_payload(self):
+        data = measurements()
+        platform = data["platforms"]["macos-arm64"]
+        package = platform["update"]["download_sha256"]
+        platform["rollback"].update(approved_sha256=package, installed_sha256=package)
+        with self.assertRaisesRegex(ValueError, "recovery package"):
+            validate(data)
+
     def test_mismatches_block_approval(self):
         for stage, key, value in [
             ("build", "source_sha", "a" * 40), ("provisioning", "target", "windows-nsis-x64"),

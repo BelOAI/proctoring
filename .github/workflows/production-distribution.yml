@@ -1,0 +1,71 @@
+name: Recheck published rollout artifacts
+on:
+  workflow_call:
+    inputs:
+      records:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJSON(inputs.records).desktop && fromJSON('["desktop","chart","server","analysis-worker","platform-entitlements"]') || fromJSON('["chart","server","analysis-worker","platform-entitlements"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        if: matrix.component != 'desktop'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: azure/setup-helm@v5
+        if: matrix.component == 'chart'
+        with:
+          version: v3.17.3
+      - if: matrix.component == 'chart'
+        run: python3 -m pip install PyYAML==6.0.3
+      - name: Verify published Helm chart and desktop provisioning inputs
+        if: matrix.component == 'chart' || matrix.component == 'desktop'
+        env:
+          COMPONENT: ${{ matrix.component }}
+          GH_TOKEN: ${{ github.token }}
+          RESOLVED: ${{ inputs.records }}
+          HELM_REGISTRY_CONFIG: ${{ runner.temp }}/registry.json
+        run: |
+          if [[ "$COMPONENT" == chart ]]; then
+            printf '%s' "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          python3 -m scripts.production.published "$COMPONENT"
+      - name: Scan the pinned Linux image against current advisories
+        if: matrix.component != 'chart' && matrix.component != 'desktop'
+        env:
+          COMPONENT: ${{ matrix.component }}
+          RESOLVED: ${{ inputs.records }}
+        run: |
+          set -euo pipefail
+          image=$(jq -er --arg name "$COMPONENT" '.server.images[$name]' <<< "$RESOLVED")
+          RELEASE_SOURCE_SHA=$(jq -er '.server.source_sha' <<< "$RESOLVED")
+          export RELEASE_SOURCE_SHA
+          report="$RUNNER_TEMP/scans/$COMPONENT.json"
+          bash scripts/scan-image.sh "$image" "$report"
+          jq -e 'all(.Results[].Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' "$report"
+      - uses: actions/upload-artifact@v6
+        if: always() && matrix.component != 'chart' && matrix.component != 'desktop'
+        with:
+          name: rollout-scan-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scans/
+          if-no-files-found: error
+          retention-days: 7

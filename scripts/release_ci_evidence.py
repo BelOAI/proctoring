@@ -22,6 +22,7 @@ CHECKS = {
     "dependency-qualification": "Audit packages, models and candidate images",
 }
 SERVER_JOBS = {
+    "Rehearse FRA1 rollout offline",
     "rust", "platform-entitlements", "chart", "Audit Rust dependencies",
     "fmp4-linux-e2e / candidate-images", "fmp4-linux-e2e / fmp4-linux-e2e",
     "fmp4-linux-e2e / chart-k8s-smoke / Install chart with PostgreSQL and S3Mock",
@@ -29,6 +30,7 @@ SERVER_JOBS = {
     "Upgrade from v0.1.7 and restore receipts with the previous runtime",
 } | {f"fmp4-linux-e2e / {key} / {name}" for key, name in CHECKS.items()}
 COMMON = SERVER_JOBS | {
+    "livekit-compatibility / Verify LiveKit timestamp compatibility",
     "proctoring-ci",
     "desktop-smoke / ubuntu-22.04 installed app cold start",
     "desktop-smoke / ubuntu-24.04 installed app cold start",
@@ -138,7 +140,8 @@ def check_run(repo, sha, run, profile):
                 and str(r["run_attempt"]) == str(attempt) and r["result"] == "pass",
                 f"Invalid {key} evidence")
         if key == "rustsec":
-            require(len(r["lockfiles"]) == 6 and all(not v["failures"] for v in r["lockfiles"].values()),
+            require(len(r["lockfiles"]) == 6 and all(not v["failures"] for v in r["lockfiles"].values())
+                    and r["patched_upstreams"]["failures"] == [],
                     "Incomplete RustSec coverage")
         elif key == "recovery-qualification":
             require(r["sessions"] == 2 and r["objects"] == 4 and r["missing_object_rejected"] is True,

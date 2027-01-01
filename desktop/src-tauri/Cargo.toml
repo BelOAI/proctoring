@@ -107,3 +107,7 @@ cpal = { path = "../native/linux/vendor/cpal" }
 libspa = { path = "../native/linux/vendor/libspa" }
 pipewire = { path = "../native/linux/vendor/pipewire" }
 windows-capture = { path = "../native/windows/vendor/windows-capture" }
+# Shared timestamp migration, with source provenance in desktop/native/vendor/realtime.
+livekit = { path = "../native/vendor/realtime/livekit" }
+livekit-data-stream = { path = "../native/vendor/realtime/livekit-data-stream" }
+pbjson-types = { path = "../native/vendor/realtime/pbjson-types" }

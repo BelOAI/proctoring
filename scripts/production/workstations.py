@@ -112,7 +112,7 @@ def check_run(run, displays, minutes):
     check_pressure(run.get("pressure_cycles"), duration)
 
 
-def validate(data):
+def validate(data, *, requested_at=None, completed_at=None):
     """Raise ValueError unless all physical platforms have complete, passing runs."""
     require(isinstance(data, dict) and isinstance(data.get("platforms"), dict)
             and set(data["platforms"]) == set(PLATFORMS), "incomplete physical platform matrix")
@@ -130,10 +130,16 @@ def validate(data):
         require(evidence.get("package_sha256") == installers[target], "wrong workstation package")
         digest = evidence.get("evidence_sha256")
         require(type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest)
-                and digest != "0" * 64 and digest not in digests,
+                and digest != "0" * 64 and digest not in digests and digest not in installers.values(),
                 "missing or reused workstation evidence digest")
         digests.add(digest)
         exercises = EXERCISES + (MANAGED if platform.startswith("linux-") else ())
         require(all(evidence.get(name) is True for name in exercises), f"incomplete exercises on {platform}")
         check_run(evidence.get("two_displays"), 2, 240)
         check_run(evidence.get("four_displays"), 4, 120)
+        if requested_at is not None or completed_at is not None:
+            # Independent machines may run concurrently. Even then the
+            # longest individual recording must fit the authenticated span.
+            longest = max(evidence[k]["duration_seconds"] for k in ("two_displays", "four_displays"))
+            require(count(completed_at, 1) - count(requested_at, 1) >= longest,
+                    "qualification completed before workstation recording could finish")
