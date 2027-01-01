@@ -12,7 +12,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -1916,7 +1916,7 @@ fn recover_finalized_segments(
             unresolved = true;
             continue;
         };
-        let mut journal = journal
+        let journal = journal
             .lock()
             .map_err(|_| "local journal lock unavailable")?;
         let existing = journal

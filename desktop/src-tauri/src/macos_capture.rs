@@ -84,6 +84,7 @@ pub struct MacInputSignalCounts {
 
 #[derive(Debug, Error)]
 pub enum MacCaptureError {
+    #[cfg(not(target_os = "macos"))]
     #[error("native macOS capture backend is unavailable on this platform")]
     UnsupportedPlatform,
     #[error("native capture adapter error: {0}")]

@@ -377,10 +377,10 @@ fn update_sink_codec_headers(
         let mut header = vec![0; blob_size as usize];
         encoder_type.GetBlob(&header_attribute, &mut header, None)?;
 
-        let (sink_index, sink_id) = find_sink_stream(sink, major_type, subtype)?;
+        let (_sink_index, sink_id) = find_sink_stream(sink, major_type, subtype)?;
         #[cfg(test)]
         eprintln!(
-            "Media Foundation stream mapping: writer stream={stream}, sink index={sink_index}, sink id={sink_id}"
+            "Media Foundation stream mapping: writer stream={stream}, sink index={_sink_index}, sink id={sink_id}"
         );
         let sink_stream = sink.GetStreamSinkById(sink_id)?;
         let handler = sink_stream.GetMediaTypeHandler()?;

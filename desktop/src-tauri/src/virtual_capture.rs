@@ -15,7 +15,7 @@ use proctoring_contracts::{
     EvidenceIntegrityVerification, EvidenceReceipt, EvidenceRegistration, EvidenceState,
     SessionManifestReceipt, SessionManifestRequest,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -585,7 +585,8 @@ struct PlaybackReport {
     gaps: u32,
 }
 
-#[derive(Deserialize)]
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SwiftMediaManifest {
     schema_version: u32,
@@ -593,7 +594,8 @@ struct SwiftMediaManifest {
     objects: Vec<SwiftMediaObject>,
 }
 
-#[derive(Deserialize)]
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SwiftMediaObject {
     source_id: String,

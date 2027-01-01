@@ -28,8 +28,13 @@ pub struct Installation {
     pub client_id: String,
     pub audience: String,
     pub claim_path: String,
+    #[cfg(target_os = "linux")]
     #[serde(default)]
     pub managed_linux: bool,
+    // Keep validating the shared profile's boolean on non-Linux hosts.
+    #[cfg(not(target_os = "linux"))]
+    #[serde(default, rename = "managed_linux")]
+    _managed_linux: bool,
 }
 
 fn valid_url(value: &str) -> bool {
@@ -202,6 +207,17 @@ setting!(api_base, "PROCTORING_API_BASE");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_linux_must_be_boolean_on_all_platforms() {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../installation/alpha.json")).unwrap();
+        profile["managed_linux"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Installation>(profile.clone()).is_ok());
+        profile["managed_linux"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Installation>(profile).is_err());
+    }
+
     #[test]
     fn installation_is_closed_and_scoped() {
         let a: Installation =

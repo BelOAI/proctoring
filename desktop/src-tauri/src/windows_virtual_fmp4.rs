@@ -16,7 +16,6 @@ const VIDEO_FPS: u64 = 30;
 // Media Foundation's AAC encoder supports the common 48 kHz configuration;
 // the virtual microphone fixture intentionally supplies 16 kHz PCM.
 const OUTPUT_AUDIO_RATE: u32 = 48_000;
-const HNS_PER_SECOND: u64 = 10_000_000;
 const MF_VERSION: u32 = 0x0002_0070;
 const MFSTARTUP_FULL: u32 = 0;
 const COINIT_MULTITHREADED: u32 = 0;

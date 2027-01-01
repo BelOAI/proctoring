@@ -19,8 +19,7 @@ use proctoring_analysis_runtime::activity::{
 };
 use proctoring_analysis_runtime::gaze::{
     CalibrationTarget, GazeAnalyzer, GazeBackend, GazeBackendAvailability, GazeCalibration,
-    GazeCalibrationCollector, GazeFeatures, GazeObservation, GazeProvenance, GazeState,
-    MediaPipeGazeBackend,
+    GazeCalibrationCollector, GazeFeatures, GazeObservation, GazeState, MediaPipeGazeBackend,
 };
 use proctoring_analysis_runtime::{AudioLevelDetector, AudioLevelObservation};
 use proctoring_client_core::{FailureReason, Journal};
@@ -2646,7 +2645,7 @@ fn finish_linux_gaze_recording(
 }
 
 fn recording_worker(
-    mut session: LinuxCaptureSession,
+    session: LinuxCaptureSession,
     mut recorder: LinuxEvidenceRecorder,
     session_id: Uuid,
     recording_id: String,
@@ -3503,22 +3502,6 @@ pub fn linux_end_raw_capture(
     })
 }
 
-/// Drain one video event for the native encoder/coverage writer. Keep this
-/// inside Rust; frame payloads are never sent through Tauri IPC to React.
-pub fn try_recv_video_event(state: &LinuxCaptureState) -> Result<Option<VideoEvent>, String> {
-    let lifecycle = state
-        .0
-        .lock()
-        .map_err(|_| "Linux capture state is unavailable.".to_owned())?;
-    let Lifecycle::Running(session) = &*lifecycle else {
-        return Ok(None);
-    };
-    match session.video.recv_timeout(Duration::ZERO) {
-        Ok(event) => Ok(Some(event)),
-        Err(_) => Ok(None),
-    }
-}
-
 /// Create a bounded display-frame subscription for an active recording. A new
 /// subscription can be created for a later viewer lease in the same session.
 pub fn take_live_frame_receiver(
@@ -3924,29 +3907,6 @@ mod live_audio_tap_tests {
         assert_eq!(copied.source_id, "camera:primary");
         assert_eq!(copied.timestamp_ns, 22);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    }
-}
-
-/// Drain one raw audio block for the native encoder/coverage writer. Frame and
-/// audio bytes remain in Rust and must be finalized into atomic segments before
-/// `Journal::finalize_segment` can treat them as evidence.
-pub fn try_recv_audio_message(
-    state: &LinuxCaptureState,
-    device_id: &str,
-) -> Result<Option<AudioMessage>, String> {
-    let lifecycle = state
-        .0
-        .lock()
-        .map_err(|_| "Linux capture state is unavailable.".to_owned())?;
-    let Lifecycle::Running(session) = &*lifecycle else {
-        return Ok(None);
-    };
-    let Some(audio) = session.audio.get(device_id) else {
-        return Ok(None);
-    };
-    match audio.capture.recv_timeout(Duration::ZERO) {
-        Ok(message) => Ok(Some(message)),
-        Err(_) => Ok(None),
     }
 }
 

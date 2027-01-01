@@ -62,55 +62,6 @@ pub(crate) enum SinkError {
     Clock,
 }
 
-/// Finalize a completed source-specific MP4 segment into the desktop journal.
-/// The encoder writes to a staging file and calls this only after its MP4
-/// `finish` operation succeeds. Failed finalization leaves the staging file in
-/// place for diagnosis/recovery; it is never silently deleted.
-pub(crate) fn finalize_mp4_segment(
-    journal: &Arc<Mutex<Journal>>,
-    admitted: AdmittedRecordingWindow,
-    source_id: &str,
-    segment_index: u64,
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    staging_path: &Path,
-) -> Result<WindowsSegmentReceipt, SinkError> {
-    finalize_media_segment(
-        journal,
-        admitted,
-        source_id,
-        segment_index,
-        started_at_ms,
-        ended_at_ms,
-        "video/mp4",
-        staging_path,
-    )
-}
-
-pub(crate) fn finalize_media_segment(
-    journal: &Arc<Mutex<Journal>>,
-    admitted: AdmittedRecordingWindow,
-    source_id: &str,
-    segment_index: u64,
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    content_type: &str,
-    staging_path: &Path,
-) -> Result<WindowsSegmentReceipt, SinkError> {
-    finalize_media_segment_inner(
-        journal,
-        admitted,
-        Uuid::new_v4(),
-        source_id,
-        segment_index,
-        started_at_ms,
-        ended_at_ms,
-        content_type,
-        staging_path,
-        true,
-    )
-}
-
 /// Import a staged MP4 with its sidecar-bound object ID. This path preserves
 /// the source file so recovery can verify it again after a crash.
 pub(crate) fn finalize_media_segment_with_object(
@@ -123,32 +74,6 @@ pub(crate) fn finalize_media_segment_with_object(
     ended_at_ms: i64,
     content_type: &str,
     staging_path: &Path,
-) -> Result<WindowsSegmentReceipt, SinkError> {
-    finalize_media_segment_inner(
-        journal,
-        admitted,
-        object_id,
-        source_id,
-        segment_index,
-        started_at_ms,
-        ended_at_ms,
-        content_type,
-        staging_path,
-        false,
-    )
-}
-
-fn finalize_media_segment_inner(
-    journal: &Arc<Mutex<Journal>>,
-    admitted: AdmittedRecordingWindow,
-    object_id: Uuid,
-    source_id: &str,
-    segment_index: u64,
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    content_type: &str,
-    staging_path: &Path,
-    remove_staging: bool,
 ) -> Result<WindowsSegmentReceipt, SinkError> {
     validate_segment_window(admitted, started_at_ms, ended_at_ms)?;
     validate_mp4_file(staging_path)?;
@@ -203,13 +128,6 @@ fn finalize_media_segment_inner(
             &event,
         )?;
     }
-    // The journal now owns an atomically copied, checksum-verified local file.
-    // Cleanup is best effort so a filesystem cleanup error cannot make a
-    // durable finalized segment look uncommitted and trigger duplicate import.
-    if remove_staging {
-        let _ = std::fs::remove_file(staging_path);
-    }
-
     Ok(WindowsSegmentReceipt {
         object_id: finalized.registration.object_id.to_string(),
         source_id: finalized.registration.source_id,

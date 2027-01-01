@@ -6,10 +6,8 @@
 //! encoding falls behind, native queues report drops and this module persists
 //! explicit coverage gaps.
 
-use super::{
-    finalize_media_segment_with_object, record_source_state, AdmittedRecordingWindow,
-    CapturePacket, CaptureRuntime, WindowsRecordingStatus,
-};
+use super::segment_sink::{finalize_media_segment_with_object, record_source_state};
+use super::{AdmittedRecordingWindow, CapturePacket, CaptureRuntime, WindowsRecordingStatus};
 use proctoring_analysis_runtime::activity::{
     InputActivityAccumulator, InputActivityObservation, ProcessRiskEvaluator, ProcessRiskPolicy,
     ProcessRule,
@@ -1110,7 +1108,7 @@ pub(crate) fn run_recording(
         live_tap,
         live_audio_tap,
     );
-    let mut runtime = match runtime {
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
             set_terminal_status(
@@ -1974,7 +1972,7 @@ fn recover_staged_segments(
                 .and_modify(|value| *value = (*value).max(next))
                 .or_insert(next);
         }
-        let mut journal = journal
+        let journal = journal
             .lock()
             .map_err(|_| "local journal lock unavailable")?;
         outcome.timeline_offset_ms = outcome
@@ -2638,7 +2636,7 @@ pub(crate) fn cleanup_confirmed_staging(
         return Ok(0);
     }
     let (confirmed, segments, receipts) = {
-        let mut journal = journal
+        let journal = journal
             .lock()
             .map_err(|_| "local journal lock unavailable")?;
         let confirmed = journal
