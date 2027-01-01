@@ -161,7 +161,11 @@ mod tests {
             // A fresh connect after join could reach a different listener
             // that already reused this ephemeral port.
             if state == "one" {
-                queued = Some(TcpStream::connect(&address).unwrap());
+                let pending = TcpStream::connect(&address).unwrap();
+                pending
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                queued = Some(pending);
             }
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -177,12 +181,8 @@ mod tests {
             assert!(!reply.contains("state="));
         }
         assert_eq!(worker.join().unwrap(), Some(expected));
-        let mut queued = queued.unwrap();
-        queued
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
         use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
-        match queued.read(&mut [0]) {
+        match queued.unwrap().read(&mut [0]) {
             Ok(0) => {}
             Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => {}
             other => panic!("queued callback connection remained open: {other:?}"),
