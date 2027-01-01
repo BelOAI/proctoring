@@ -51,6 +51,16 @@ def main(output):
                   run_attempt=os.environ["GITHUB_RUN_ATTEMPT"], result="fail" if failed else "pass",
                   lockfiles=results)
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        maintenance = sorted({warning for row in results.values() for warning in row["maintenance"]})
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print("### RustSec audit\n", file=out)
+            print(f"{len(results)} lockfiles checked. {len(maintenance)} distinct maintenance warnings.\n",
+                  file=out)
+            for warning in maintenance:
+                print(f"- `{warning}`", file=out)
+            if failed:
+                print("\nBlocking findings or incomplete coverage. See the audit artifact.", file=out)
     if failed:
         raise SystemExit("RustSec detected vulnerabilities, withdrawn or unsound dependencies, or an incomplete scan")
 

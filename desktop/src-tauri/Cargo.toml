@@ -45,6 +45,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 hex = "0.4"
 md-5 = "0.10"
+open = "5.4.5"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -57,9 +58,7 @@ tauri-plugin-wdio-webdriver = { version = "2.0.0", optional = true }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "sync"] }
 tracing = "0.1"
 tauri-plugin-deep-link = "2"
-tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
 url = "2"
 zeroize = { version = "1", features = ["derive"] }
@@ -80,6 +79,15 @@ dbus-secret-service = { version = "4.2.1", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+windows-sys = { version = "0.61", features = [
+  "Win32_System_Threading",
+  "Win32_System_DataExchange",
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_Graphics_Gdi",
+] }
 proctoring-windows-capture = { path = "../native/windows" }
 livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }
 
@@ -89,6 +97,7 @@ livekit = { version = "=0.12.1", default-features = false, features = ["native",
 
 [target.'cfg(target_os = "linux")'.dependencies]
 proctoring-analysis-runtime = { path = "../../crates/analysis-runtime" }
+dbus = "0.9.12"
 proctoring-linux-capture = { path = "../native/linux" }
 ffmpeg-next = { version = "6.1.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-native-roots"] }

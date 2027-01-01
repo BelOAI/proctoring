@@ -71,6 +71,8 @@ impl Callback {
             if !current() || start.elapsed() >= ttl || !accept(&link) {
                 continue;
             }
+            // Close the one-shot listener before acknowledging the browser.
+            drop(self.listener);
             let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nReturn to Proctoring to finish signing in.");
             return Some(link);
         }
@@ -152,8 +154,19 @@ mod tests {
                 |url| url.ends_with("?state=one"),
             )
         });
+        let mut queued = None;
         for state in ["other", "one"] {
             let mut stream = TcpStream::connect(&address).unwrap();
+            // Queue a second connection before sending the valid request.
+            // A fresh connect after join could reach a different listener
+            // that already reused this ephemeral port.
+            if state == "one" {
+                let pending = TcpStream::connect(&address).unwrap();
+                pending
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                queued = Some(pending);
+            }
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
@@ -168,6 +181,11 @@ mod tests {
             assert!(!reply.contains("state="));
         }
         assert_eq!(worker.join().unwrap(), Some(expected));
-        assert!(TcpStream::connect(address).is_err());
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+        match queued.unwrap().read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => {}
+            other => panic!("queued callback connection remained open: {other:?}"),
+        }
     }
 }

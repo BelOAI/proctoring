@@ -34,9 +34,8 @@ case "${1:-}" in
       --label "org.opencontainers.image.revision=$GITHUB_SHA" \
       --tag "$tag" --file "services/$COMPONENT/Dockerfile" .
     test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = "linux/$ARCH"
-    if [[ "$COMPONENT" == analysis-worker ]]; then
-      docker run --rm "$tag" --self-test | tee "$RUNNER_TEMP/analysis-worker-self-test.json"
-      jq -e '.result == "pass" and .audio_decode == "pass" and .model_status == "model_unavailable"' "$RUNNER_TEMP/analysis-worker-self-test.json"
+    if [[ "$COMPONENT" != platform-entitlements ]]; then
+      bash scripts/smoke-media-images.sh "$COMPONENT" "$tag"
     fi
     id="$(docker image inspect --format '{{.Id}}' "$tag")"
     bash scripts/scan-image.sh "$id" "$RUNNER_TEMP/scans/$COMPONENT.json"

@@ -682,6 +682,9 @@ fn self_test() -> Result<(), String> {
     }
     let wav = audio_decode::extract_window(&fixture, 500, 300)?;
     wav_to_mono_s16le_16khz(&wav, true)?;
+    // Exercise the same dynamic library loader and language file lookup as
+    // recovery. The image can decode audio even if OCR packaging is broken.
+    proctoring_analysis_runtime::ocr::TesseractOcrBackend::discover(&["eng"])?;
     let model_status = match WhisperCppBackend::discover() {
         Ok(backend)
             if matches!(
@@ -695,7 +698,7 @@ fn self_test() -> Result<(), String> {
     };
     let (libavcodec, libavformat) = audio_decode::versions();
     println!(
-        "{{\"result\":\"pass\",\"audio_decode\":\"pass\",\"model_status\":\"{model_status}\",\"libavcodec\":\"{libavcodec}\",\"libavformat\":\"{libavformat}\"}}"
+        "{{\"result\":\"pass\",\"audio_decode\":\"pass\",\"ocr_runtime\":\"pass\",\"model_status\":\"{model_status}\",\"libavcodec\":\"{libavcodec}\",\"libavformat\":\"{libavformat}\"}}"
     );
     Ok(())
 }

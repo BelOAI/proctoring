@@ -37,7 +37,6 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_opener::OpenerExt;
 use url::Url;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -1051,19 +1050,21 @@ pub fn begin_authorization(app: AppHandle) -> Result<AuthorizationStatus, Partic
     Ok(begin_browser_flow(&app, None)?)
 }
 
-fn open_authorization_url(app: &AppHandle, url: &Url) -> Result<(), String> {
+fn open_authorization_url(url: &Url) -> Result<(), String> {
+    // Keep browser access native-only and revalidate at both launch and reopen.
+    checked_https_url(
+        url.as_str(),
+        cfg!(any(test, feature = "ci-installed-qualification")),
+    )?;
     #[cfg(feature = "ci-installed-qualification")]
     if crate::demo_bench::browser_handoff(url)? {
         return Ok(());
     }
-    app.opener()
-        .open_url(url.as_str(), None::<&str>)
-        .map_err(|_| "Could not open the system browser.".to_owned())
+    open::that_detached(url.as_str()).map_err(|_| "Could not open the system browser.".to_owned())
 }
 
 #[tauri::command]
 pub(crate) fn reopen_authorization(
-    app: AppHandle,
     auth: State<'_, AuthorizationState>,
 ) -> Result<(), ParticipantError> {
     let mut flow = auth
@@ -1076,7 +1077,7 @@ pub(crate) fn reopen_authorization(
         .as_ref()
         .filter(|_| flow.status.state == "authorizing")
         .ok_or("There is no active browser tab to reopen. Start sign-in again.")?;
-    Ok(open_authorization_url(&app, url)?)
+    Ok(open_authorization_url(url)?)
 }
 
 #[tauri::command]
@@ -1308,7 +1309,7 @@ async fn begin_authorization_inner(
             })
             .map_err(|_| "Could not start the browser callback listener.".to_owned())?;
     }
-    open_authorization_url(app, &authorization_url)?;
+    open_authorization_url(&authorization_url)?;
     flow.browser_url = Some(authorization_url);
     flow.status.browser_ready = true;
     flow.status.message = "Complete sign-in in the system browser.".into();
