@@ -35,6 +35,7 @@
   "overrides": {
     "css-what": "8.1.0",
     "domutils": "$domutils",
+    "cheerio": { "encoding-sniffer": "1.0.2" },
     "parse5": "8.1.1",
     "glob@>=9": "15.0.20",
     "minimatch@>=7": "11.0.33"
