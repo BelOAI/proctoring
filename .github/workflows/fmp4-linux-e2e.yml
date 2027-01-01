@@ -28,15 +28,12 @@ jobs:
           docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${SOURCE_SHA}" --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t proctoring-ci/server:candidate --file services/server/Dockerfile .
           docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${SOURCE_SHA}" --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t proctoring-ci/analysis-worker:candidate --file services/analysis-worker/Dockerfile .
           docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${SOURCE_SHA}" --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t proctoring-ci/platform-entitlements:candidate --file services/platform-entitlements/Dockerfile .
-      - name: Smoke the analysis worker native runtime
+      - name: Verify the packaged MP4 probe, native codecs and OCR runtime
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint /usr/bin/ldd proctoring-ci/analysis-worker:candidate /usr/local/bin/proctoring-analysis-worker | tee "$RUNNER_TEMP/analysis-worker-libraries.txt"
-          grep -F 'libavcodec.so.59 =>' "$RUNNER_TEMP/analysis-worker-libraries.txt"
-          grep -F 'libavformat.so.59 =>' "$RUNNER_TEMP/analysis-worker-libraries.txt"
-          grep -F 'libswresample.so.4 =>' "$RUNNER_TEMP/analysis-worker-libraries.txt"
-          ! grep -Fq 'not found' "$RUNNER_TEMP/analysis-worker-libraries.txt"
-          docker run --rm proctoring-ci/analysis-worker:candidate --self-test
+          for component in server analysis-worker; do
+            bash scripts/smoke-media-images.sh "$component" "proctoring-ci/$component:candidate"
+          done
       - name: Record and archive the exact candidates
         env:
           SOURCE_SHA: ${{ github.sha }}

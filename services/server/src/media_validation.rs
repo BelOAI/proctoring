@@ -384,6 +384,14 @@ fn run_ffprobe(ffprobe: &str, path: &Path, content_type: &str) -> Outcome {
         .args([
             "-v",
             "quiet",
+            // Only probe the downloaded MP4. Never dispatch to a playlist or
+            // fetch external media referenced by a legacy container.
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-enable_drefs",
+            "0",
             "-max_alloc",
             "16777216",
             "-probesize",

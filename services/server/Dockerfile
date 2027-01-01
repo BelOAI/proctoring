@@ -8,11 +8,9 @@ COPY services/server ./services/server
 COPY services/analysis-worker ./services/analysis-worker
 RUN cargo build --locked --release -p proctoring-server
 
-FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 proctoring
-USER 10001
+FROM cgr.dev/chainguard/wolfi-base@sha256:b21adfae7b9dbb0d111b082ad484b38ec007d86b3bdc5b67b2bdeafbeebb82d1 AS runtime
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates-bundle ffmpeg-9.1
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/proctoring-server"]
 

@@ -27,10 +27,9 @@ docker save "$id" --output "$archive"
 config=$(tar -xOf "$archive" manifest.json | jq -er 'if length==1 then .[0].Config else error("ambiguous archive") end')
 config_id="sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d' ' -f1)"
 echo "Scanning $id (config $config_id)"
-"$work/trivy" image --input "$archive" --scanners vuln --format json --no-progress --timeout 10m --output "$output"
+"$work/trivy" image --input "$archive" --scanners vuln --ignorefile /dev/null --list-all-pkgs --format json --no-progress --timeout 10m --output "$output"
 # Keep the full findings, including unfixed advisories, and require an actual OS scan.
 jq -e --arg id "$config_id" '.Metadata.ImageID == $id and any(.Results[]; .Class=="os-pkgs")' "$output" >/dev/null
 jq -r '.Results[].Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL") |
        [.VulnerabilityID,.PkgName,.InstalledVersion,.FixedVersion] | @tsv' "$output"
-jq -e '[.Results[].Vulnerabilities[]? | select((.Severity=="HIGH" or .Severity=="CRITICAL") and
-       ((.FixedVersion // "") | length > 0))] | length == 0' "$output"
+python3 "$(dirname "$0")/dependency_report.py" --image "$output"
