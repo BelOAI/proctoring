@@ -686,9 +686,16 @@ fn data_max_size(data: &spa::buffer::Data) -> usize {
 
 fn restore_dropped_frames(dropped: &AtomicU64, dropped_before: u64) {
     let count = dropped_before.saturating_add(1);
-    let _ = dropped.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(count))
-    });
+    // AtomicU64::update is unavailable on the desktop's minimum Rust version.
+    let mut current = dropped.load(Ordering::Relaxed);
+    while let Err(observed) = dropped.compare_exchange_weak(
+        current,
+        current.saturating_add(count),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = observed;
+    }
 }
 
 fn try_send_frame(sender: &Sender<VideoEvent>, dropped: &AtomicU64, frame: VideoFrame) {
@@ -855,6 +862,13 @@ mod tests {
         let dropped = AtomicU64::new(u64::MAX - 1);
         restore_dropped_frames(&dropped, 1);
         assert_eq!(dropped.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn rejected_frame_preserves_drops_since_it_was_assembled() {
+        let dropped = AtomicU64::new(2);
+        restore_dropped_frames(&dropped, 3);
+        assert_eq!(dropped.load(Ordering::Relaxed), 6);
     }
 
     fn test_frame(dropped_before: u64) -> VideoFrame {

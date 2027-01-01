@@ -187,6 +187,8 @@ jobs:
   desktop:
     name: Desktop compile + recovery tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Dwarnings"
     strategy:
       fail-fast: false
       matrix:
